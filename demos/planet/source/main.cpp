@@ -1346,10 +1346,9 @@ int main(int argumentCount, char *arguments[])
         // rock scans and no scan repeats across the whole visible disk (see
         // setTerrainTextures). The rock/soil scans come from Poly Haven under
         // CC0 (see assets/textures/README.md); the grass detail pair is
-        // composed procedurally by scripts/compose_terrain_detail.py in the
-        // same directory tree (blade streaks over soil mottle, with the
-        // matching relief map) so near-ground reads as a sward instead of
-        // smooth vertex color.
+        // composed procedurally (blade streaks over soil mottle, with the
+        // matching relief map; see assets/textures/README.md) so near-ground
+        // reads as a sward instead of smooth vertex color.
         std::vector<demo::planet_demo::TerrainTextureVariant> groundVariants;
         // The grass-detail scan is deliberately NOT in the ground set: its
         // blades read as long directional brushstrokes once tiled across a
