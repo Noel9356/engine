@@ -1,4 +1,9 @@
 config_keys = [
+    "ecs.chunk_capacity",
+    "ecs.initial_entity_capacity",
+    "ecs.maximum_components",
+    "ecs.maximum_entities",
+    "ecs.maximum_queries",
     "ecs.maximum_worlds",
     "entity_world.initial_entity_capacity",
     "entity_world.maximum_entities",

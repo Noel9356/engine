@@ -20,6 +20,7 @@ config_keys           = [
     "camera.move_up_key",
     "camera.near_z",
     "camera.orbit_distance",
+    "camera.orbit_mouse_look",
     "camera.orbit_zoom_in_key",
     "camera.orbit_zoom_out_key",
     "camera.orbit_zoom_speed",

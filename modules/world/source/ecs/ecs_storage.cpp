@@ -24,6 +24,9 @@ namespace engine::ecs
 namespace
 {
 
+using engine::world::decodeEntityHandle;
+using engine::world::makeEntityHandle;
+
 // Sentinel row/column index used throughout the storage.
 constexpr std::uint32_t invalidIndex = std::numeric_limits<std::uint32_t>::max();
 
@@ -31,24 +34,6 @@ void setError(StorageError *out, StorageError value) noexcept
 {
     if (out != nullptr)
         *out = value;
-}
-
-// Entity handle packing: low 32 bits = slot + 1 (so 0 is never a valid
-// handle), high 32 bits = generation. encodeSlot maps to a zero-based index.
-std::uint32_t encodeSlot(Entity entity) noexcept
-{
-    const std::uint32_t encoded = static_cast<std::uint32_t>(entity & 0xffffffffu);
-    return encoded == 0 ? invalidIndex : encoded - 1u;
-}
-
-std::uint32_t encodeGeneration(Entity entity) noexcept
-{
-    return static_cast<std::uint32_t>(entity >> 32u);
-}
-
-Entity makeEntity(std::uint32_t slot, std::uint32_t generation) noexcept
-{
-    return (static_cast<std::uint64_t>(generation) << 32u) | (static_cast<std::uint64_t>(slot) + 1u);
 }
 
 bool isPowerOfTwo(std::uint32_t value) noexcept
@@ -265,11 +250,12 @@ struct Storage::Impl
     // Validates handle layout, slot range, generation, and alive flag.
     bool validEntity(Entity entity, std::uint32_t *outSlot = nullptr) const noexcept
     {
-        const std::uint32_t slot = encodeSlot(entity);
-        if (slot == invalidIndex || encodeGeneration(entity) == 0 || slot >= entities.size())
+        std::uint32_t slot       = 0;
+        std::uint32_t generation = 0;
+        if (!decodeEntityHandle(entity, slot, generation) || slot >= entities.size())
             return false;
         const EntityLocation &location = entities[slot];
-        if (!location.alive || location.generation != encodeGeneration(entity))
+        if (!location.alive || location.generation != generation)
             return false;
         if (outSlot != nullptr)
             *outSlot = slot;
@@ -287,23 +273,23 @@ struct Storage::Impl
     }
 
     // A query matches an archetype when every required component is present
-    // and no excluded one is; outColumns receives the required columns.
+    // and no excluded one is; outColumns receives the required columns. The
+    // probe path (outColumns == nullptr, used by query creation and archetype
+    // matching) performs no allocation.
     bool matches(const Archetype &archetype, const QueryRecord &query, std::vector<std::uint32_t> *outColumns) const
     {
-        std::vector<std::uint32_t> columns;
-        columns.reserve(query.required.size());
         for (const ComponentId id : query.required)
-        {
-            const std::uint32_t column = findColumn(archetype, id);
-            if (column == invalidIndex)
+            if (findColumn(archetype, id) == invalidIndex)
                 return false;
-            columns.push_back(column);
-        }
         for (const ComponentId id : query.excluded)
             if (findColumn(archetype, id) != invalidIndex)
                 return false;
-        if (outColumns != nullptr)
-            *outColumns = std::move(columns);
+        if (outColumns == nullptr)
+            return true;
+        outColumns->clear();
+        outColumns->reserve(query.required.size());
+        for (const ComponentId id : query.required)
+            outColumns->push_back(findColumn(archetype, id));
         return true;
     }
 
@@ -479,6 +465,11 @@ struct Storage::Impl
         }
         Chunk              &chunk = target.chunks[targetChunkIndex];
         const std::uint32_t row   = chunk.count;
+        // The entity slot is claimed before any column value is constructed:
+        // push_back is the one call in this sequence that can throw, and
+        // claiming first keeps the failure path free of constructed values
+        // (constructValue and the counters below are noexcept).
+        chunk.entities.push_back(entity);
         for (std::size_t targetColumn = 0; targetColumn < target.signature.size(); ++targetColumn)
         {
             const ComponentId    id          = target.signature[targetColumn];
@@ -494,7 +485,6 @@ struct Storage::Impl
             }
             constructValue(type, chunk.columns[targetColumn].at(row), sourceValue);
         }
-        chunk.entities.push_back(entity);
         ++chunk.count;
         outChunk = static_cast<std::uint32_t>(targetChunkIndex);
         outRow   = row;
@@ -522,11 +512,15 @@ struct Storage::Impl
                 constructValue(*storage.type, storage.at(row), storage.at(last));
                 destroyValue(*storage.type, storage.at(last));
             }
-            chunk.entities[row]           = movedEntity;
-            const std::uint32_t movedSlot = encodeSlot(movedEntity);
-            EntityLocation     &location  = entities[movedSlot];
-            location.chunk                = chunkIndex;
-            location.row                  = row;
+            chunk.entities[row] = movedEntity;
+            std::uint32_t movedSlot       = 0;
+            std::uint32_t movedGeneration = 0;
+            if (decodeEntityHandle(movedEntity, movedSlot, movedGeneration) && movedSlot < entities.size())
+            {
+                EntityLocation &location = entities[movedSlot];
+                location.chunk           = chunkIndex;
+                location.row             = row;
+            }
         }
         chunk.entities.pop_back();
         --chunk.count;
@@ -546,8 +540,10 @@ struct Storage::Impl
             archetype.chunks[chunkIndex] = std::move(archetype.chunks[backIndex]);
             for (const Entity movedEntity : archetype.chunks[chunkIndex].entities)
             {
-                const std::uint32_t movedSlot = encodeSlot(movedEntity);
-                entities[movedSlot].chunk = chunkIndex;
+                std::uint32_t movedSlot       = 0;
+                std::uint32_t movedGeneration = 0;
+                if (decodeEntityHandle(movedEntity, movedSlot, movedGeneration) && movedSlot < entities.size())
+                    entities[movedSlot].chunk = chunkIndex;
             }
         }
         archetype.chunks.pop_back();
@@ -616,13 +612,16 @@ ComponentId Storage::registerComponent(const ComponentDescription &description, 
         setError(error, StorageError::CapacityExceeded);
         return invalidComponent;
     }
-    if (impl_->componentNames.contains(description.name))
-    {
-        setError(error, StorageError::DuplicateComponentType);
-        return invalidComponent;
-    }
     try
     {
+        // The name lookup allocates (the C pointer converts to a std::string
+        // key), so it runs inside the guarded region rather than before it:
+        // an allocation failure must not escape across the C ABI boundary.
+        if (impl_->componentNames.contains(description.name))
+        {
+            setError(error, StorageError::DuplicateComponentType);
+            return invalidComponent;
+        }
         Impl::ComponentType type;
         type.name      = description.name;
         type.size      = description.size;
@@ -708,7 +707,7 @@ Entity Storage::createEntity(StorageError *error)
             slotReserved = true;
         }
         Impl::EntityLocation &location = impl_->entities[slot];
-        const Entity          entity   = makeEntity(slot, location.generation);
+        const Entity          entity   = makeEntityHandle(slot, location.generation);
         std::uint32_t         chunk    = 0;
         std::uint32_t         row      = 0;
         impl_->appendToArchetype(0, entity, nullptr, nullptr, 0, invalidComponent, nullptr, chunk, row);
@@ -790,6 +789,11 @@ std::uint32_t Storage::entityCount() const noexcept
 std::uint32_t Storage::componentCount() const noexcept
 {
     return impl_ ? static_cast<std::uint32_t>(impl_->componentTypes.size()) : 0;
+}
+
+bool Storage::queryInProgress() const noexcept
+{
+    return impl_ && impl_->activeQueryDepth != 0;
 }
 
 std::uint32_t Storage::queryCount() const noexcept
@@ -924,11 +928,11 @@ bool Storage::removeComponent(Entity entity, ComponentId component, StorageError
 
 bool Storage::hasComponent(Entity entity, ComponentId component) const noexcept
 {
-    if (!impl_ || !impl_->validEntity(entity) || component == invalidComponent
+    std::uint32_t slot = 0;
+    if (!impl_ || !impl_->validEntity(entity, &slot) || component == invalidComponent
         || component > impl_->componentTypes.size())
         return false;
-    const std::uint32_t slot     = encodeSlot(entity);
-    const auto         &location = impl_->entities[slot];
+    const auto &location = impl_->entities[slot];
     return impl_->findColumn(*impl_->archetypes[location.archetype], component) != invalidIndex;
 }
 
@@ -940,10 +944,10 @@ void *Storage::getComponent(Entity entity, ComponentId component) noexcept
 // Pointer into chunk storage; invalidated by any structural change.
 const void *Storage::getComponent(Entity entity, ComponentId component) const noexcept
 {
-    if (!impl_ || !impl_->validEntity(entity) || component == invalidComponent
+    std::uint32_t slot = 0;
+    if (!impl_ || !impl_->validEntity(entity, &slot) || component == invalidComponent
         || component > impl_->componentTypes.size())
         return nullptr;
-    const std::uint32_t slot      = encodeSlot(entity);
     const auto         &location  = impl_->entities[slot];
     const auto         &archetype = *impl_->archetypes[location.archetype];
     const std::uint32_t column    = impl_->findColumn(archetype, component);

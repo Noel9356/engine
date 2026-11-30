@@ -35,6 +35,8 @@ namespace
 using engine::math::multiplyQuaternion;
 using engine::math::normalizeQuaternion;
 using engine::math::rotateVector;
+using engine::world::decodeEntityHandle;
+using engine::world::makeEntityHandle;
 
 void setError(EntityWorldError *output, EntityWorldError value)
 {
@@ -134,24 +136,8 @@ struct WorldRecord
     std::vector<std::uint32_t> transformDirtyStack;
 };
 
-// Handle packing shared with the ecs layer (slot + 1 low, generation high);
-// decode rejects zero slot or generation.
-EntityHandle makeEntityHandle(std::uint32_t slot, std::uint32_t generation)
-{
-    return (static_cast<std::uint64_t>(generation) << 32u) | (static_cast<std::uint64_t>(slot) + 1u);
-}
-
-bool decodeEntityHandle(EntityHandle handle, std::uint32_t &slot, std::uint32_t &generation)
-{
-    if (handle == invalidEntity)
-        return false;
-    const std::uint32_t encodedSlot = static_cast<std::uint32_t>(handle & 0xffffffffu);
-    generation                      = static_cast<std::uint32_t>(handle >> 32u);
-    if (encodedSlot == 0 || generation == 0)
-        return false;
-    slot = encodedSlot - 1u;
-    return true;
-}
+// Handle packing and decoding come from engine/world/types.hpp (shared with
+// the ecs layer and the facade).
 
 class EntityWorldModule final : public ModuleInterface
 {
@@ -267,7 +253,9 @@ private:
 
     // Lazily recomputes cached world transforms: walks up to the first clean
     // ancestor (or the root), then combines transforms back down the chain,
-    // marking slots clean. Fails past maximumHierarchyDepth or on dead slots.
+    // marking slots clean. Fails past maximumHierarchyDepth, on dead slots, or
+    // when a composition overflows into a non-finite transform (the value is
+    // not cached, so a corrected hierarchy recomputes cleanly).
     bool computeWorldTransform(WorldRecord &world, std::uint32_t slot, Transform &output)
     {
         if (slot >= world.entities.size() || !world.entities[slot].alive)
@@ -304,6 +292,15 @@ private:
         {
             EntitySlot &record         = world.entities[chain[--count]];
             accumulated                = hasCachedAncestor ? combine(accumulated, record.local) : record.local;
+            if (!finiteTransform(accumulated))
+            {
+                // Legal inputs can compose into a non-representable
+                // transform (extreme scales or positions overflow to
+                // inf/NaN). Refuse instead of caching it - a cached value
+                // would be sticky and silently poison every consumer - and
+                // leave the remaining chain dirty.
+                return false;
+            }
             record.worldTransform      = accumulated;
             record.worldTransformDirty = false;
             hasCachedAncestor          = true;
@@ -1129,13 +1126,16 @@ private:
             }
             // chainScratch[i]'s parent is chainScratch[i + 1] (or the chain
             // end), so its ancestor count is one more than that of its
-            // parent - exactly what the per-slot walk used to count.
+            // parent. depth counts ancestors (root = 0) while
+            // maximumHierarchyDepth counts slots (root = 1), matching the
+            // runtime createEntity/setParent checks; a chain whose deepest
+            // slot-inclusive depth would exceed the cap is refused.
             const std::size_t chainLength = chainScratch.size();
             for (std::size_t index = 0; index < chainLength; ++index)
             {
                 const std::int32_t depth
                     = baseDepth + 1 + static_cast<std::int32_t>(chainLength - 1u - index);
-                if (depth > static_cast<std::int32_t>(loadedMaximumDepth))
+                if (depth >= static_cast<std::int32_t>(loadedMaximumDepth))
                 {
                     setError(error, EntityWorldError::InvalidHierarchy);
                     return false;

@@ -118,14 +118,33 @@ void optimizePart(ModelPart &part, const ModelRecord &record, const ModelOptimiz
             const unsigned int flags = options.simplifyLockBorder
                                      ? static_cast<unsigned int>(meshopt_SimplifyLockBorder)
                                      : 0u;
+            // The simplifier must see the non-position vertex attributes
+            // (normal, color, uv) as well as the positions: without them it
+            // welds vertices by position alone, so two vertices that share a
+            // position across a texture-atlas or normal seam collapse into one
+            // and whichever attribute set survives stretches the seam. With
+            // the attribute stream supplied, the error metric accounts for
+            // attribute differences and seam vertices only collapse in
+            // pairs, keeping both attribute sets alive. All attribute
+            // components carry unit weight: they already live in comparable
+            // [0, 1]-ish ranges and the goal is seam preservation, not
+            // relative attribute scaling.
+            constexpr std::size_t attributeCount = renderer::meshVertexFloatCount - 3;
+            float attributeWeights[attributeCount];
+            std::fill(attributeWeights, attributeWeights + attributeCount, 1.0f);
             float                      resultError = 0.0f;
             const std::size_t          simplifiedCount
-                = meshopt_simplify(simplified.data(),
+                = meshopt_simplifyWithAttributes(simplified.data(),
                     part.indices.data(),
                     part.indices.size(),
                     part.vertices.data(),
                     vertexCount,
                     vertexStride,
+                    part.vertices.data() + 3,
+                    vertexStride,
+                    attributeWeights,
+                    attributeCount,
+                    nullptr,
                     targetIndexCount,
                     options.simplifyTargetError,
                     flags,

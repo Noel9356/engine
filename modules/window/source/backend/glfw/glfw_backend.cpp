@@ -406,7 +406,12 @@ bool GlfwWindowBackend::createWindow(WindowRecord &record, const WindowDescripti
     }
 
     // Track the requested state; getWindowAttributes prefers GLFW's live
-    // attributes whenever they are available.
+    // attributes whenever they are available. The placement attributes have
+    // no live query at creation time, so they are seeded from the effective
+    // description (matching the headless backend's record snapshot).
+    record.resizable = description.resizable;
+    record.decorated = description.decorated;
+    record.floating  = description.floating;
     record.visible   = glfwGetWindowAttrib(glfwWindow, GLFW_VISIBLE) == GLFW_TRUE;
     record.iconified = glfwGetWindowAttrib(glfwWindow, GLFW_ICONIFIED) == GLFW_TRUE;
     record.maximized = glfwGetWindowAttrib(glfwWindow, GLFW_MAXIMIZED) == GLFW_TRUE;
@@ -651,9 +656,20 @@ double GlfwWindowBackend::monitorRefreshRateHz(GLFWwindow *window) const
             int monitorWidth  = 0;
             int monitorHeight = 0;
             glfwGetMonitorWorkarea(monitors[index], &monitorX, &monitorY, &monitorWidth, &monitorHeight);
-            const int overlapX = std::max(0, std::min(windowX + windowWidth, monitorX + monitorWidth) - std::max(windowX, monitorX));
-            const int overlapY = std::max(0, std::min(windowY + windowHeight, monitorY + monitorHeight) - std::max(windowY, monitorY));
-            const std::int64_t overlap = static_cast<std::int64_t>(overlapX) * overlapY;
+            // Window and workarea coordinates are platform ints whose sums
+            // can leave the int range (X11 positions windows at large or
+            // negative coordinates); the rect intersection runs in int64 so
+            // the additions cannot overflow (UB) and the overlap area stays
+            // exact.
+            const std::int64_t windowRight  = static_cast<std::int64_t>(windowX) + windowWidth;
+            const std::int64_t windowBottom = static_cast<std::int64_t>(windowY) + windowHeight;
+            const std::int64_t monitorRight  = static_cast<std::int64_t>(monitorX) + monitorWidth;
+            const std::int64_t monitorBottom = static_cast<std::int64_t>(monitorY) + monitorHeight;
+            const std::int64_t overlapX = std::max<std::int64_t>(
+                0, std::min(windowRight, monitorRight) - std::max<std::int64_t>(windowX, monitorX));
+            const std::int64_t overlapY = std::max<std::int64_t>(
+                0, std::min(windowBottom, monitorBottom) - std::max<std::int64_t>(windowY, monitorY));
+            const std::int64_t overlap = overlapX * overlapY;
             if (overlap > bestOverlap)
             {
                 bestOverlap = overlap;
@@ -692,10 +708,8 @@ bool GlfwWindowBackend::setClipboardText(const WindowRecord &record, const char 
 {
     if (record.platformWindow == nullptr || text == nullptr)
         return false;
-    std::size_t length = 0;
-    while (length <= maximumClipboardTextBytes && text[length] != '\0')
-        ++length;
-    if (length > maximumClipboardTextBytes || !isValidUtf8(text, length))
+    const std::size_t length = boundedStringLength(text, record.limits.clipboardBytes);
+    if (length > record.limits.clipboardBytes || !isValidUtf8(text, length))
         return false;
     glfwSetClipboardString(static_cast<GLFWwindow *>(record.platformWindow), text);
     return true;
@@ -708,10 +722,8 @@ bool GlfwWindowBackend::copyClipboardText(const WindowRecord &record, const char
     const char *text = glfwGetClipboardString(static_cast<GLFWwindow *>(record.platformWindow));
     if (text == nullptr)
         return false;
-    std::size_t length = 0;
-    while (length <= maximumClipboardTextBytes && text[length] != '\0')
-        ++length;
-    if (length > maximumClipboardTextBytes || !isValidUtf8(text, length))
+    const std::size_t length = boundedStringLength(text, record.limits.clipboardBytes);
+    if (length > record.limits.clipboardBytes || !isValidUtf8(text, length))
         return false;
     *outText = text;
     return true;

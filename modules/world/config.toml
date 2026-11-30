@@ -1,5 +1,10 @@
 [ecs]
-maximum_worlds = 64
+chunk_capacity          = 128
+initial_entity_capacity = 1024
+maximum_components      = 256
+maximum_entities        = 1000000
+maximum_queries         = 1024
+maximum_worlds          = 64
 
 [entity_world]
 initial_entity_capacity = 256

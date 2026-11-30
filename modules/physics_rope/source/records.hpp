@@ -80,7 +80,7 @@ struct RopeRecord
 
     double windAcceleration[3] = {0.0, 0.0, 0.0};
 
-    // Tension readout bookkeeping: the accumulator sums each segment's
+    // Tension readout bookkeeping: the accumulator keeps the running peak of each segment's
     // |lambda| over the running step (reset at step start); when the step
     // completes, the values convert to force units (divided by the fixed
     // step delta squared) into lastTension and maximumTension tracks the
@@ -111,9 +111,13 @@ struct RopeRecord
     std::vector<double>       contactNormals;
 
     // Pre-step copies of the node state, restored when a step diverges into
-    // non-finite values (reused buffers; capture is one copy per step).
-    std::vector<double> preStepPositions;
-    std::vector<double> preStepVelocities;
+    // non-finite values (reused buffers; capture is one copy per step). The
+    // segment break flags ride along: breaking mutates the rope's topology
+    // mid-step, and a rolled-back step must not leave breaks behind.
+    std::vector<double>      preStepPositions;
+    std::vector<double>      preStepVelocities;
+    std::vector<std::uint8_t> preStepBroken;
+    std::uint32_t            preStepBrokenCount = 0;
 };
 
 struct RopeSettings

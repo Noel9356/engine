@@ -84,11 +84,13 @@ public:
 
     // Allocates the per-frame uniform buffers, the descriptor pool sized for
     // framesInFlight + material sets, the frame-uniform descriptor sets, and
-    // the neutral white/flat-normal stand-in textures.
+    // the neutral white/flat-normal stand-in textures. materialExtensionBlocks
+    // sizes the set-2 ring (renderer.material_extension_blocks).
     bool create(const VulkanDeviceContext &device, std::uint32_t framesInFlight, VkDescriptorSetLayout frameSetLayout,
         VkDescriptorSetLayout materialSetLayout, VkDescriptorSetLayout materialExtensionSetLayout,
         bool mipmapsEnabled, float anisotropyLevel,
-        std::uint32_t maximumTextures, std::uint32_t maximumMaterialSets);
+        std::uint32_t maximumTextures, std::uint32_t maximumMaterialSets,
+        std::uint32_t materialExtensionBlocks);
 
     void destroy();
 
@@ -146,10 +148,21 @@ public:
             && reflectionFieldWidth_ != 0;
     }
 
-    // (Re)creates the per-slot field images when the dimensions change and
-    // rewrites the binding-2 descriptors. Returns false when the objects
-    // could not be created (the hook then stays on the neutral stand-in).
+    // (Re)creates the per-slot field images when the dimensions change; the
+    // frame sets' binding 2 is NOT rewritten here (a set may be in use by an
+    // in-flight submission of another slot) - every slot rebinds at its own
+    // beginFrame through refreshReflectionFieldBinding. Returns false when
+    // the objects could not be created; the previous state is kept intact
+    // (the hook then stays on whatever the frame sets still reference).
     bool ensureReflectionFieldImages(std::uint32_t width, std::uint32_t height);
+
+    // Rebinds this slot's frame-set binding 2 onto the slot's current field
+    // view (or the neutral white view when no field images exist) when the
+    // binding is stale. Must run at this slot's beginFrame, after the slot's
+    // fence retired its previous submission: updating a descriptor set that
+    // a pending submission still binds is a validation-layer violation, so
+    // the refresh is serialized per slot through the binding serial.
+    void refreshReflectionFieldBinding(std::uint32_t frameIndex);
 
     // Copies a width*height*4 float field into the slot's staging buffer
     // (persistently mapped) and marks the slot for this revision. Must run
@@ -287,7 +300,10 @@ private:
         float detailUvScaleStrengthFadeStartFadeEnd[4];
     };
     static constexpr std::uint32_t kMaterialExtensionBlockFloats = 12;
-    static constexpr std::uint32_t kMaterialExtensionCapacity    = 256;
+    // Ring capacity per frame slot (renderer.material_extension_blocks);
+    // create() overwrites it with the configured count. Distinct fog/mottle/
+    // detail tuples beyond the capacity fall back to the all-off block.
+    std::uint32_t                            materialExtensionCapacity_ = 256;
 
     std::vector<VkBuffer>        materialExtensionBuffers_;
     std::vector<VmaAllocation>   materialExtensionAllocations_;
@@ -345,6 +361,14 @@ private:
     // beginFrame calls; tickFrame destroys the set when it reaches zero).
     std::vector<ReflectionFieldSlot> retiredFieldSlots_;
     std::uint32_t                    fieldRetireCountdown_ = 0;
+
+    // Binding-2 staleness: the serial bumps whenever the field images are
+    // (re)created or the neutral binding takes over, and every frame set
+    // records the serial it last bound. A set whose serial lags rebinds at
+    // its own beginFrame (after its fence retired its submission), so no
+    // descriptor set is ever updated while a command buffer still uses it.
+    std::uint64_t                   reflectionFieldBindingSerial_ = 1;
+    std::vector<std::uint64_t>     reflectionFieldBindingSerials_;
 
     // Destroys one slot's objects (image, view, staging).
     void destroyReflectionFieldSlot(ReflectionFieldSlot &slot);

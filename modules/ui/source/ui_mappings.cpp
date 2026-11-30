@@ -1,13 +1,17 @@
 // Enum -> ImGui mapping helpers.
 //
-// Single source of truth for the UiKey/UiGamepadButton/UiWindowFlags/UiColor/
-// UiStyleVariable and the new flag enums -> ImGui counterparts. Defined out
-// of line so the widget TUs share the same translation unit instead of
-// regenerating the switch tables in every TU.
+// Single source of truth for every UiKey/flag enum -> ImGui counterpart.
+// Each mapping is one constexpr (engine, ImGui) pair table; lookup tables for
+// the dense enums are compiled from the pairs at startup and flag helpers
+// fold their tables, so adding an enum value is one row instead of one
+// switch branch. Defined out of line so the widget TUs share the same
+// translation unit instead of regenerating the tables in every TU.
 
 #include "ui_backend.hpp"
 
+#include <array>
 #include <cstdint>
+#include <utility>
 
 #if defined(ENGINE_UI_BACKEND_IMGUI)
 
@@ -18,843 +22,666 @@ namespace ui
 namespace backend
 {
 
+namespace
+{
+
+// One flag-mapping row: public bit -> native ImGui bit. Flag helpers fold
+// their tables; status bits the queries report but setup calls reject
+// (UiTableColumnFlags::IsEnabled/IsVisible/IsSorted/IsHovered) simply have
+// no row.
+struct FlagMapping
+{
+    std::uint32_t from;
+    std::uint32_t to;
+};
+
+template <std::size_t Size>
+constexpr std::uint32_t mapFlags(std::uint32_t value, const FlagMapping (&table)[Size]) noexcept
+{
+    std::uint32_t result = 0;
+    for (const FlagMapping &row : table)
+    {
+        if ((value & row.from) != 0)
+        {
+            result |= row.to;
+        }
+    }
+    return result;
+}
+
+// (engine value, ImGui value) pairs for the dense enums. Every mapped value
+// appears exactly once; unmapped slots keep their fallback (None/Text/Alpha/…).
+constexpr std::pair<UiKey, ImGuiKey> keyPairs[] = {
+    {UiKey::Tab, ImGuiKey_Tab},
+    {UiKey::Left, ImGuiKey_LeftArrow},
+    {UiKey::Right, ImGuiKey_RightArrow},
+    {UiKey::Up, ImGuiKey_UpArrow},
+    {UiKey::Down, ImGuiKey_DownArrow},
+    {UiKey::PageUp, ImGuiKey_PageUp},
+    {UiKey::PageDown, ImGuiKey_PageDown},
+    {UiKey::Home, ImGuiKey_Home},
+    {UiKey::End, ImGuiKey_End},
+    {UiKey::Insert, ImGuiKey_Insert},
+    {UiKey::Delete, ImGuiKey_Delete},
+    {UiKey::Backspace, ImGuiKey_Backspace},
+    {UiKey::Space, ImGuiKey_Space},
+    {UiKey::Enter, ImGuiKey_Enter},
+    {UiKey::Escape, ImGuiKey_Escape},
+    {UiKey::Apostrophe, ImGuiKey_Apostrophe},
+    {UiKey::Comma, ImGuiKey_Comma},
+    {UiKey::Minus, ImGuiKey_Minus},
+    {UiKey::Period, ImGuiKey_Period},
+    {UiKey::Slash, ImGuiKey_Slash},
+    {UiKey::Semicolon, ImGuiKey_Semicolon},
+    {UiKey::Equal, ImGuiKey_Equal},
+    {UiKey::LeftBracket, ImGuiKey_LeftBracket},
+    {UiKey::Backslash, ImGuiKey_Backslash},
+    {UiKey::RightBracket, ImGuiKey_RightBracket},
+    {UiKey::GraveAccent, ImGuiKey_GraveAccent},
+    {UiKey::CapsLock, ImGuiKey_CapsLock},
+    {UiKey::ScrollLock, ImGuiKey_ScrollLock},
+    {UiKey::NumLock, ImGuiKey_NumLock},
+    {UiKey::PrintScreen, ImGuiKey_PrintScreen},
+    {UiKey::Pause, ImGuiKey_Pause},
+    {UiKey::D0, ImGuiKey_0},
+    {UiKey::D1, ImGuiKey_1},
+    {UiKey::D2, ImGuiKey_2},
+    {UiKey::D3, ImGuiKey_3},
+    {UiKey::D4, ImGuiKey_4},
+    {UiKey::D5, ImGuiKey_5},
+    {UiKey::D6, ImGuiKey_6},
+    {UiKey::D7, ImGuiKey_7},
+    {UiKey::D8, ImGuiKey_8},
+    {UiKey::D9, ImGuiKey_9},
+    {UiKey::A, ImGuiKey_A},
+    {UiKey::B, ImGuiKey_B},
+    {UiKey::C, ImGuiKey_C},
+    {UiKey::D, ImGuiKey_D},
+    {UiKey::E, ImGuiKey_E},
+    {UiKey::F, ImGuiKey_F},
+    {UiKey::G, ImGuiKey_G},
+    {UiKey::H, ImGuiKey_H},
+    {UiKey::I, ImGuiKey_I},
+    {UiKey::J, ImGuiKey_J},
+    {UiKey::K, ImGuiKey_K},
+    {UiKey::L, ImGuiKey_L},
+    {UiKey::M, ImGuiKey_M},
+    {UiKey::N, ImGuiKey_N},
+    {UiKey::O, ImGuiKey_O},
+    {UiKey::P, ImGuiKey_P},
+    {UiKey::Q, ImGuiKey_Q},
+    {UiKey::R, ImGuiKey_R},
+    {UiKey::S, ImGuiKey_S},
+    {UiKey::T, ImGuiKey_T},
+    {UiKey::U, ImGuiKey_U},
+    {UiKey::V, ImGuiKey_V},
+    {UiKey::W, ImGuiKey_W},
+    {UiKey::X, ImGuiKey_X},
+    {UiKey::Y, ImGuiKey_Y},
+    {UiKey::Z, ImGuiKey_Z},
+    {UiKey::F1, ImGuiKey_F1},
+    {UiKey::F2, ImGuiKey_F2},
+    {UiKey::F3, ImGuiKey_F3},
+    {UiKey::F4, ImGuiKey_F4},
+    {UiKey::F5, ImGuiKey_F5},
+    {UiKey::F6, ImGuiKey_F6},
+    {UiKey::F7, ImGuiKey_F7},
+    {UiKey::F8, ImGuiKey_F8},
+    {UiKey::F9, ImGuiKey_F9},
+    {UiKey::F10, ImGuiKey_F10},
+    {UiKey::F11, ImGuiKey_F11},
+    {UiKey::F12, ImGuiKey_F12},
+    {UiKey::Keypad0, ImGuiKey_Keypad0},
+    {UiKey::Keypad1, ImGuiKey_Keypad1},
+    {UiKey::Keypad2, ImGuiKey_Keypad2},
+    {UiKey::Keypad3, ImGuiKey_Keypad3},
+    {UiKey::Keypad4, ImGuiKey_Keypad4},
+    {UiKey::Keypad5, ImGuiKey_Keypad5},
+    {UiKey::Keypad6, ImGuiKey_Keypad6},
+    {UiKey::Keypad7, ImGuiKey_Keypad7},
+    {UiKey::Keypad8, ImGuiKey_Keypad8},
+    {UiKey::Keypad9, ImGuiKey_Keypad9},
+    {UiKey::KeypadDecimal, ImGuiKey_KeypadDecimal},
+    {UiKey::KeypadDivide, ImGuiKey_KeypadDivide},
+    {UiKey::KeypadMultiply, ImGuiKey_KeypadMultiply},
+    {UiKey::KeypadSubtract, ImGuiKey_KeypadSubtract},
+    {UiKey::KeypadAdd, ImGuiKey_KeypadAdd},
+    {UiKey::KeypadEnter, ImGuiKey_KeypadEnter},
+    {UiKey::KeypadEqual, ImGuiKey_KeypadEqual},
+    {UiKey::LeftControl, ImGuiKey_LeftCtrl},
+    {UiKey::LeftShift, ImGuiKey_LeftShift},
+    {UiKey::LeftAlt, ImGuiKey_LeftAlt},
+    {UiKey::LeftSuper, ImGuiKey_LeftSuper},
+    {UiKey::RightControl, ImGuiKey_RightCtrl},
+    {UiKey::RightShift, ImGuiKey_RightShift},
+    {UiKey::RightAlt, ImGuiKey_RightAlt},
+    {UiKey::RightSuper, ImGuiKey_RightSuper},
+};
+
+constexpr std::pair<UiGamepadButton, ImGuiKey> gamepadButtonPairs[] = {
+    {UiGamepadButton::FaceLeft, ImGuiKey_GamepadFaceLeft},
+    {UiGamepadButton::FaceRight, ImGuiKey_GamepadFaceRight},
+    {UiGamepadButton::FaceUp, ImGuiKey_GamepadFaceUp},
+    {UiGamepadButton::FaceDown, ImGuiKey_GamepadFaceDown},
+    {UiGamepadButton::DpadLeft, ImGuiKey_GamepadDpadLeft},
+    {UiGamepadButton::DpadRight, ImGuiKey_GamepadDpadRight},
+    {UiGamepadButton::DpadUp, ImGuiKey_GamepadDpadUp},
+    {UiGamepadButton::DpadDown, ImGuiKey_GamepadDpadDown},
+    {UiGamepadButton::LeftShoulder, ImGuiKey_GamepadL1},
+    {UiGamepadButton::RightShoulder, ImGuiKey_GamepadR1},
+    {UiGamepadButton::LeftTrigger, ImGuiKey_GamepadL2},
+    {UiGamepadButton::RightTrigger, ImGuiKey_GamepadR2},
+    {UiGamepadButton::LeftStick, ImGuiKey_GamepadL3},
+    {UiGamepadButton::RightStick, ImGuiKey_GamepadR3},
+    {UiGamepadButton::Start, ImGuiKey_GamepadStart},
+    {UiGamepadButton::Back, ImGuiKey_GamepadBack},
+};
+
+constexpr std::pair<UiColor, ImGuiCol> colorPairs[] = {
+    {UiColor::Text, ImGuiCol_Text},
+    {UiColor::TextDisabled, ImGuiCol_TextDisabled},
+    {UiColor::WindowBackground, ImGuiCol_WindowBg},
+    {UiColor::ChildBackground, ImGuiCol_ChildBg},
+    {UiColor::PopupBackground, ImGuiCol_PopupBg},
+    {UiColor::Border, ImGuiCol_Border},
+    {UiColor::BorderShadow, ImGuiCol_BorderShadow},
+    {UiColor::FrameBackground, ImGuiCol_FrameBg},
+    {UiColor::FrameHovered, ImGuiCol_FrameBgHovered},
+    {UiColor::FrameActive, ImGuiCol_FrameBgActive},
+    {UiColor::TitleBackground, ImGuiCol_TitleBg},
+    {UiColor::TitleBackgroundActive, ImGuiCol_TitleBgActive},
+    {UiColor::TitleBackgroundCollapsed, ImGuiCol_TitleBgCollapsed},
+    {UiColor::MenuBarBackground, ImGuiCol_MenuBarBg},
+    {UiColor::ScrollbarBackground, ImGuiCol_ScrollbarBg},
+    {UiColor::ScrollbarGrab, ImGuiCol_ScrollbarGrab},
+    {UiColor::ScrollbarGrabHovered, ImGuiCol_ScrollbarGrabHovered},
+    {UiColor::ScrollbarGrabActive, ImGuiCol_ScrollbarGrabActive},
+    {UiColor::CheckMark, ImGuiCol_CheckMark},
+    {UiColor::SliderGrab, ImGuiCol_SliderGrab},
+    {UiColor::SliderGrabActive, ImGuiCol_SliderGrabActive},
+    {UiColor::Button, ImGuiCol_Button},
+    {UiColor::ButtonHovered, ImGuiCol_ButtonHovered},
+    {UiColor::ButtonActive, ImGuiCol_ButtonActive},
+    {UiColor::Header, ImGuiCol_Header},
+    {UiColor::HeaderHovered, ImGuiCol_HeaderHovered},
+    {UiColor::HeaderActive, ImGuiCol_HeaderActive},
+    {UiColor::Separator, ImGuiCol_Separator},
+    {UiColor::SeparatorHovered, ImGuiCol_SeparatorHovered},
+    {UiColor::SeparatorActive, ImGuiCol_SeparatorActive},
+    {UiColor::ResizeGrip, ImGuiCol_ResizeGrip},
+    {UiColor::ResizeGripHovered, ImGuiCol_ResizeGripHovered},
+    {UiColor::ResizeGripActive, ImGuiCol_ResizeGripActive},
+    {UiColor::Tab, ImGuiCol_Tab},
+    {UiColor::TabHovered, ImGuiCol_TabHovered},
+    {UiColor::TabActive, ImGuiCol_TabActive},
+    {UiColor::TabUnfocused, ImGuiCol_TabUnfocused},
+    {UiColor::TabUnfocusedActive, ImGuiCol_TabUnfocusedActive},
+    {UiColor::PlotLines, ImGuiCol_PlotLines},
+    {UiColor::PlotLinesHovered, ImGuiCol_PlotLinesHovered},
+    {UiColor::PlotHistogram, ImGuiCol_PlotHistogram},
+    {UiColor::PlotHistogramHovered, ImGuiCol_PlotHistogramHovered},
+    {UiColor::TableHeaderBackground, ImGuiCol_TableHeaderBg},
+    {UiColor::TableBorderStrong, ImGuiCol_TableBorderStrong},
+    {UiColor::TableBorderLight, ImGuiCol_TableBorderLight},
+    {UiColor::TableRowBackground, ImGuiCol_TableRowBg},
+    {UiColor::TableRowBackgroundAlt, ImGuiCol_TableRowBgAlt},
+    {UiColor::TextSelectedBackground, ImGuiCol_TextSelectedBg},
+    {UiColor::DragDropTarget, ImGuiCol_DragDropTarget},
+    {UiColor::NavHighlight, ImGuiCol_NavHighlight},
+    {UiColor::NavWindowingHighlight, ImGuiCol_NavWindowingHighlight},
+    {UiColor::NavWindowingDimBackground, ImGuiCol_NavWindowingDimBg},
+    {UiColor::ModalWindowDimBackground, ImGuiCol_ModalWindowDimBg},
+};
+
+constexpr std::pair<UiStyleVariable, ImGuiStyleVar> styleVariablePairs[] = {
+    {UiStyleVariable::Alpha, ImGuiStyleVar_Alpha},
+    {UiStyleVariable::DisabledAlpha, ImGuiStyleVar_DisabledAlpha},
+    {UiStyleVariable::WindowRounding, ImGuiStyleVar_WindowRounding},
+    {UiStyleVariable::WindowBorderSize, ImGuiStyleVar_WindowBorderSize},
+    {UiStyleVariable::ChildRounding, ImGuiStyleVar_ChildRounding},
+    {UiStyleVariable::ChildBorderSize, ImGuiStyleVar_ChildBorderSize},
+    {UiStyleVariable::PopupRounding, ImGuiStyleVar_PopupRounding},
+    {UiStyleVariable::PopupBorderSize, ImGuiStyleVar_PopupBorderSize},
+    {UiStyleVariable::FrameRounding, ImGuiStyleVar_FrameRounding},
+    {UiStyleVariable::FrameBorderSize, ImGuiStyleVar_FrameBorderSize},
+    {UiStyleVariable::IndentSpacing, ImGuiStyleVar_IndentSpacing},
+    {UiStyleVariable::ScrollbarSize, ImGuiStyleVar_ScrollbarSize},
+    {UiStyleVariable::ScrollbarRounding, ImGuiStyleVar_ScrollbarRounding},
+    {UiStyleVariable::GrabRounding, ImGuiStyleVar_GrabRounding},
+    {UiStyleVariable::GrabMinSize, ImGuiStyleVar_GrabMinSize},
+    {UiStyleVariable::TabRounding, ImGuiStyleVar_TabRounding},
+    {UiStyleVariable::TabBorderSize, ImGuiStyleVar_TabBorderSize},
+    {UiStyleVariable::TabBarBorderSize, ImGuiStyleVar_TabBarBorderSize},
+    {UiStyleVariable::TabBarOverlineSize, ImGuiStyleVar_TabBarOverlineSize},
+    {UiStyleVariable::ImageBorderSize, ImGuiStyleVar_ImageBorderSize},
+    {UiStyleVariable::TableAngledHeadersAngle, ImGuiStyleVar_TableAngledHeadersAngle},
+    {UiStyleVariable::SeparatorTextBorderSize, ImGuiStyleVar_SeparatorTextBorderSize},
+};
+
+constexpr std::pair<UiMouseCursor, ImGuiMouseCursor> mouseCursorPairs[] = {
+    {UiMouseCursor::None, ImGuiMouseCursor_None},
+    {UiMouseCursor::Arrow, ImGuiMouseCursor_Arrow},
+    {UiMouseCursor::TextInput, ImGuiMouseCursor_TextInput},
+    {UiMouseCursor::ResizeAll, ImGuiMouseCursor_ResizeAll},
+    {UiMouseCursor::ResizeNS, ImGuiMouseCursor_ResizeNS},
+    {UiMouseCursor::ResizeEW, ImGuiMouseCursor_ResizeEW},
+    {UiMouseCursor::ResizeNESW, ImGuiMouseCursor_ResizeNESW},
+    {UiMouseCursor::ResizeNWSE, ImGuiMouseCursor_ResizeNWSE},
+    {UiMouseCursor::Hand, ImGuiMouseCursor_Hand},
+    {UiMouseCursor::NotAllowed, ImGuiMouseCursor_NotAllowed},
+};
+
+constexpr std::pair<UiTableBgTarget, ImGuiTableBgTarget> tableBgTargetPairs[] = {
+    {UiTableBgTarget::None, ImGuiTableBgTarget_None},
+    {UiTableBgTarget::RowBg0, ImGuiTableBgTarget_RowBg0},
+    {UiTableBgTarget::RowBg1, ImGuiTableBgTarget_RowBg1},
+    {UiTableBgTarget::CellBg, ImGuiTableBgTarget_CellBg},
+};
+
+// O(1) lookup tables compiled from the pair tables: unmapped slots keep the
+// enum's fallback, each pair fills its engine-value slot. The same pattern
+// the window module's GLFW key map uses.
+
+constexpr auto nativeKeyTable = [] {
+    std::array<ImGuiKey, static_cast<std::size_t>(UiKey::RightSuper) + 1> table{};
+    for (ImGuiKey &entry : table)
+    {
+        entry = ImGuiKey_None;
+    }
+    for (const auto &pair : keyPairs)
+    {
+        table[static_cast<std::size_t>(pair.first)] = pair.second;
+    }
+    return table;
+}();
+
+constexpr auto nativeGamepadButtonTable = [] {
+    std::array<ImGuiKey, static_cast<std::size_t>(UiGamepadButton::Back) + 1> table{};
+    for (ImGuiKey &entry : table)
+    {
+        entry = ImGuiKey_None;
+    }
+    for (const auto &pair : gamepadButtonPairs)
+    {
+        table[static_cast<std::size_t>(pair.first)] = pair.second;
+    }
+    return table;
+}();
+
+constexpr auto nativeColorTable = [] {
+    std::array<ImGuiCol, static_cast<std::size_t>(UiColor::ModalWindowDimBackground) + 1> table{};
+    for (ImGuiCol &entry : table)
+    {
+        entry = ImGuiCol_Text;
+    }
+    for (const auto &pair : colorPairs)
+    {
+        table[static_cast<std::size_t>(pair.first)] = pair.second;
+    }
+    return table;
+}();
+
+constexpr auto nativeStyleVariableTable = [] {
+    std::array<ImGuiStyleVar, static_cast<std::size_t>(UiStyleVariable::SeparatorTextBorderSize) + 1> table{};
+    for (ImGuiStyleVar &entry : table)
+    {
+        entry = ImGuiStyleVar_Alpha;
+    }
+    for (const auto &pair : styleVariablePairs)
+    {
+        table[static_cast<std::size_t>(pair.first)] = pair.second;
+    }
+    return table;
+}();
+
+constexpr auto nativeMouseCursorTable = [] {
+    std::array<ImGuiMouseCursor, static_cast<std::size_t>(UiMouseCursor::NotAllowed) + 1> table{};
+    for (ImGuiMouseCursor &entry : table)
+    {
+        entry = ImGuiMouseCursor_Arrow;
+    }
+    for (const auto &pair : mouseCursorPairs)
+    {
+        table[static_cast<std::size_t>(pair.first)] = pair.second;
+    }
+    return table;
+}();
+
+constexpr auto publicMouseCursorTable = [] {
+    // ImGuiMouseCursor_None is -1, so the reverse table is indexed with
+    // cursor + 1 (slot 0 is None).
+    std::array<UiMouseCursor, static_cast<std::size_t>(ImGuiMouseCursor_COUNT) + 1> table{};
+    for (UiMouseCursor &entry : table)
+    {
+        entry = UiMouseCursor::Arrow;
+    }
+    for (const auto &pair : mouseCursorPairs)
+    {
+        table[static_cast<std::size_t>(pair.second + 1)] = pair.first;
+    }
+    return table;
+}();
+
+constexpr auto nativeTableBgTargetTable = [] {
+    std::array<ImGuiTableBgTarget, static_cast<std::size_t>(UiTableBgTarget::CellBg) + 1> table{};
+    for (ImGuiTableBgTarget &entry : table)
+    {
+        entry = ImGuiTableBgTarget_None;
+    }
+    for (const auto &pair : tableBgTargetPairs)
+    {
+        table[static_cast<std::size_t>(pair.first)] = pair.second;
+    }
+    return table;
+}();
+
+constexpr FlagMapping windowFlagTable[] = {
+    {static_cast<std::uint32_t>(UiWindowFlags::NoTitleBar), ImGuiWindowFlags_NoTitleBar},
+    {static_cast<std::uint32_t>(UiWindowFlags::NoResize), ImGuiWindowFlags_NoResize},
+    {static_cast<std::uint32_t>(UiWindowFlags::NoMove), ImGuiWindowFlags_NoMove},
+    {static_cast<std::uint32_t>(UiWindowFlags::NoScrollbar), ImGuiWindowFlags_NoScrollbar},
+    {static_cast<std::uint32_t>(UiWindowFlags::NoCollapse), ImGuiWindowFlags_NoCollapse},
+    {static_cast<std::uint32_t>(UiWindowFlags::AlwaysAutoResize), ImGuiWindowFlags_AlwaysAutoResize},
+    {static_cast<std::uint32_t>(UiWindowFlags::NoBackground), ImGuiWindowFlags_NoBackground},
+    {static_cast<std::uint32_t>(UiWindowFlags::NoSavedSettings), ImGuiWindowFlags_NoSavedSettings},
+    {static_cast<std::uint32_t>(UiWindowFlags::MenuBar), ImGuiWindowFlags_MenuBar},
+    {static_cast<std::uint32_t>(UiWindowFlags::NoBringToFront), ImGuiWindowFlags_NoBringToFrontOnFocus},
+    {static_cast<std::uint32_t>(UiWindowFlags::NoNavigation), ImGuiWindowFlags_NoNav},
+    {static_cast<std::uint32_t>(UiWindowFlags::HorizontalScrollbar), ImGuiWindowFlags_HorizontalScrollbar},
+    {static_cast<std::uint32_t>(UiWindowFlags::NoFocusOnAppearing), ImGuiWindowFlags_NoFocusOnAppearing},
+    {static_cast<std::uint32_t>(UiWindowFlags::NoNavInputs), ImGuiWindowFlags_NoNavInputs},
+    {static_cast<std::uint32_t>(UiWindowFlags::NoNavFocus), ImGuiWindowFlags_NoNavFocus},
+};
+
+constexpr FlagMapping childFlagTable[] = {
+    {static_cast<std::uint32_t>(UiChildFlags::Border), ImGuiChildFlags_Border},
+    {static_cast<std::uint32_t>(UiChildFlags::AlwaysUseWindowPadding), ImGuiChildFlags_AlwaysUseWindowPadding},
+    {static_cast<std::uint32_t>(UiChildFlags::ResizeX), ImGuiChildFlags_ResizeX},
+    {static_cast<std::uint32_t>(UiChildFlags::ResizeY), ImGuiChildFlags_ResizeY},
+    {static_cast<std::uint32_t>(UiChildFlags::AutoResizeX), ImGuiChildFlags_AutoResizeX},
+    {static_cast<std::uint32_t>(UiChildFlags::AutoResizeY), ImGuiChildFlags_AutoResizeY},
+    {static_cast<std::uint32_t>(UiChildFlags::AlwaysAutoResize), ImGuiChildFlags_AlwaysAutoResize},
+    {static_cast<std::uint32_t>(UiChildFlags::FrameStyle), ImGuiChildFlags_FrameStyle},
+    {static_cast<std::uint32_t>(UiChildFlags::NavFlattened), ImGuiChildFlags_NavFlattened},
+};
+
+constexpr FlagMapping treeNodeFlagTable[] = {
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::Selected), ImGuiTreeNodeFlags_Selected},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::Framed), ImGuiTreeNodeFlags_Framed},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::AllowItemOverlap), ImGuiTreeNodeFlags_AllowItemOverlap},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::NoTreePushOnOpen), ImGuiTreeNodeFlags_NoTreePushOnOpen},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::NoAutoOpenOnLog), ImGuiTreeNodeFlags_NoAutoOpenOnLog},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::DefaultOpen), ImGuiTreeNodeFlags_DefaultOpen},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::OpenOnDoubleClick), ImGuiTreeNodeFlags_OpenOnDoubleClick},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::OpenOnArrow), ImGuiTreeNodeFlags_OpenOnArrow},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::Leaf), ImGuiTreeNodeFlags_Leaf},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::Bullet), ImGuiTreeNodeFlags_Bullet},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::FramePadding), ImGuiTreeNodeFlags_FramePadding},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::SpanAvailWidth), ImGuiTreeNodeFlags_SpanAvailWidth},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::SpanFullWidth), ImGuiTreeNodeFlags_SpanFullWidth},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::SpanAllColumns), ImGuiTreeNodeFlags_SpanAllColumns},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::NavLeftJumpsBackHere), ImGuiTreeNodeFlags_NavLeftJumpsBackHere},
+    {static_cast<std::uint32_t>(UiTreeNodeFlags::CollapsingHeader), ImGuiTreeNodeFlags_CollapsingHeader},
+};
+
+constexpr FlagMapping selectableFlagTable[] = {
+    {static_cast<std::uint32_t>(UiSelectableFlags::NoAutoClosePopups), ImGuiSelectableFlags_NoAutoClosePopups},
+    {static_cast<std::uint32_t>(UiSelectableFlags::SpanAllColumns), ImGuiSelectableFlags_SpanAllColumns},
+    {static_cast<std::uint32_t>(UiSelectableFlags::AllowDoubleClick), ImGuiSelectableFlags_AllowDoubleClick},
+    {static_cast<std::uint32_t>(UiSelectableFlags::Disabled), ImGuiSelectableFlags_Disabled},
+    {static_cast<std::uint32_t>(UiSelectableFlags::AllowItemOverlap), ImGuiSelectableFlags_AllowItemOverlap},
+};
+
+constexpr FlagMapping popupFlagTable[] = {
+    {static_cast<std::uint32_t>(UiPopupFlags::MouseButtonLeft), ImGuiPopupFlags_MouseButtonLeft},
+    {static_cast<std::uint32_t>(UiPopupFlags::MouseButtonRight), ImGuiPopupFlags_MouseButtonRight},
+    {static_cast<std::uint32_t>(UiPopupFlags::MouseButtonMiddle), ImGuiPopupFlags_MouseButtonMiddle},
+    {static_cast<std::uint32_t>(UiPopupFlags::NoOpenOverExistingPopup), ImGuiPopupFlags_NoOpenOverExistingPopup},
+    {static_cast<std::uint32_t>(UiPopupFlags::NoOpenOverItems), ImGuiPopupFlags_NoOpenOverItems},
+    {static_cast<std::uint32_t>(UiPopupFlags::AnyPopupId), ImGuiPopupFlags_AnyPopupId},
+    {static_cast<std::uint32_t>(UiPopupFlags::AnyPopupLevel), ImGuiPopupFlags_AnyPopupLevel},
+};
+
+constexpr FlagMapping tabBarFlagTable[] = {
+    {static_cast<std::uint32_t>(UiTabBarFlags::Reorderable), ImGuiTabBarFlags_Reorderable},
+    {static_cast<std::uint32_t>(UiTabBarFlags::AutoSelectNewTabs), ImGuiTabBarFlags_AutoSelectNewTabs},
+    {static_cast<std::uint32_t>(UiTabBarFlags::TabListPopupButton), ImGuiTabBarFlags_TabListPopupButton},
+    {static_cast<std::uint32_t>(UiTabBarFlags::NoCloseWithMiddleMouseButton),
+        ImGuiTabBarFlags_NoCloseWithMiddleMouseButton},
+    {static_cast<std::uint32_t>(UiTabBarFlags::NoTabListScrollingButtons),
+        ImGuiTabBarFlags_NoTabListScrollingButtons},
+    {static_cast<std::uint32_t>(UiTabBarFlags::NoTooltip), ImGuiTabBarFlags_NoTooltip},
+    {static_cast<std::uint32_t>(UiTabBarFlags::DrawSelectedOverline), ImGuiTabBarFlags_DrawSelectedOverline},
+    {static_cast<std::uint32_t>(UiTabBarFlags::FittingPolicyResizeDown), ImGuiTabBarFlags_FittingPolicyResizeDown},
+    {static_cast<std::uint32_t>(UiTabBarFlags::FittingPolicyScroll), ImGuiTabBarFlags_FittingPolicyScroll},
+};
+
+constexpr FlagMapping tabItemFlagTable[] = {
+    {static_cast<std::uint32_t>(UiTabItemFlags::UnsavedDocument), ImGuiTabItemFlags_UnsavedDocument},
+    {static_cast<std::uint32_t>(UiTabItemFlags::SetSelected), ImGuiTabItemFlags_SetSelected},
+    {static_cast<std::uint32_t>(UiTabItemFlags::NoCloseWithMiddleMouseButton),
+        ImGuiTabItemFlags_NoCloseWithMiddleMouseButton},
+    {static_cast<std::uint32_t>(UiTabItemFlags::NoPushId), ImGuiTabItemFlags_NoPushId},
+    {static_cast<std::uint32_t>(UiTabItemFlags::NoTooltip), ImGuiTabItemFlags_NoTooltip},
+    {static_cast<std::uint32_t>(UiTabItemFlags::NoReorder), ImGuiTabItemFlags_NoReorder},
+    {static_cast<std::uint32_t>(UiTabItemFlags::Leading), ImGuiTabItemFlags_Leading},
+    {static_cast<std::uint32_t>(UiTabItemFlags::Trailing), ImGuiTabItemFlags_Trailing},
+};
+
+constexpr FlagMapping tableFlagTable[] = {
+    {static_cast<std::uint32_t>(UiTableFlags::Resizable), ImGuiTableFlags_Resizable},
+    {static_cast<std::uint32_t>(UiTableFlags::Reorderable), ImGuiTableFlags_Reorderable},
+    {static_cast<std::uint32_t>(UiTableFlags::Hideable), ImGuiTableFlags_Hideable},
+    {static_cast<std::uint32_t>(UiTableFlags::Sortable), ImGuiTableFlags_Sortable},
+    {static_cast<std::uint32_t>(UiTableFlags::NoSavedSettings), ImGuiTableFlags_NoSavedSettings},
+    {static_cast<std::uint32_t>(UiTableFlags::ContextMenuInBody), ImGuiTableFlags_ContextMenuInBody},
+    {static_cast<std::uint32_t>(UiTableFlags::RowBackground), ImGuiTableFlags_RowBg},
+    {static_cast<std::uint32_t>(UiTableFlags::BordersInnerHorizontal), ImGuiTableFlags_BordersInnerH},
+    {static_cast<std::uint32_t>(UiTableFlags::BordersOuterHorizontal), ImGuiTableFlags_BordersOuterH},
+    {static_cast<std::uint32_t>(UiTableFlags::BordersInnerVertical), ImGuiTableFlags_BordersInnerV},
+    {static_cast<std::uint32_t>(UiTableFlags::BordersOuterVertical), ImGuiTableFlags_BordersOuterV},
+    {static_cast<std::uint32_t>(UiTableFlags::NoBordersInBody), ImGuiTableFlags_NoBordersInBody},
+    {static_cast<std::uint32_t>(UiTableFlags::NoBordersInBodyUntilResize), ImGuiTableFlags_NoBordersInBodyUntilResize},
+    {static_cast<std::uint32_t>(UiTableFlags::SizingFixedFit), ImGuiTableFlags_SizingFixedFit},
+    {static_cast<std::uint32_t>(UiTableFlags::SizingFixedSame), ImGuiTableFlags_SizingFixedSame},
+    {static_cast<std::uint32_t>(UiTableFlags::SizingStretchProp), ImGuiTableFlags_SizingStretchProp},
+    {static_cast<std::uint32_t>(UiTableFlags::SizingStretchSame), ImGuiTableFlags_SizingStretchSame},
+    {static_cast<std::uint32_t>(UiTableFlags::NoHostExtendX), ImGuiTableFlags_NoHostExtendX},
+    {static_cast<std::uint32_t>(UiTableFlags::NoHostExtendY), ImGuiTableFlags_NoHostExtendY},
+    {static_cast<std::uint32_t>(UiTableFlags::NoKeepColumnsVisible), ImGuiTableFlags_NoKeepColumnsVisible},
+    {static_cast<std::uint32_t>(UiTableFlags::PreciseWidths), ImGuiTableFlags_PreciseWidths},
+    {static_cast<std::uint32_t>(UiTableFlags::NoClip), ImGuiTableFlags_NoClip},
+    {static_cast<std::uint32_t>(UiTableFlags::PadOuterX), ImGuiTableFlags_PadOuterX},
+    {static_cast<std::uint32_t>(UiTableFlags::NoPadOuterX), ImGuiTableFlags_NoPadOuterX},
+    {static_cast<std::uint32_t>(UiTableFlags::NoPadInnerX), ImGuiTableFlags_NoPadInnerX},
+    {static_cast<std::uint32_t>(UiTableFlags::ScrollX), ImGuiTableFlags_ScrollX},
+    {static_cast<std::uint32_t>(UiTableFlags::ScrollY), ImGuiTableFlags_ScrollY},
+    {static_cast<std::uint32_t>(UiTableFlags::SortMulti), ImGuiTableFlags_SortMulti},
+    {static_cast<std::uint32_t>(UiTableFlags::SortTristate), ImGuiTableFlags_SortTristate},
+};
+
+constexpr FlagMapping tableColumnFlagTable[] = {
+    {static_cast<std::uint32_t>(UiTableColumnFlags::DefaultSort), ImGuiTableColumnFlags_DefaultSort},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::IndentEnable), ImGuiTableColumnFlags_IndentEnable},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::NoHeaderLabel), ImGuiTableColumnFlags_NoHeaderLabel},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::NoHeaderWidth), ImGuiTableColumnFlags_NoHeaderWidth},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::NoHide), ImGuiTableColumnFlags_NoHide},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::NoClip), ImGuiTableColumnFlags_NoClip},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::NoSort), ImGuiTableColumnFlags_NoSort},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::NoSortAscending), ImGuiTableColumnFlags_NoSortAscending},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::NoSortDescending), ImGuiTableColumnFlags_NoSortDescending},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::NoReorder), ImGuiTableColumnFlags_NoReorder},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::NoResize), ImGuiTableColumnFlags_NoResize},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::WidthFixed), ImGuiTableColumnFlags_WidthFixed},
+    {static_cast<std::uint32_t>(UiTableColumnFlags::WidthStretch), ImGuiTableColumnFlags_WidthStretch},
+};
+
+constexpr FlagMapping tableRowFlagTable[] = {
+    {static_cast<std::uint32_t>(UiTableRowFlags::Headers), ImGuiTableRowFlags_Headers},
+};
+
+constexpr FlagMapping colorEditFlagTable[] = {
+    {static_cast<std::uint32_t>(UiColorEditFlags::NoAlpha), ImGuiColorEditFlags_NoAlpha},
+    {static_cast<std::uint32_t>(UiColorEditFlags::NoPicker), ImGuiColorEditFlags_NoPicker},
+    {static_cast<std::uint32_t>(UiColorEditFlags::NoOptions), ImGuiColorEditFlags_NoOptions},
+    {static_cast<std::uint32_t>(UiColorEditFlags::NoSmallPreview), ImGuiColorEditFlags_NoSmallPreview},
+    {static_cast<std::uint32_t>(UiColorEditFlags::NoInputs), ImGuiColorEditFlags_NoInputs},
+    {static_cast<std::uint32_t>(UiColorEditFlags::NoTooltip), ImGuiColorEditFlags_NoTooltip},
+    {static_cast<std::uint32_t>(UiColorEditFlags::NoDragDrop), ImGuiColorEditFlags_NoDragDrop},
+    {static_cast<std::uint32_t>(UiColorEditFlags::NoBorder), ImGuiColorEditFlags_NoBorder},
+    {static_cast<std::uint32_t>(UiColorEditFlags::AlphaBar), ImGuiColorEditFlags_AlphaBar},
+    {static_cast<std::uint32_t>(UiColorEditFlags::AlphaPreview), ImGuiColorEditFlags_AlphaPreview},
+    {static_cast<std::uint32_t>(UiColorEditFlags::AlphaPreviewHalf), ImGuiColorEditFlags_AlphaPreviewHalf},
+    {static_cast<std::uint32_t>(UiColorEditFlags::DisplayRGB), ImGuiColorEditFlags_DisplayRGB},
+    {static_cast<std::uint32_t>(UiColorEditFlags::DisplayHSV), ImGuiColorEditFlags_DisplayHSV},
+    {static_cast<std::uint32_t>(UiColorEditFlags::DisplayHex), ImGuiColorEditFlags_DisplayHex},
+    {static_cast<std::uint32_t>(UiColorEditFlags::Uint8), ImGuiColorEditFlags_Uint8},
+    {static_cast<std::uint32_t>(UiColorEditFlags::Float), ImGuiColorEditFlags_Float},
+    {static_cast<std::uint32_t>(UiColorEditFlags::PickerHueBar), ImGuiColorEditFlags_PickerHueBar},
+    {static_cast<std::uint32_t>(UiColorEditFlags::PickerHueWheel), ImGuiColorEditFlags_PickerHueWheel},
+    {static_cast<std::uint32_t>(UiColorEditFlags::InputRGB), ImGuiColorEditFlags_InputRGB},
+    {static_cast<std::uint32_t>(UiColorEditFlags::InputHSV), ImGuiColorEditFlags_InputHSV},
+};
+
+} // namespace
+
+// Dense enums index their lookup tables directly; out-of-range values keep
+// the fallback the previous switches returned.
+
 ImGuiKey nativeKey(UiKey key) noexcept
 {
-    switch (key)
-    {
-    case UiKey::Tab:
-        return ImGuiKey_Tab;
-    case UiKey::Left:
-        return ImGuiKey_LeftArrow;
-    case UiKey::Right:
-        return ImGuiKey_RightArrow;
-    case UiKey::Up:
-        return ImGuiKey_UpArrow;
-    case UiKey::Down:
-        return ImGuiKey_DownArrow;
-    case UiKey::PageUp:
-        return ImGuiKey_PageUp;
-    case UiKey::PageDown:
-        return ImGuiKey_PageDown;
-    case UiKey::Home:
-        return ImGuiKey_Home;
-    case UiKey::End:
-        return ImGuiKey_End;
-    case UiKey::Insert:
-        return ImGuiKey_Insert;
-    case UiKey::Delete:
-        return ImGuiKey_Delete;
-    case UiKey::Backspace:
-        return ImGuiKey_Backspace;
-    case UiKey::Space:
-        return ImGuiKey_Space;
-    case UiKey::Enter:
-        return ImGuiKey_Enter;
-    case UiKey::Escape:
-        return ImGuiKey_Escape;
-    case UiKey::Apostrophe:
-        return ImGuiKey_Apostrophe;
-    case UiKey::Comma:
-        return ImGuiKey_Comma;
-    case UiKey::Minus:
-        return ImGuiKey_Minus;
-    case UiKey::Period:
-        return ImGuiKey_Period;
-    case UiKey::Slash:
-        return ImGuiKey_Slash;
-    case UiKey::Semicolon:
-        return ImGuiKey_Semicolon;
-    case UiKey::Equal:
-        return ImGuiKey_Equal;
-    case UiKey::LeftBracket:
-        return ImGuiKey_LeftBracket;
-    case UiKey::Backslash:
-        return ImGuiKey_Backslash;
-    case UiKey::RightBracket:
-        return ImGuiKey_RightBracket;
-    case UiKey::GraveAccent:
-        return ImGuiKey_GraveAccent;
-    case UiKey::CapsLock:
-        return ImGuiKey_CapsLock;
-    case UiKey::ScrollLock:
-        return ImGuiKey_ScrollLock;
-    case UiKey::NumLock:
-        return ImGuiKey_NumLock;
-    case UiKey::PrintScreen:
-        return ImGuiKey_PrintScreen;
-    case UiKey::Pause:
-        return ImGuiKey_Pause;
-    case UiKey::KeypadDecimal:
-        return ImGuiKey_KeypadDecimal;
-    case UiKey::KeypadDivide:
-        return ImGuiKey_KeypadDivide;
-    case UiKey::KeypadMultiply:
-        return ImGuiKey_KeypadMultiply;
-    case UiKey::KeypadSubtract:
-        return ImGuiKey_KeypadSubtract;
-    case UiKey::KeypadAdd:
-        return ImGuiKey_KeypadAdd;
-    case UiKey::KeypadEnter:
-        return ImGuiKey_KeypadEnter;
-    case UiKey::KeypadEqual:
-        return ImGuiKey_KeypadEqual;
-    case UiKey::LeftControl:
-        return ImGuiKey_LeftCtrl;
-    case UiKey::LeftShift:
-        return ImGuiKey_LeftShift;
-    case UiKey::LeftAlt:
-        return ImGuiKey_LeftAlt;
-    case UiKey::LeftSuper:
-        return ImGuiKey_LeftSuper;
-    case UiKey::RightControl:
-        return ImGuiKey_RightCtrl;
-    case UiKey::RightShift:
-        return ImGuiKey_RightShift;
-    case UiKey::RightAlt:
-        return ImGuiKey_RightAlt;
-    case UiKey::RightSuper:
-        return ImGuiKey_RightSuper;
-    case UiKey::D0:
-        return ImGuiKey_0;
-    case UiKey::D1:
-        return ImGuiKey_1;
-    case UiKey::D2:
-        return ImGuiKey_2;
-    case UiKey::D3:
-        return ImGuiKey_3;
-    case UiKey::D4:
-        return ImGuiKey_4;
-    case UiKey::D5:
-        return ImGuiKey_5;
-    case UiKey::D6:
-        return ImGuiKey_6;
-    case UiKey::D7:
-        return ImGuiKey_7;
-    case UiKey::D8:
-        return ImGuiKey_8;
-    case UiKey::D9:
-        return ImGuiKey_9;
-    case UiKey::A:
-        return ImGuiKey_A;
-    case UiKey::B:
-        return ImGuiKey_B;
-    case UiKey::C:
-        return ImGuiKey_C;
-    case UiKey::D:
-        return ImGuiKey_D;
-    case UiKey::E:
-        return ImGuiKey_E;
-    case UiKey::F:
-        return ImGuiKey_F;
-    case UiKey::G:
-        return ImGuiKey_G;
-    case UiKey::H:
-        return ImGuiKey_H;
-    case UiKey::I:
-        return ImGuiKey_I;
-    case UiKey::J:
-        return ImGuiKey_J;
-    case UiKey::K:
-        return ImGuiKey_K;
-    case UiKey::L:
-        return ImGuiKey_L;
-    case UiKey::M:
-        return ImGuiKey_M;
-    case UiKey::N:
-        return ImGuiKey_N;
-    case UiKey::O:
-        return ImGuiKey_O;
-    case UiKey::P:
-        return ImGuiKey_P;
-    case UiKey::Q:
-        return ImGuiKey_Q;
-    case UiKey::R:
-        return ImGuiKey_R;
-    case UiKey::S:
-        return ImGuiKey_S;
-    case UiKey::T:
-        return ImGuiKey_T;
-    case UiKey::U:
-        return ImGuiKey_U;
-    case UiKey::V:
-        return ImGuiKey_V;
-    case UiKey::W:
-        return ImGuiKey_W;
-    case UiKey::X:
-        return ImGuiKey_X;
-    case UiKey::Y:
-        return ImGuiKey_Y;
-    case UiKey::Z:
-        return ImGuiKey_Z;
-    case UiKey::F1:
-        return ImGuiKey_F1;
-    case UiKey::F2:
-        return ImGuiKey_F2;
-    case UiKey::F3:
-        return ImGuiKey_F3;
-    case UiKey::F4:
-        return ImGuiKey_F4;
-    case UiKey::F5:
-        return ImGuiKey_F5;
-    case UiKey::F6:
-        return ImGuiKey_F6;
-    case UiKey::F7:
-        return ImGuiKey_F7;
-    case UiKey::F8:
-        return ImGuiKey_F8;
-    case UiKey::F9:
-        return ImGuiKey_F9;
-    case UiKey::F10:
-        return ImGuiKey_F10;
-    case UiKey::F11:
-        return ImGuiKey_F11;
-    case UiKey::F12:
-        return ImGuiKey_F12;
-    case UiKey::Keypad0:
-        return ImGuiKey_Keypad0;
-    case UiKey::Keypad1:
-        return ImGuiKey_Keypad1;
-    case UiKey::Keypad2:
-        return ImGuiKey_Keypad2;
-    case UiKey::Keypad3:
-        return ImGuiKey_Keypad3;
-    case UiKey::Keypad4:
-        return ImGuiKey_Keypad4;
-    case UiKey::Keypad5:
-        return ImGuiKey_Keypad5;
-    case UiKey::Keypad6:
-        return ImGuiKey_Keypad6;
-    case UiKey::Keypad7:
-        return ImGuiKey_Keypad7;
-    case UiKey::Keypad8:
-        return ImGuiKey_Keypad8;
-    case UiKey::Keypad9:
-        return ImGuiKey_Keypad9;
-    case UiKey::None:
-        break;
-    }
-    return ImGuiKey_None;
+    const std::size_t index = static_cast<std::size_t>(key);
+    return index < nativeKeyTable.size() ? nativeKeyTable[index] : ImGuiKey_None;
 }
 
 ImGuiKey nativeGamepadButton(UiGamepadButton button) noexcept
 {
-    switch (button)
-    {
-    case UiGamepadButton::FaceLeft:
-        return ImGuiKey_GamepadFaceLeft;
-    case UiGamepadButton::FaceRight:
-        return ImGuiKey_GamepadFaceRight;
-    case UiGamepadButton::FaceUp:
-        return ImGuiKey_GamepadFaceUp;
-    case UiGamepadButton::FaceDown:
-        return ImGuiKey_GamepadFaceDown;
-    case UiGamepadButton::DpadLeft:
-        return ImGuiKey_GamepadDpadLeft;
-    case UiGamepadButton::DpadRight:
-        return ImGuiKey_GamepadDpadRight;
-    case UiGamepadButton::DpadUp:
-        return ImGuiKey_GamepadDpadUp;
-    case UiGamepadButton::DpadDown:
-        return ImGuiKey_GamepadDpadDown;
-    case UiGamepadButton::LeftShoulder:
-        return ImGuiKey_GamepadL1;
-    case UiGamepadButton::RightShoulder:
-        return ImGuiKey_GamepadR1;
-    case UiGamepadButton::LeftTrigger:
-        return ImGuiKey_GamepadL2;
-    case UiGamepadButton::RightTrigger:
-        return ImGuiKey_GamepadR2;
-    case UiGamepadButton::LeftStick:
-        return ImGuiKey_GamepadL3;
-    case UiGamepadButton::RightStick:
-        return ImGuiKey_GamepadR3;
-    case UiGamepadButton::Start:
-        return ImGuiKey_GamepadStart;
-    case UiGamepadButton::Back:
-        return ImGuiKey_GamepadBack;
-    }
-    return ImGuiKey_None;
-}
-
-ImGuiWindowFlags nativeWindowFlags(UiWindowFlags flags) noexcept
-{
-    const std::uint32_t value  = static_cast<std::uint32_t>(flags);
-    ImGuiWindowFlags    result = 0;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoTitleBar))
-        result |= ImGuiWindowFlags_NoTitleBar;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoResize))
-        result |= ImGuiWindowFlags_NoResize;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoMove))
-        result |= ImGuiWindowFlags_NoMove;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoScrollbar))
-        result |= ImGuiWindowFlags_NoScrollbar;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoCollapse))
-        result |= ImGuiWindowFlags_NoCollapse;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::AlwaysAutoResize))
-        result |= ImGuiWindowFlags_AlwaysAutoResize;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoBackground))
-        result |= ImGuiWindowFlags_NoBackground;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoSavedSettings))
-        result |= ImGuiWindowFlags_NoSavedSettings;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::MenuBar))
-        result |= ImGuiWindowFlags_MenuBar;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoBringToFront))
-        result |= ImGuiWindowFlags_NoBringToFrontOnFocus;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoNavigation))
-        result |= ImGuiWindowFlags_NoNav;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::HorizontalScrollbar))
-        result |= ImGuiWindowFlags_HorizontalScrollbar;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoFocusOnAppearing))
-        result |= ImGuiWindowFlags_NoFocusOnAppearing;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoNavInputs))
-        result |= ImGuiWindowFlags_NoNavInputs;
-    if (value & static_cast<std::uint32_t>(UiWindowFlags::NoNavFocus))
-        result |= ImGuiWindowFlags_NoNavFocus;
-    return result;
+    const std::size_t index = static_cast<std::size_t>(button);
+    return index < nativeGamepadButtonTable.size() ? nativeGamepadButtonTable[index] : ImGuiKey_None;
 }
 
 ImGuiCol nativeColor(UiColor color) noexcept
 {
-    switch (color)
-    {
-    case UiColor::Text:
-        return ImGuiCol_Text;
-    case UiColor::TextDisabled:
-        return ImGuiCol_TextDisabled;
-    case UiColor::WindowBackground:
-        return ImGuiCol_WindowBg;
-    case UiColor::ChildBackground:
-        return ImGuiCol_ChildBg;
-    case UiColor::PopupBackground:
-        return ImGuiCol_PopupBg;
-    case UiColor::Border:
-        return ImGuiCol_Border;
-    case UiColor::BorderShadow:
-        return ImGuiCol_BorderShadow;
-    case UiColor::FrameBackground:
-        return ImGuiCol_FrameBg;
-    case UiColor::FrameHovered:
-        return ImGuiCol_FrameBgHovered;
-    case UiColor::FrameActive:
-        return ImGuiCol_FrameBgActive;
-    case UiColor::TitleBackground:
-        return ImGuiCol_TitleBg;
-    case UiColor::TitleBackgroundActive:
-        return ImGuiCol_TitleBgActive;
-    case UiColor::TitleBackgroundCollapsed:
-        return ImGuiCol_TitleBgCollapsed;
-    case UiColor::MenuBarBackground:
-        return ImGuiCol_MenuBarBg;
-    case UiColor::ScrollbarBackground:
-        return ImGuiCol_ScrollbarBg;
-    case UiColor::ScrollbarGrab:
-        return ImGuiCol_ScrollbarGrab;
-    case UiColor::ScrollbarGrabHovered:
-        return ImGuiCol_ScrollbarGrabHovered;
-    case UiColor::ScrollbarGrabActive:
-        return ImGuiCol_ScrollbarGrabActive;
-    case UiColor::CheckMark:
-        return ImGuiCol_CheckMark;
-    case UiColor::SliderGrab:
-        return ImGuiCol_SliderGrab;
-    case UiColor::SliderGrabActive:
-        return ImGuiCol_SliderGrabActive;
-    case UiColor::Button:
-        return ImGuiCol_Button;
-    case UiColor::ButtonHovered:
-        return ImGuiCol_ButtonHovered;
-    case UiColor::ButtonActive:
-        return ImGuiCol_ButtonActive;
-    case UiColor::Header:
-        return ImGuiCol_Header;
-    case UiColor::HeaderHovered:
-        return ImGuiCol_HeaderHovered;
-    case UiColor::HeaderActive:
-        return ImGuiCol_HeaderActive;
-    case UiColor::Separator:
-        return ImGuiCol_Separator;
-    case UiColor::SeparatorHovered:
-        return ImGuiCol_SeparatorHovered;
-    case UiColor::SeparatorActive:
-        return ImGuiCol_SeparatorActive;
-    case UiColor::ResizeGrip:
-        return ImGuiCol_ResizeGrip;
-    case UiColor::ResizeGripHovered:
-        return ImGuiCol_ResizeGripHovered;
-    case UiColor::ResizeGripActive:
-        return ImGuiCol_ResizeGripActive;
-    case UiColor::Tab:
-        return ImGuiCol_Tab;
-    case UiColor::TabHovered:
-        return ImGuiCol_TabHovered;
-    case UiColor::TabActive:
-        return ImGuiCol_TabActive;
-    case UiColor::TabUnfocused:
-        return ImGuiCol_TabUnfocused;
-    case UiColor::TabUnfocusedActive:
-        return ImGuiCol_TabUnfocusedActive;
-    case UiColor::PlotLines:
-        return ImGuiCol_PlotLines;
-    case UiColor::PlotLinesHovered:
-        return ImGuiCol_PlotLinesHovered;
-    case UiColor::PlotHistogram:
-        return ImGuiCol_PlotHistogram;
-    case UiColor::PlotHistogramHovered:
-        return ImGuiCol_PlotHistogramHovered;
-    case UiColor::TableHeaderBackground:
-        return ImGuiCol_TableHeaderBg;
-    case UiColor::TableBorderStrong:
-        return ImGuiCol_TableBorderStrong;
-    case UiColor::TableBorderLight:
-        return ImGuiCol_TableBorderLight;
-    case UiColor::TableRowBackground:
-        return ImGuiCol_TableRowBg;
-    case UiColor::TableRowBackgroundAlt:
-        return ImGuiCol_TableRowBgAlt;
-    case UiColor::TextSelectedBackground:
-        return ImGuiCol_TextSelectedBg;
-    case UiColor::DragDropTarget:
-        return ImGuiCol_DragDropTarget;
-    case UiColor::NavHighlight:
-        return ImGuiCol_NavHighlight;
-    case UiColor::NavWindowingHighlight:
-        return ImGuiCol_NavWindowingHighlight;
-    case UiColor::NavWindowingDimBackground:
-        return ImGuiCol_NavWindowingDimBg;
-    case UiColor::ModalWindowDimBackground:
-        return ImGuiCol_ModalWindowDimBg;
-    }
-    return ImGuiCol_Text;
+    const std::size_t index = static_cast<std::size_t>(color);
+    return index < nativeColorTable.size() ? nativeColorTable[index] : ImGuiCol_Text;
 }
 
 ImGuiStyleVar nativeStyleVariable(UiStyleVariable variable) noexcept
 {
-    switch (variable)
-    {
-    case UiStyleVariable::Alpha:
-        return ImGuiStyleVar_Alpha;
-    case UiStyleVariable::DisabledAlpha:
-        return ImGuiStyleVar_DisabledAlpha;
-    case UiStyleVariable::WindowRounding:
-        return ImGuiStyleVar_WindowRounding;
-    case UiStyleVariable::WindowBorderSize:
-        return ImGuiStyleVar_WindowBorderSize;
-    case UiStyleVariable::ChildRounding:
-        return ImGuiStyleVar_ChildRounding;
-    case UiStyleVariable::ChildBorderSize:
-        return ImGuiStyleVar_ChildBorderSize;
-    case UiStyleVariable::PopupRounding:
-        return ImGuiStyleVar_PopupRounding;
-    case UiStyleVariable::PopupBorderSize:
-        return ImGuiStyleVar_PopupBorderSize;
-    case UiStyleVariable::FrameRounding:
-        return ImGuiStyleVar_FrameRounding;
-    case UiStyleVariable::FrameBorderSize:
-        return ImGuiStyleVar_FrameBorderSize;
-    case UiStyleVariable::IndentSpacing:
-        return ImGuiStyleVar_IndentSpacing;
-    case UiStyleVariable::ScrollbarSize:
-        return ImGuiStyleVar_ScrollbarSize;
-    case UiStyleVariable::ScrollbarRounding:
-        return ImGuiStyleVar_ScrollbarRounding;
-    case UiStyleVariable::GrabRounding:
-        return ImGuiStyleVar_GrabRounding;
-    case UiStyleVariable::GrabMinSize:
-        return ImGuiStyleVar_GrabMinSize;
-    case UiStyleVariable::TabRounding:
-        return ImGuiStyleVar_TabRounding;
-    case UiStyleVariable::TabBorderSize:
-        return ImGuiStyleVar_TabBorderSize;
-    case UiStyleVariable::TabBarBorderSize:
-        return ImGuiStyleVar_TabBarBorderSize;
-    case UiStyleVariable::TabBarOverlineSize:
-        return ImGuiStyleVar_TabBarOverlineSize;
-    case UiStyleVariable::ImageBorderSize:
-        return ImGuiStyleVar_ImageBorderSize;
-    case UiStyleVariable::TableAngledHeadersAngle:
-        return ImGuiStyleVar_TableAngledHeadersAngle;
-    case UiStyleVariable::SeparatorTextBorderSize:
-        return ImGuiStyleVar_SeparatorTextBorderSize;
-    }
-    return ImGuiStyleVar_Alpha;
+    const std::size_t index = static_cast<std::size_t>(variable);
+    return index < nativeStyleVariableTable.size() ? nativeStyleVariableTable[index] : ImGuiStyleVar_Alpha;
+}
+
+ImGuiMouseCursor nativeMouseCursor(UiMouseCursor cursor) noexcept
+{
+    const std::size_t index = static_cast<std::size_t>(cursor);
+    return index < nativeMouseCursorTable.size() ? nativeMouseCursorTable[index] : ImGuiMouseCursor_Arrow;
+}
+
+UiMouseCursor publicMouseCursor(ImGuiMouseCursor cursor) noexcept
+{
+    const int index = static_cast<int>(cursor) + 1;
+    return index >= 0 && index < static_cast<int>(publicMouseCursorTable.size())
+        ? publicMouseCursorTable[static_cast<std::size_t>(index)]
+        : UiMouseCursor::Arrow;
+}
+
+ImGuiTableBgTarget nativeTableBgTarget(UiTableBgTarget target) noexcept
+{
+    const std::size_t index = static_cast<std::size_t>(target);
+    return index < nativeTableBgTargetTable.size() ? nativeTableBgTargetTable[index] : ImGuiTableBgTarget_None;
+}
+
+ImGuiWindowFlags nativeWindowFlags(UiWindowFlags flags) noexcept
+{
+    return static_cast<ImGuiWindowFlags>(
+        mapFlags(static_cast<std::uint32_t>(flags), windowFlagTable));
 }
 
 ImGuiChildFlags nativeChildFlags(UiChildFlags flags) noexcept
 {
-    const std::uint32_t value = static_cast<std::uint32_t>(flags);
-    ImGuiChildFlags    result = 0;
-    if (value & static_cast<std::uint32_t>(UiChildFlags::Border))
-        result |= ImGuiChildFlags_Border;
-    if (value & static_cast<std::uint32_t>(UiChildFlags::AlwaysUseWindowPadding))
-        result |= ImGuiChildFlags_AlwaysUseWindowPadding;
-    if (value & static_cast<std::uint32_t>(UiChildFlags::ResizeX))
-        result |= ImGuiChildFlags_ResizeX;
-    if (value & static_cast<std::uint32_t>(UiChildFlags::ResizeY))
-        result |= ImGuiChildFlags_ResizeY;
-    if (value & static_cast<std::uint32_t>(UiChildFlags::AutoResizeX))
-        result |= ImGuiChildFlags_AutoResizeX;
-    if (value & static_cast<std::uint32_t>(UiChildFlags::AutoResizeY))
-        result |= ImGuiChildFlags_AutoResizeY;
-    if (value & static_cast<std::uint32_t>(UiChildFlags::AlwaysAutoResize))
-        result |= ImGuiChildFlags_AlwaysAutoResize;
-    if (value & static_cast<std::uint32_t>(UiChildFlags::FrameStyle))
-        result |= ImGuiChildFlags_FrameStyle;
-    if (value & static_cast<std::uint32_t>(UiChildFlags::NavFlattened))
-        result |= ImGuiChildFlags_NavFlattened;
-    return result;
+    return static_cast<ImGuiChildFlags>(mapFlags(static_cast<std::uint32_t>(flags), childFlagTable));
 }
 
 ImGuiTreeNodeFlags nativeTreeNodeFlags(UiTreeNodeFlags flags) noexcept
 {
-    const std::uint32_t value = static_cast<std::uint32_t>(flags);
-    ImGuiTreeNodeFlags result = 0;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::Selected))
-        result |= ImGuiTreeNodeFlags_Selected;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::Framed))
-        result |= ImGuiTreeNodeFlags_Framed;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::AllowItemOverlap))
-        result |= ImGuiTreeNodeFlags_AllowItemOverlap;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::NoTreePushOnOpen))
-        result |= ImGuiTreeNodeFlags_NoTreePushOnOpen;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::NoAutoOpenOnLog))
-        result |= ImGuiTreeNodeFlags_NoAutoOpenOnLog;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::DefaultOpen))
-        result |= ImGuiTreeNodeFlags_DefaultOpen;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::OpenOnDoubleClick))
-        result |= ImGuiTreeNodeFlags_OpenOnDoubleClick;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::OpenOnArrow))
-        result |= ImGuiTreeNodeFlags_OpenOnArrow;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::Leaf))
-        result |= ImGuiTreeNodeFlags_Leaf;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::Bullet))
-        result |= ImGuiTreeNodeFlags_Bullet;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::FramePadding))
-        result |= ImGuiTreeNodeFlags_FramePadding;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::SpanAvailWidth))
-        result |= ImGuiTreeNodeFlags_SpanAvailWidth;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::SpanFullWidth))
-        result |= ImGuiTreeNodeFlags_SpanFullWidth;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::SpanAllColumns))
-        result |= ImGuiTreeNodeFlags_SpanAllColumns;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::NavLeftJumpsBackHere))
-        result |= ImGuiTreeNodeFlags_NavLeftJumpsBackHere;
-    if (value & static_cast<std::uint32_t>(UiTreeNodeFlags::CollapsingHeader))
-        result |= ImGuiTreeNodeFlags_CollapsingHeader;
-    return result;
+    return static_cast<ImGuiTreeNodeFlags>(
+        mapFlags(static_cast<std::uint32_t>(flags), treeNodeFlagTable));
 }
 
 ImGuiSelectableFlags nativeSelectableFlags(UiSelectableFlags flags) noexcept
 {
-    const std::uint32_t value = static_cast<std::uint32_t>(flags);
-    ImGuiSelectableFlags result = 0;
-    if (value & static_cast<std::uint32_t>(UiSelectableFlags::NoAutoClosePopups))
-        result |= ImGuiSelectableFlags_NoAutoClosePopups;
-    if (value & static_cast<std::uint32_t>(UiSelectableFlags::SpanAllColumns))
-        result |= ImGuiSelectableFlags_SpanAllColumns;
-    if (value & static_cast<std::uint32_t>(UiSelectableFlags::AllowDoubleClick))
-        result |= ImGuiSelectableFlags_AllowDoubleClick;
-    if (value & static_cast<std::uint32_t>(UiSelectableFlags::Disabled))
-        result |= ImGuiSelectableFlags_Disabled;
-    if (value & static_cast<std::uint32_t>(UiSelectableFlags::AllowItemOverlap))
-        result |= ImGuiSelectableFlags_AllowItemOverlap;
-    return result;
+    return static_cast<ImGuiSelectableFlags>(
+        mapFlags(static_cast<std::uint32_t>(flags), selectableFlagTable));
 }
 
 ImGuiPopupFlags nativePopupFlags(UiPopupFlags flags) noexcept
 {
-    const std::uint32_t value = static_cast<std::uint32_t>(flags);
-    ImGuiPopupFlags    result = 0;
-    if (value & static_cast<std::uint32_t>(UiPopupFlags::MouseButtonLeft))
-        result |= ImGuiPopupFlags_MouseButtonLeft;
-    if (value & static_cast<std::uint32_t>(UiPopupFlags::MouseButtonRight))
-        result |= ImGuiPopupFlags_MouseButtonRight;
-    if (value & static_cast<std::uint32_t>(UiPopupFlags::MouseButtonMiddle))
+    return static_cast<ImGuiPopupFlags>(mapFlags(static_cast<std::uint32_t>(flags), popupFlagTable));
+}
+
+// UiPopupFlags for the BeginPopup/BeginPopupModal calls. Those two ImGui
+// entry points take ImGuiWindowFlags (extra window flags), not
+// ImGuiPopupFlags: the mouse-button masks and open-behaviour bits are
+// open-request options with no Begin-side meaning, and passing them straight
+// through would collide with unrelated window-flag bits (for example
+// AnyPopupId's 1<<10 is ImGuiWindowFlags_MenuBar). The popup window therefore
+// keeps ImGui's own defaults.
+ImGuiWindowFlags nativePopupWindowFlags(UiPopupFlags flags) noexcept
+{
+    (void)flags;
+    return 0;
+}
+
+// UiPopupFlags for the beginPopupContextItem/Window/Void helpers. ImGui's
+// context-popup helpers expect exactly one trigger button in the low bits
+// (left 0, right 1, middle 2); UiPopupFlags::None (no button selected) and
+// the composite masks cannot express that, so they fall back to the
+// context-menu convention: the right button, which is also ImGui's own
+// default for these helpers.
+ImGuiPopupFlags nativeContextMenuFlags(UiPopupFlags flags) noexcept
+{
+    const std::uint32_t buttonBits = static_cast<std::uint32_t>(flags)
+        & static_cast<std::uint32_t>(UiPopupFlags::MouseButtonMaskLeftMiddleRight);
+    ImGuiPopupFlags result = nativePopupFlags(static_cast<UiPopupFlags>(
+        static_cast<std::uint32_t>(flags)
+        & ~static_cast<std::uint32_t>(UiPopupFlags::MouseButtonMaskLeftMiddleRight)));
+    if (buttonBits == static_cast<std::uint32_t>(UiPopupFlags::MouseButtonMiddle))
         result |= ImGuiPopupFlags_MouseButtonMiddle;
-    if (value & static_cast<std::uint32_t>(UiPopupFlags::NoOpenOverExistingPopup))
-        result |= ImGuiPopupFlags_NoOpenOverExistingPopup;
-    if (value & static_cast<std::uint32_t>(UiPopupFlags::NoOpenOverItems))
-        result |= ImGuiPopupFlags_NoOpenOverItems;
-    if (value & static_cast<std::uint32_t>(UiPopupFlags::AnyPopupId))
-        result |= ImGuiPopupFlags_AnyPopupId;
-    if (value & static_cast<std::uint32_t>(UiPopupFlags::AnyPopupLevel))
-        result |= ImGuiPopupFlags_AnyPopupLevel;
+    else if (buttonBits != static_cast<std::uint32_t>(UiPopupFlags::MouseButtonLeft))
+        result |= ImGuiPopupFlags_MouseButtonRight;
     return result;
 }
 
 ImGuiTabBarFlags nativeTabBarFlags(UiTabBarFlags flags) noexcept
 {
-    const std::uint32_t value = static_cast<std::uint32_t>(flags);
-    ImGuiTabBarFlags   result = 0;
-    if (value & static_cast<std::uint32_t>(UiTabBarFlags::Reorderable))
-        result |= ImGuiTabBarFlags_Reorderable;
-    if (value & static_cast<std::uint32_t>(UiTabBarFlags::AutoSelectNewTabs))
-        result |= ImGuiTabBarFlags_AutoSelectNewTabs;
-    if (value & static_cast<std::uint32_t>(UiTabBarFlags::TabListPopupButton))
-        result |= ImGuiTabBarFlags_TabListPopupButton;
-    if (value & static_cast<std::uint32_t>(UiTabBarFlags::NoCloseWithMiddleMouseButton))
-        result |= ImGuiTabBarFlags_NoCloseWithMiddleMouseButton;
-    if (value & static_cast<std::uint32_t>(UiTabBarFlags::NoTabListScrollingButtons))
-        result |= ImGuiTabBarFlags_NoTabListScrollingButtons;
-    if (value & static_cast<std::uint32_t>(UiTabBarFlags::NoTooltip))
-        result |= ImGuiTabBarFlags_NoTooltip;
-    if (value & static_cast<std::uint32_t>(UiTabBarFlags::DrawSelectedOverline))
-        result |= ImGuiTabBarFlags_DrawSelectedOverline;
-    if (value & static_cast<std::uint32_t>(UiTabBarFlags::FittingPolicyResizeDown))
-        result |= ImGuiTabBarFlags_FittingPolicyResizeDown;
-    if (value & static_cast<std::uint32_t>(UiTabBarFlags::FittingPolicyScroll))
-        result |= ImGuiTabBarFlags_FittingPolicyScroll;
-    return result;
+    return static_cast<ImGuiTabBarFlags>(mapFlags(static_cast<std::uint32_t>(flags), tabBarFlagTable));
 }
 
 ImGuiTabItemFlags nativeTabItemFlags(UiTabItemFlags flags) noexcept
 {
-    const std::uint32_t value = static_cast<std::uint32_t>(flags);
-    ImGuiTabItemFlags  result = 0;
-    if (value & static_cast<std::uint32_t>(UiTabItemFlags::UnsavedDocument))
-        result |= ImGuiTabItemFlags_UnsavedDocument;
-    if (value & static_cast<std::uint32_t>(UiTabItemFlags::SetSelected))
-        result |= ImGuiTabItemFlags_SetSelected;
-    if (value & static_cast<std::uint32_t>(UiTabItemFlags::NoCloseWithMiddleMouseButton))
-        result |= ImGuiTabItemFlags_NoCloseWithMiddleMouseButton;
-    if (value & static_cast<std::uint32_t>(UiTabItemFlags::NoPushId))
-        result |= ImGuiTabItemFlags_NoPushId;
-    if (value & static_cast<std::uint32_t>(UiTabItemFlags::NoTooltip))
-        result |= ImGuiTabItemFlags_NoTooltip;
-    if (value & static_cast<std::uint32_t>(UiTabItemFlags::NoReorder))
-        result |= ImGuiTabItemFlags_NoReorder;
-    if (value & static_cast<std::uint32_t>(UiTabItemFlags::Leading))
-        result |= ImGuiTabItemFlags_Leading;
-    if (value & static_cast<std::uint32_t>(UiTabItemFlags::Trailing))
-        result |= ImGuiTabItemFlags_Trailing;
-    return result;
+    return static_cast<ImGuiTabItemFlags>(mapFlags(static_cast<std::uint32_t>(flags), tabItemFlagTable));
 }
 
 ImGuiTableFlags nativeTableFlags(UiTableFlags flags) noexcept
 {
-    const std::uint32_t value = static_cast<std::uint32_t>(flags);
-    ImGuiTableFlags    result = 0;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::Resizable))
-        result |= ImGuiTableFlags_Resizable;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::Reorderable))
-        result |= ImGuiTableFlags_Reorderable;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::Hideable))
-        result |= ImGuiTableFlags_Hideable;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::Sortable))
-        result |= ImGuiTableFlags_Sortable;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::NoSavedSettings))
-        result |= ImGuiTableFlags_NoSavedSettings;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::ContextMenuInBody))
-        result |= ImGuiTableFlags_ContextMenuInBody;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::RowBackground))
-        result |= ImGuiTableFlags_RowBg;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::BordersInnerHorizontal))
-        result |= ImGuiTableFlags_BordersInnerH;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::BordersOuterHorizontal))
-        result |= ImGuiTableFlags_BordersOuterH;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::BordersInnerVertical))
-        result |= ImGuiTableFlags_BordersInnerV;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::BordersOuterVertical))
-        result |= ImGuiTableFlags_BordersOuterV;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::NoBordersInBody))
-        result |= ImGuiTableFlags_NoBordersInBody;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::NoBordersInBodyUntilResize))
-        result |= ImGuiTableFlags_NoBordersInBodyUntilResize;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::SizingFixedFit))
-        result |= ImGuiTableFlags_SizingFixedFit;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::SizingFixedSame))
-        result |= ImGuiTableFlags_SizingFixedSame;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::SizingStretchProp))
-        result |= ImGuiTableFlags_SizingStretchProp;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::SizingStretchSame))
-        result |= ImGuiTableFlags_SizingStretchSame;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::NoHostExtendX))
-        result |= ImGuiTableFlags_NoHostExtendX;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::NoHostExtendY))
-        result |= ImGuiTableFlags_NoHostExtendY;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::NoKeepColumnsVisible))
-        result |= ImGuiTableFlags_NoKeepColumnsVisible;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::PreciseWidths))
-        result |= ImGuiTableFlags_PreciseWidths;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::NoClip))
-        result |= ImGuiTableFlags_NoClip;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::PadOuterX))
-        result |= ImGuiTableFlags_PadOuterX;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::NoPadOuterX))
-        result |= ImGuiTableFlags_NoPadOuterX;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::NoPadInnerX))
-        result |= ImGuiTableFlags_NoPadInnerX;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::ScrollX))
-        result |= ImGuiTableFlags_ScrollX;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::ScrollY))
-        result |= ImGuiTableFlags_ScrollY;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::SortMulti))
-        result |= ImGuiTableFlags_SortMulti;
-    if (value & static_cast<std::uint32_t>(UiTableFlags::SortTristate))
-        result |= ImGuiTableFlags_SortTristate;
-    return result;
+    return static_cast<ImGuiTableFlags>(mapFlags(static_cast<std::uint32_t>(flags), tableFlagTable));
 }
 
 ImGuiTableColumnFlags nativeTableColumnFlags(UiTableColumnFlags flags) noexcept
 {
-    const std::uint32_t value = static_cast<std::uint32_t>(flags);
-    ImGuiTableColumnFlags result = 0;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::DefaultSort))
-        result |= ImGuiTableColumnFlags_DefaultSort;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::IndentEnable))
-        result |= ImGuiTableColumnFlags_IndentEnable;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::NoHeaderLabel))
-        result |= ImGuiTableColumnFlags_NoHeaderLabel;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::NoHeaderWidth))
-        result |= ImGuiTableColumnFlags_NoHeaderWidth;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::NoHide))
-        result |= ImGuiTableColumnFlags_NoHide;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::NoClip))
-        result |= ImGuiTableColumnFlags_NoClip;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::NoSort))
-        result |= ImGuiTableColumnFlags_NoSort;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::NoSortAscending))
-        result |= ImGuiTableColumnFlags_NoSortAscending;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::NoSortDescending))
-        result |= ImGuiTableColumnFlags_NoSortDescending;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::NoReorder))
-        result |= ImGuiTableColumnFlags_NoReorder;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::NoResize))
-        result |= ImGuiTableColumnFlags_NoResize;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::WidthFixed))
-        result |= ImGuiTableColumnFlags_WidthFixed;
-    if (value & static_cast<std::uint32_t>(UiTableColumnFlags::WidthStretch))
-        result |= ImGuiTableColumnFlags_WidthStretch;
-    return result;
+    return static_cast<ImGuiTableColumnFlags>(
+        mapFlags(static_cast<std::uint32_t>(flags), tableColumnFlagTable));
 }
 
 ImGuiTableRowFlags nativeTableRowFlags(UiTableRowFlags flags) noexcept
 {
-    const std::uint32_t value = static_cast<std::uint32_t>(flags);
-    ImGuiTableRowFlags result = 0;
-    if (value & static_cast<std::uint32_t>(UiTableRowFlags::Headers))
-        result |= ImGuiTableRowFlags_Headers;
-    return result;
+    return static_cast<ImGuiTableRowFlags>(mapFlags(static_cast<std::uint32_t>(flags), tableRowFlagTable));
 }
 
 ImGuiColorEditFlags nativeColorEditFlags(UiColorEditFlags flags) noexcept
 {
-    const std::uint32_t value = static_cast<std::uint32_t>(flags);
-    ImGuiColorEditFlags result = 0;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::NoAlpha))
-        result |= ImGuiColorEditFlags_NoAlpha;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::NoPicker))
-        result |= ImGuiColorEditFlags_NoPicker;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::NoOptions))
-        result |= ImGuiColorEditFlags_NoOptions;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::NoSmallPreview))
-        result |= ImGuiColorEditFlags_NoSmallPreview;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::NoInputs))
-        result |= ImGuiColorEditFlags_NoInputs;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::NoTooltip))
-        result |= ImGuiColorEditFlags_NoTooltip;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::NoDragDrop))
-        result |= ImGuiColorEditFlags_NoDragDrop;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::NoBorder))
-        result |= ImGuiColorEditFlags_NoBorder;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::AlphaBar))
-        result |= ImGuiColorEditFlags_AlphaBar;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::AlphaPreview))
-        result |= ImGuiColorEditFlags_AlphaPreview;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::AlphaPreviewHalf))
-        result |= ImGuiColorEditFlags_AlphaPreviewHalf;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::DisplayRGB))
-        result |= ImGuiColorEditFlags_DisplayRGB;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::DisplayHSV))
-        result |= ImGuiColorEditFlags_DisplayHSV;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::DisplayHex))
-        result |= ImGuiColorEditFlags_DisplayHex;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::Uint8))
-        result |= ImGuiColorEditFlags_Uint8;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::Float))
-        result |= ImGuiColorEditFlags_Float;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::PickerHueBar))
-        result |= ImGuiColorEditFlags_PickerHueBar;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::PickerHueWheel))
-        result |= ImGuiColorEditFlags_PickerHueWheel;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::InputRGB))
-        result |= ImGuiColorEditFlags_InputRGB;
-    if (value & static_cast<std::uint32_t>(UiColorEditFlags::InputHSV))
-        result |= ImGuiColorEditFlags_InputHSV;
-    return result;
-}
-
-ImGuiMouseCursor nativeMouseCursor(UiMouseCursor cursor) noexcept
-{
-    switch (cursor)
-    {
-    case UiMouseCursor::None:
-        return ImGuiMouseCursor_None;
-    case UiMouseCursor::Arrow:
-        return ImGuiMouseCursor_Arrow;
-    case UiMouseCursor::TextInput:
-        return ImGuiMouseCursor_TextInput;
-    case UiMouseCursor::ResizeAll:
-        return ImGuiMouseCursor_ResizeAll;
-    case UiMouseCursor::ResizeNS:
-        return ImGuiMouseCursor_ResizeNS;
-    case UiMouseCursor::ResizeEW:
-        return ImGuiMouseCursor_ResizeEW;
-    case UiMouseCursor::ResizeNESW:
-        return ImGuiMouseCursor_ResizeNESW;
-    case UiMouseCursor::ResizeNWSE:
-        return ImGuiMouseCursor_ResizeNWSE;
-    case UiMouseCursor::Hand:
-        return ImGuiMouseCursor_Hand;
-    case UiMouseCursor::NotAllowed:
-        return ImGuiMouseCursor_NotAllowed;
-    }
-    return ImGuiMouseCursor_Arrow;
-}
-
-UiMouseCursor publicMouseCursor(ImGuiMouseCursor cursor) noexcept
-{
-    switch (cursor)
-    {
-    case ImGuiMouseCursor_None:
-        return UiMouseCursor::None;
-    case ImGuiMouseCursor_Arrow:
-        return UiMouseCursor::Arrow;
-    case ImGuiMouseCursor_TextInput:
-        return UiMouseCursor::TextInput;
-    case ImGuiMouseCursor_ResizeAll:
-        return UiMouseCursor::ResizeAll;
-    case ImGuiMouseCursor_ResizeNS:
-        return UiMouseCursor::ResizeNS;
-    case ImGuiMouseCursor_ResizeEW:
-        return UiMouseCursor::ResizeEW;
-    case ImGuiMouseCursor_ResizeNESW:
-        return UiMouseCursor::ResizeNESW;
-    case ImGuiMouseCursor_ResizeNWSE:
-        return UiMouseCursor::ResizeNWSE;
-    case ImGuiMouseCursor_Hand:
-        return UiMouseCursor::Hand;
-    case ImGuiMouseCursor_NotAllowed:
-        return UiMouseCursor::NotAllowed;
-    default:
-        break;
-    }
-    return UiMouseCursor::Arrow;
-}
-
-ImGuiTableBgTarget nativeTableBgTarget(UiTableBgTarget target) noexcept
-{
-    switch (target)
-    {
-    case UiTableBgTarget::None:
-        return ImGuiTableBgTarget_None;
-    case UiTableBgTarget::RowBg0:
-        return ImGuiTableBgTarget_RowBg0;
-    case UiTableBgTarget::RowBg1:
-        return ImGuiTableBgTarget_RowBg1;
-    case UiTableBgTarget::CellBg:
-        return ImGuiTableBgTarget_CellBg;
-    }
-    return ImGuiTableBgTarget_None;
+    return static_cast<ImGuiColorEditFlags>(mapFlags(static_cast<std::uint32_t>(flags), colorEditFlagTable));
 }
 
 void applyStyle(UiStyle style) noexcept

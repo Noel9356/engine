@@ -17,6 +17,7 @@ config_keys           = [
     "skeletal_animation.maximum_total_sampling_cache_entries",
     "skeletal_animation.maximum_tracks_per_clip",
     "skeletal_animation.sampling_cache_enabled",
+    "skeletal_animation.slerp_parallel_threshold",
 ]
 name                  = "skeletal_animation"
 optional_capabilities = ["script_runtime"]

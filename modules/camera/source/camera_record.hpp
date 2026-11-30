@@ -65,6 +65,7 @@ public:
     // All-or-nothing: every field is validated before any is stored; pitch is
     // re-clamped and an orbit eye re-placed to match the new settings.
     // Returns false (nothing stored) when any field is out of range.
+    // orbitMouseLook switches Orbit mouse look without range validation.
     bool setControlSettings(const CameraControlSettings &settings);
 
     // verticalScale is the vertical FOV in degrees for Perspective or the
@@ -143,6 +144,7 @@ private:
     float maxDeltaSeconds_   = builtInMaximumDeltaSeconds;
     float pitchLimitDegrees_ = builtInPitchLimitDegrees;
     bool   flyMovementFollowsPitch_ = true;
+    bool   orbitMouseLook_          = false;
 
     // Caches rebuilt lazily by ensureMatrices; mutable so the const query
     // entry points can refresh them.

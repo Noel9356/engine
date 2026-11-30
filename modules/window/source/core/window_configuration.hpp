@@ -6,6 +6,7 @@
 #pragma once
 
 #include <engine/kernel/participant_interface.hpp>
+#include "window_backend.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -28,7 +29,9 @@ inline constexpr float        defaultGamepadAxisEpsilon  = 0.0005f;
 // The optional<> booleans distinguish "unset" from false so window creation
 // only fills fields the caller genuinely left unset. Creation defaults apply
 // to windows created afterwards only; the gamepad knobs apply immediately,
-// including on reload.
+// including on reload, and the resource limits are copied into every window
+// created afterwards (existing windows keep the limits they were created
+// with).
 struct WindowModuleConfiguration
 {
     // "", "glfw", or "headless"; empty means "auto" (GLFW preferred).
@@ -69,6 +72,10 @@ struct WindowModuleConfiguration
     // tuned (0 keeps every axis change).
     bool  gamepadPolling     = defaultGamepadPolling;
     float gamepadAxisEpsilon = defaultGamepadAxisEpsilon;
+
+    // Resource limits copied into every window created afterwards (clipboard
+    // cap, dropped-file batch caps, headless surface budget).
+    WindowLimits limits;
 };
 
 // Reads the complete [window] section. Invalid values are reported on

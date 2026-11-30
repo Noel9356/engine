@@ -354,9 +354,15 @@ bool buildIndices(const cgltf_primitive &primitive, std::uint32_t vertexCount, s
     }
 
     indices.clear();
+    // Expanded triangle lists are handed out as uint32 index counts, so the
+    // expansion of a strip or fan must stay inside that width (the accessor
+    // count itself is bounded above; a degenerate huge input fails here
+    // instead of wrapping the count reported to the renderer).
+    const std::uint64_t maximumIndexCount = static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max());
+    const std::uint64_t sourceCount = static_cast<std::uint64_t>(sourceIndices.size());
     if (primitive.type == cgltf_primitive_type_triangles)
     {
-        if (sourceIndices.size() % 3 != 0)
+        if (sourceCount % 3 != 0 || sourceCount > maximumIndexCount)
         {
             return false;
         }
@@ -367,6 +373,10 @@ bool buildIndices(const cgltf_primitive &primitive, std::uint32_t vertexCount, s
         if (sourceIndices.size() < 3)
         {
             return true;
+        }
+        if ((sourceCount - 2ull) * 3ull > maximumIndexCount)
+        {
+            return false;
         }
         indices.reserve((sourceIndices.size() - 2) * 3);
         for (std::size_t index = 0; index + 2 < sourceIndices.size(); ++index)
@@ -385,6 +395,10 @@ bool buildIndices(const cgltf_primitive &primitive, std::uint32_t vertexCount, s
         if (sourceIndices.size() < 3)
         {
             return true;
+        }
+        if ((sourceCount - 2ull) * 3ull > maximumIndexCount)
+        {
+            return false;
         }
         indices.reserve((sourceIndices.size() - 2) * 3);
         const std::uint32_t center = sourceIndices.front();
@@ -503,10 +517,10 @@ bool appendPrimitive(const cgltf_data &data, const cgltf_mesh &mesh, const cgltf
         }
         if (uvAccessor != nullptr)
         {
-            const float u = uvs[index * 2 + 0];
-            const float v = uvs[index * 2 + 1];
-            vertex[9]     = u * options.uvScale[0] + options.uvOffset[0];
-            vertex[10]    = (options.flipTextureV ? 1.0f - v : v) * options.uvScale[1] + options.uvOffset[1];
+            float uv[2];
+            transformUv(options, uvs[index * 2 + 0], uvs[index * 2 + 1], uv);
+            vertex[9]  = uv[0];
+            vertex[10] = uv[1];
         }
     }
 
@@ -526,17 +540,8 @@ bool appendPrimitive(const cgltf_data &data, const cgltf_mesh &mesh, const cgltf
                              || (preserveNormals && !nodeNormalsValid);
     if (generateSmooth)
     {
-        std::vector<float> generatedNormals;
-        if (!accumulateIndexedSmoothNormals(part.vertices, part.indices, generatedNormals))
-        {
+        if (!applySmoothNormals(part.vertices, part.indices))
             return false;
-        }
-        for (std::size_t index = 0; index < vertexCount; ++index)
-        {
-            std::copy_n(generatedNormals.data() + index * 3,
-                3,
-                part.vertices.data() + index * renderer::meshVertexFloatCount + 3);
-        }
     }
     // Flat mode: expand to one vertex per corner carrying the face normal.
     if (options.normalMode == ModelNormalMode::GenerateFlat && !expandFlatShading(part))

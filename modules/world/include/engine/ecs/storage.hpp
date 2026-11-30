@@ -119,6 +119,9 @@ public:
     std::uint32_t entityCount() const noexcept;
     std::uint32_t componentCount() const noexcept;
     std::uint32_t queryCount() const noexcept;
+    // True while a queryChunks callback frame is active; structural calls
+    // are refused in that state (the InvalidDuringQuery contract).
+    bool queryInProgress() const noexcept;
 
     bool addComponent(
         Entity entity, ComponentId component, const void *initialValue = nullptr, StorageError *error = nullptr);

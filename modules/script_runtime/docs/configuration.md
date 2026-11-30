@@ -1,16 +1,22 @@
 # script_runtime configuration
 
-All keys live in the `[script_runtime]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them. The `config_keys` list in `module.toml` documents the section's keys, but the current kernel does not validate module sections against it (only engine sections and plugin manifests are validated), so unknown `[script_runtime]` keys are silently accepted.
+All keys live in the `[script_runtime]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them.
+
+The `config_keys` list in `module.toml` documents the section's keys, but the kernel feeds module `config_keys` into its unknown-key validation.
 
 Every value is read once in `construct()`; the module does not follow configuration reloads. Keys are listed alphabetically within each table.
 
 ## Auto config
+
+One toggle derives the memory ceilings from the installed hardware.
 
 | Key | Type | Range | Default | Effect |
 | --- | --- | --- | --- | --- |
 | `script_runtime.auto_config` | boolean | (boolean) | `false` | Hardware-derived memory ceilings. When `true`, `script_runtime.memory_limit_mb` = ~1.6% of installed RAM clamped to 16..256 and `script_runtime.maximum_total_memory_mb` = ~12.5% clamped to 128..4096, and the two memory keys in `[script_runtime]` have no effect. Unknown RAM keeps the built-in ceilings. All other keys (instruction budget, script size, runtime/native-function caps, library mask, hook granularity) stay effective in both modes. A one-line stderr notice reports the derived limits. |
 
 ## Manual keys
+
+These keys set the sandbox fences by hand.
 
 | Key | Type | Range | Default | Effect |
 | --- | --- | --- | --- | --- |

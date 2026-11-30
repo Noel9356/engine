@@ -3,6 +3,8 @@
 // (copying the overlapping region), the runtime-control calls update the
 // tracked state (iconify/restore also publish the matching events), and
 // Vulkan support exists only when ENGINE_WINDOW_HEADLESS_VULKAN is defined.
+// The per-window resource limits (surface byte budget, clipboard cap) come
+// from the window record, seeded by the module configuration at creation.
 
 #include "headless_window_backend.hpp"
 
@@ -16,18 +18,39 @@ namespace engine
 namespace window
 {
 
-// Allocates the CPU surface (width * height * 4 zeroed bytes) after
-// overflow-checking the pixel count; the framebuffer size follows the window
-// size and the tracked window state follows the creation description.
-bool HeadlessWindowBackend::createWindow(WindowRecord &record, const WindowDescription &description)
+namespace
 {
-    const std::size_t width  = record.width;
-    const std::size_t height = record.height;
-    if (height != 0 && width > std::numeric_limits<std::size_t>::max() / height / 4)
+
+// True when width * height * 4 fits the window's surface budget (and the
+// size_t range); width/height are already nonzero and INT_MAX-capped here.
+// A byte budget checked before any allocation keeps an oversized-but-legal
+// dimension request (the core module caps each axis at INT_MAX, so a window
+// the API accepts can still describe a surface of ~17 GB or more) a clean
+// creation failure instead of a vector fill that trips the OOM killer.
+bool surfaceFitsBudget(const WindowRecord &record, std::uint32_t width, std::uint32_t height)
+{
+    if (height == 0)
     {
         return false;
     }
-    const std::size_t byteCount = width * height * 4;
+    const std::size_t maximumPixels = record.limits.surfaceBudgetBytes / 4u;
+    return static_cast<std::size_t>(width) <= maximumPixels / height;
+}
+
+} // namespace
+
+// Allocates the CPU surface (width * height * 4 zeroed bytes) after
+// overflow-checking the pixel count against the window's surface budget
+// (whose ceiling keeps the byte count inside the size_t range); the
+// framebuffer size follows the window size and the tracked window state
+// follows the creation description.
+bool HeadlessWindowBackend::createWindow(WindowRecord &record, const WindowDescription &description)
+{
+    if (!surfaceFitsBudget(record, record.width, record.height))
+    {
+        return false;
+    }
+    const std::size_t byteCount = static_cast<std::size_t>(record.width) * record.height * 4;
     if (byteCount > record.headlessRgba.max_size())
     {
         return false;
@@ -71,7 +94,8 @@ void HeadlessWindowBackend::setTitle(WindowRecord &record, const char *title)
 
 // Resizes the surface: the overlapping region is copied, the rest stays
 // zeroed, and Resized + FramebufferResized events are queued on an actual
-// size change.
+// size change. A request matching the current size succeeds without
+// touching the buffer.
 bool HeadlessWindowBackend::setSize(WindowRecord &record, std::uint32_t width, std::uint32_t height)
 {
     if (width == 0 || height == 0 || width > static_cast<std::uint32_t>(std::numeric_limits<int>::max())
@@ -79,8 +103,19 @@ bool HeadlessWindowBackend::setSize(WindowRecord &record, std::uint32_t width, s
     {
         return false;
     }
+    if (record.width == width && record.height == height)
+    {
+        return true;
+    }
     const std::size_t maxPixels = std::numeric_limits<std::size_t>::max() / 4;
     if (static_cast<std::size_t>(width) > maxPixels / height)
+    {
+        return false;
+    }
+    // Same surface budget as creation: a resize beyond the window's budget
+    // fails cleanly instead of attempting an oversized allocation (the old
+    // surface is kept untouched).
+    if (!surfaceFitsBudget(record, width, height))
     {
         return false;
     }
@@ -226,14 +261,12 @@ bool HeadlessWindowBackend::getContentScale(const WindowRecord &, float *outX, f
     return true;
 }
 
-bool HeadlessWindowBackend::setClipboardText(const WindowRecord &, const char *text)
+bool HeadlessWindowBackend::setClipboardText(const WindowRecord &record, const char *text)
 {
     if (text == nullptr)
         return false;
-    std::size_t length = 0;
-    while (length <= maximumClipboardTextBytes && text[length] != '\0')
-        ++length;
-    if (length > maximumClipboardTextBytes || !isValidUtf8(text, length))
+    const std::size_t length = boundedStringLength(text, record.limits.clipboardBytes);
+    if (length > record.limits.clipboardBytes || !isValidUtf8(text, length))
         return false;
     try
     {

@@ -165,13 +165,14 @@ struct GiProfile
     std::uint32_t captureTexelsPerFrame  = 262144u;
     std::uint32_t directTexelsPerFrame   = 65536u;
     std::uint32_t indirectTexelsPerFrame = 65536u;
-    std::uint32_t probeUpdatesPerFrame   = 48u;
+    std::uint32_t probeUpdatesPerFrame   = 64u;
 };
 
 // Debug views written by debugExport as binary P6 PPM files at the configured
 // internal resolution. FinalImage is the composed image (sun + direct lights +
 // GI + emissive through the pbr tone mapping); GiOnly isolates the indirect
-// term; RadianceScene renders the surface cache as the ray-tracing proxy sees it
+// term plus the emissive share (so lamp pixels stay identifiable in the A/B
+// against FinalImage); RadianceScene renders the surface cache as the ray-tracing proxy sees it
 // (direct + indirect radiance); SurfaceCache shows captured albedo/coverage;
 // ProbeIrradiance visualizes the world probe grid; Reference path traces the
 // same camera as ground truth for validation.
@@ -211,6 +212,11 @@ struct RadianceCacheCapability
 
     // Runs one Lumen-style GI frame on the kernel task scheduler and blocks
     // until finished (the render_graph::execute pattern). Requires setView.
+    // deltaSeconds is the host frame step; the amortized stages are frame
+    // quantized (history ramps, strata rotation, and temporal blends all
+    // advance one frame per evaluate), so the module's temporal behavior
+    // does not scale with the reported step - the parameter stays in the
+    // signature so a future time-quantized mode needs no ABI change.
     bool (*evaluate)(void *self, double deltaSeconds, GiError *error);
 
     // Snapshot read of the world-space radiance cache. With a null/zero
@@ -223,8 +229,11 @@ struct RadianceCacheCapability
     bool (*statistics)(void *self, GiStatistics *outStatistics);
     bool (*resolveProfile)(void *self, const renderer::DeviceProfile *device, GiProfile *outProfile);
 
-    // Writes one debug view as a binary PPM file. The view reflects the most
-    // recent evaluate() state; export failures (bad path) report ExportFailed.
+    // Writes one debug view as a binary PPM file. The view reflects the
+    // most recent evaluate() state (a gather view runs the field's
+    // accumulate passes first, up to the configured export_gather_frames,
+    // so the exported field carries converged temporal state); export
+    // failures (bad path) report ExportFailed.
     bool (*debugExport)(void *self, GiDebugView view, const char *filePath, GiError *error);
 
     // Samples the photon caustics pass's deposited irradiance at a world-space
@@ -300,9 +309,9 @@ struct RadianceGatherCapability
     // still fills outHeader and reports the version, so callers can size
     // their buffer and detect changes (the version freezes together with the
     // static-frame skip). The buffer layout is radianceGatherTexelFloats
-    // floats per texel - the irradiance triplet followed by the validity -
-    // in row-major order. Returns the number of texels copied (truncated to
-    // capacity).
+    // floats per texel - the irradiance triplet, then the validity, then the
+    // contact occlusion (see RadianceGatherHeader) - in row-major order.
+    // Returns the number of texels copied (truncated to capacity).
     std::uint32_t (*copyIrradianceField)(void *self, float *output, std::uint32_t capacityTexels,
         RadianceGatherHeader *outHeader, std::uint64_t *outVersion);
 };

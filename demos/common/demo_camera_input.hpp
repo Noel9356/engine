@@ -1,13 +1,15 @@
 // Shared interactive-camera input for the demos: cursor capture with the
 // LeftAlt toggle, raw mouse deltas into CameraInputState::mouseDeltaX/Y (the
-// camera module's degrees-per-pixel look path), and the WASD/Space/Ctrl
-// movement axes with Shift sprint. The planet demo's ground/macro views and
-// the lighting demo's free camera both drive from here so the feel is
-// identical across the demos.
+// camera module's degrees-per-pixel look path), and keyboard axes resolved
+// through the camera module's configured key bindings (the [camera] *_key
+// keys, loaded with loadCameraKeyBindings). The planet demo's ground/macro
+// views and the lighting demo's free camera both drive from here so the feel
+// is identical across the demos.
 
 #pragma once
 
 #include <engine/camera/capabilities.hpp>
+#include <engine/camera/input_mapping.hpp>
 #include <engine/window/capabilities.hpp>
 
 #include <algorithm>
@@ -22,13 +24,17 @@ class DemoCameraInput
 {
 public:
     // captureInitially grabs the cursor on windowed backends (the raw-motion
-    // deltas mouselook needs); headless backends never capture.
+    // deltas mouselook needs); headless backends never capture. bindings are
+    // the camera module's configured key bindings (defaults keep the shipped
+    // WASD/Space/Ctrl/arrows layout).
     DemoCameraInput(const engine::window::WindowCapability &windowCapability,
-        engine::window::WindowHandle windowHandle, bool windowedBackend, bool captureInitially)
+        engine::window::WindowHandle windowHandle, bool windowedBackend, bool captureInitially,
+        engine::camera::CameraKeyBindings bindings = engine::camera::CameraKeyBindings{})
         : window_(&windowCapability)
         , windowHandle_(windowHandle)
         , windowedBackend_(windowedBackend)
         , cursorToggleEnabled_(windowedBackend && captureInitially && windowCapability.setCursorMode != nullptr)
+        , bindings_(bindings)
     {
         setCursorCaptured(cursorToggleEnabled_);
     }
@@ -60,9 +66,10 @@ public:
         }
     }
 
-    // The per-frame input sample: keyboard axes plus the raw cursor deltas
-    // (clamped to a conservative range so a cursor warp or focus transition
-    // cannot throw the camera). enabled=false returns the axes alone.
+    // The per-frame input sample: keyboard axes resolved through the bindings
+    // plus the raw cursor deltas (clamped to a conservative range so a cursor
+    // warp or focus transition cannot throw the camera). enabled=false returns
+    // the axes alone.
     [[nodiscard]] engine::camera::CameraInputState sample(bool enabled = true) const
     {
         engine::camera::CameraInputState input{};
@@ -72,20 +79,9 @@ public:
             return input;
         }
 
-        const auto keyDown = [&](engine::window::Key key)
-        { return window_->isKeyDown(window_->self, windowHandle_, key); };
-
-        input.moveForward = static_cast<float>(keyDown(engine::window::Key::W))
-                          - static_cast<float>(keyDown(engine::window::Key::S));
-        input.moveRight = static_cast<float>(keyDown(engine::window::Key::D))
-                        - static_cast<float>(keyDown(engine::window::Key::A));
-        input.moveUp = static_cast<float>(keyDown(engine::window::Key::Space))
-                     - static_cast<float>(keyDown(engine::window::Key::LeftControl));
-        input.lookHorizontal = static_cast<float>(keyDown(engine::window::Key::Right))
-                             - static_cast<float>(keyDown(engine::window::Key::Left));
-        input.lookVertical = static_cast<float>(keyDown(engine::window::Key::Up))
-                           - static_cast<float>(keyDown(engine::window::Key::Down));
-        input.sprint = keyDown(engine::window::Key::LeftShift);
+        input = engine::camera::sampleKeyboardInput(bindings_,
+            [this](engine::window::Key key)
+            { return window_->isKeyDown(window_->self, windowHandle_, key); });
 
         if (!cursorCaptured_ || window_->cursorPosition == nullptr)
         {
@@ -121,6 +117,7 @@ private:
     bool                                    windowedBackend_     = false;
     bool                                    cursorToggleEnabled_ = false;
     bool                                    cursorCaptured_      = false;
+    engine::camera::CameraKeyBindings       bindings_{};
     mutable double lastCursorX_    = 0.0;
     mutable double lastCursorY_    = 0.0;
     mutable bool   haveLastCursor_ = false;

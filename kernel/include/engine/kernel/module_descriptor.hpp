@@ -57,6 +57,13 @@ struct ModuleLibraryRecord
 
     // Set by the demand closure: something in this run needs this module.
     bool active = false;
+
+    // Configuration keys the module's module.toml declares; the kernel feeds
+    // them into the unknown-key validation (empty when the sidecar is absent
+    // or declares no keys). Not part of the descriptor cache: the sidecar is
+    // the only source, and a descriptor surviving in the cache without a
+    // sidecar simply declares no keys.
+    std::vector<std::string> configKeys;
 };
 
 // A library with no descriptor source (no module.toml, no cache entry).

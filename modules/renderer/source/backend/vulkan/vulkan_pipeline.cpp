@@ -22,6 +22,7 @@
 #include <engine/renderer/capabilities.hpp>
 #include <engine/renderer/mesh.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +35,12 @@
 #include <system_error>
 #include <vector>
 #include <vulkan/vulkan_core.h>
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace engine
 {
@@ -145,11 +152,18 @@ std::filesystem::path pipelineCacheDirectory()
     return (error ? std::filesystem::path(".") : temporaryDirectory) / "engine" / "vulkan";
 }
 
-// Atomic-ish cache save: write to <path>.tmp then rename (with a
-// remove-and-retry fallback on Windows-style rename failures).
+// Atomic-ish cache save: write to a unique temporary sibling of <path>, then
+// rename (with a remove-and-retry fallback on Windows-style rename
+// failures). The temporary name carries the process id and a per-call
+// counter: two renderer instances in one process can both be saving (each
+// backend flushes its own cache), and a shared fixed name would let one
+// writer truncate the other's partially written file before the rename -
+// the corrupted result would then be seeded into the next instance's
+// pipeline cache and dropped there instead of loading.
 std::size_t savePipelineCache(
     VkDevice device, VkPipelineCache cache, const std::string &path, std::size_t maxBytes = 64u * 1024u * 1024u)
 {
+    static std::atomic<std::uint32_t> temporaryCounter{0};
     if (device == VK_NULL_HANDLE || cache == VK_NULL_HANDLE || path.empty())
         return 0;
     std::size_t dataSize = 0;
@@ -164,7 +178,13 @@ std::size_t savePipelineCache(
     std::filesystem::create_directories(destination.parent_path(), error);
     if (error)
         return 0;
-    const std::filesystem::path temporary = destination.string() + ".tmp";
+    const std::filesystem::path temporary = destination.string() + ".tmp." + std::to_string(
+#ifdef _WIN32
+        GetCurrentProcessId()
+#else
+        static_cast<unsigned long long>(::getpid())
+#endif
+    ) + "." + std::to_string(temporaryCounter.fetch_add(1));
     {
         std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
         if (!stream)

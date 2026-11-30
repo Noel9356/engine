@@ -1,10 +1,11 @@
 // Loads the [camera] configuration section into CameraDefaults.
 //
 // Keys outside their documented range are reported on stderr and leave the
-// built-in default in place; nothing is clamped silently. The plain
-// positive-bounded keys share one table-driven reader, while mode, fov,
-// pitch limit, camera capacity, and the far/near plane relationship keep
-// their dedicated checks.
+// built-in default in place; nothing is clamped silently. Every floating key
+// shares one table-driven reader: each entry names its key, destination, and
+// accepted range (a finite value with an exclusive lower bound and an
+// inclusive or exclusive upper bound), while mode, camera capacity, and the
+// far/near plane relationship keep their dedicated checks.
 
 #include "camera_configuration.hpp"
 #include "camera_limits.hpp"
@@ -24,45 +25,65 @@ namespace camera
 namespace
 {
 
-// Reads a key that must be finite and inside (0, maximum]; invalid present
-// values warn on stderr and keep the current default.
-void readPositiveKey(ParticipantContext &context, const char *key, float &destination, double maximum)
+// The plain ranged [camera] keys and where they land. A value is adopted when
+// it is finite and inside (minimum, maximum) with `exclusiveMaximum`, or
+// inside (minimum, maximum] otherwise; every key uses an exclusive lower
+// bound (the ranges are positive).
+struct FloatingKey
 {
-    const std::optional<double> value = context.configurationFloatingInSection("camera", key);
+    const char              *key;
+    float CameraDefaults::*field;
+    double                  minimum;
+    double                  maximum;
+    bool                    exclusiveMaximum;
+};
+
+constexpr FloatingKey floatingKeys[] = {
+    {"move_speed", &CameraDefaults::moveSpeed, 0.0, limits::maximumMoveSpeed, false},
+    {"look_speed", &CameraDefaults::lookSpeed, 0.0, limits::maximumLookSpeed, false},
+    {"mouse_sensitivity", &CameraDefaults::mouseSensitivity, 0.0, limits::maximumMouseSensitivity, false},
+    {"near_z", &CameraDefaults::nearZ, 0.0, limits::maximumNearZ, false},
+    {"far_z", &CameraDefaults::farZ, 0.0, limits::maximumFarZ, false},
+    {"orthographic_height", &CameraDefaults::orthographicHeight, 0.0, limits::maximumOrthographicHeight, false},
+    {"orbit_distance", &CameraDefaults::orbitDistance, 0.0, limits::maximumOrbitDistance, false},
+    {"sprint_multiplier", &CameraDefaults::sprintMultiplier, 0.0, limits::maximumSprintMultiplier, false},
+    {"max_delta_seconds", &CameraDefaults::maximumDeltaSeconds, 0.0, limits::maximumDeltaSeconds, false},
+    {"fov_degrees", &CameraDefaults::fovYDegrees, limits::minimumFovYDegrees, limits::maximumFovYDegrees, true},
+    {"pitch_limit_degrees", &CameraDefaults::pitchLimitDegrees, 0.0, limits::pitchLimitUpperBoundDegrees, true},
+};
+
+// Whether value sits inside the entry's range (the reader reports the range
+// text on stderr when it does not).
+bool inRange(const FloatingKey &entry, double value) noexcept
+{
+    if (!std::isfinite(value) || value <= entry.minimum)
+    {
+        return false;
+    }
+    return entry.exclusiveMaximum ? value < entry.maximum : value <= entry.maximum;
+}
+
+// Reads one ranged key; invalid present values warn on stderr and keep the
+// current default.
+void readFloatingKey(ParticipantContext &context, const FloatingKey &entry, float &destination)
+{
+    const std::optional<double> value = context.configurationFloatingInSection("camera", entry.key);
     if (!value.has_value())
     {
         return;
     }
-    if (!std::isfinite(*value) || *value <= 0.0 || *value > maximum)
+    if (!inRange(entry, *value))
     {
         std::fprintf(stderr,
-            "camera module: ignoring [camera] %s; expected a finite value in (0, %.3g]\n",
-            key,
-            maximum);
+            "camera module: ignoring [camera] %s; expected a finite value in (%.3g, %.3g%c\n",
+            entry.key,
+            entry.minimum,
+            entry.maximum,
+            entry.exclusiveMaximum ? ')' : ']');
         return;
     }
     destination = static_cast<float>(*value);
 }
-
-// The plain positive-bounded [camera] keys and where they land.
-struct FloatingKey
-{
-    const char        *key;
-    float CameraDefaults::*field;
-    double             maximum;
-};
-
-constexpr FloatingKey floatingKeys[] = {
-    {"move_speed", &CameraDefaults::moveSpeed, limits::maximumMoveSpeed},
-    {"look_speed", &CameraDefaults::lookSpeed, limits::maximumLookSpeed},
-    {"mouse_sensitivity", &CameraDefaults::mouseSensitivity, limits::maximumMouseSensitivity},
-    {"near_z", &CameraDefaults::nearZ, limits::maximumNearZ},
-    {"far_z", &CameraDefaults::farZ, limits::maximumFarZ},
-    {"orthographic_height", &CameraDefaults::orthographicHeight, limits::maximumOrthographicHeight},
-    {"orbit_distance", &CameraDefaults::orbitDistance, limits::maximumOrbitDistance},
-    {"sprint_multiplier", &CameraDefaults::sprintMultiplier, limits::maximumSprintMultiplier},
-    {"max_delta_seconds", &CameraDefaults::maximumDeltaSeconds, limits::maximumDeltaSeconds},
-};
 
 } // namespace
 
@@ -99,38 +120,13 @@ void loadCameraDefaults(ParticipantContext &context, CameraDefaults &defaults)
 
     for (const FloatingKey &entry : floatingKeys)
     {
-        readPositiveKey(context, entry.key, defaults.*entry.field, entry.maximum);
+        readFloatingKey(context, entry, defaults.*entry.field);
     }
     // orbit_zoom_speed tracks the resolved move_speed unless configured.
     defaults.orbitZoomSpeed = defaults.moveSpeed;
-    readPositiveKey(context, "orbit_zoom_speed", defaults.orbitZoomSpeed, limits::maximumOrbitZoomSpeed);
-
-    const std::optional<double> fov = context.configurationFloatingInSection("camera", "fov_degrees");
-    if (fov.has_value())
-    {
-        if (std::isfinite(*fov) && *fov > limits::minimumFovYDegrees && *fov < limits::maximumFovYDegrees)
-        {
-            defaults.fovYDegrees = static_cast<float>(*fov);
-        }
-        else
-        {
-            std::fprintf(stderr,
-                "camera module: ignoring [camera] fov_degrees; expected a finite value in (0.1, 179)\n");
-        }
-    }
-
-    const std::optional<double> pitchLimit = context.configurationFloatingInSection("camera", "pitch_limit_degrees");
-    if (pitchLimit.has_value())
-    {
-        if (std::isfinite(*pitchLimit) && *pitchLimit > 0.0 && *pitchLimit < limits::pitchLimitUpperBoundDegrees)
-        {
-            defaults.pitchLimitDegrees = static_cast<float>(*pitchLimit);
-        }
-        else
-        {
-            std::fprintf(stderr, "camera module: ignoring [camera] pitch_limit_degrees; expected (0, 90)\n");
-        }
-    }
+    const FloatingKey orbitZoomSpeed{"orbit_zoom_speed", &CameraDefaults::orbitZoomSpeed, 0.0,
+        limits::maximumOrbitZoomSpeed, false};
+    readFloatingKey(context, orbitZoomSpeed, defaults.orbitZoomSpeed);
 
     // far must exceed near; otherwise restore the built-in far plane (or
     // near + 1 when the configured far is usable but too close).
@@ -144,6 +140,12 @@ void loadCameraDefaults(ParticipantContext &context, CameraDefaults &defaults)
         followsPitch.has_value())
     {
         defaults.flyMovementFollowsPitch = *followsPitch;
+    }
+
+    if (const auto orbitMouseLook = context.configurationBooleanInSection("camera", "orbit_mouse_look");
+        orbitMouseLook.has_value())
+    {
+        defaults.orbitMouseLook = *orbitMouseLook;
     }
 }
 

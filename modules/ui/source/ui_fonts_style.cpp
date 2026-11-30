@@ -23,25 +23,44 @@ namespace backend
 
 #if defined(ENGINE_UI_BACKEND_IMGUI)
 
+namespace
+{
+
+// Shared tail of the two font loaders: hands out the next font handle and
+// records it. False when the handle space wraps into the reserved default
+// font slot or the map insert fails.
+bool registerFont(UiContextRecord &record, ImFont *font, UiFontHandle *outFont)
+{
+    const UiFontHandle fontHandle = record.nextFont++;
+    if (fontHandle == defaultUiFont)
+        return false;
+    try
+    {
+        record.fonts.emplace(fontHandle, font);
+    }
+    catch (...)
+    {
+        return false;
+    }
+    *outFont = fontHandle;
+    return true;
+}
+
+} // namespace
+
 bool addFontFromFile(UiModuleState &state, UiContextHandle handle, const char *filePath, float pixelSize,
     UiFontHandle *outFont)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     if (record == nullptr || record->frameActive || filePath == nullptr || filePath[0] == '\0'
         || !std::isfinite(pixelSize) || pixelSize <= 0.0f || outFont == nullptr)
         return false;
-    makeCurrent(*record);
     ImFont *font = ImGui::GetIO().Fonts->AddFontFromFileTTF(filePath, pixelSize);
     if (font == nullptr)
         return false;
     if (!ImGui::GetIO().Fonts->Build())
         return false;
-    const UiFontHandle fontHandle = record->nextFont++;
-    if (fontHandle == defaultUiFont)
-        return false;
-    record->fonts.emplace(fontHandle, font);
-    *outFont = fontHandle;
-    return true;
+    return registerFont(*record, font, outFont);
 }
 
 // Loads a TTF from memory. The data is copied into the atlas's ownership
@@ -50,11 +69,10 @@ bool addFontFromFile(UiModuleState &state, UiContextHandle handle, const char *f
 bool addFontFromMemoryTTF(UiModuleState &state, UiContextHandle handle, const void *data, std::uint32_t dataSize,
     float pixelSize, UiFontHandle *outFont)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     if (record == nullptr || record->frameActive || data == nullptr || dataSize == 0
         || !std::isfinite(pixelSize) || pixelSize <= 0.0f || outFont == nullptr)
         return false;
-    makeCurrent(*record);
     ImFontConfig fontConfig{};
     fontConfig.FontDataOwnedByAtlas = true;
     ImFont *font = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(
@@ -63,33 +81,26 @@ bool addFontFromMemoryTTF(UiModuleState &state, UiContextHandle handle, const vo
         return false;
     if (!ImGui::GetIO().Fonts->Build())
         return false;
-    const UiFontHandle fontHandle = record->nextFont++;
-    if (fontHandle == defaultUiFont)
-        return false;
-    record->fonts.emplace(fontHandle, font);
-    *outFont = fontHandle;
-    return true;
+    return registerFont(*record, font, outFont);
 }
 
 bool pushFont(UiModuleState &state, UiContextHandle handle, UiFontHandle fontHandle)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return false;
     const auto font = record->fonts.find(fontHandle);
     if (font == record->fonts.end())
         return false;
-    makeCurrent(*record);
     ImGui::PushFont(font->second);
     return true;
 }
 
 void popFont(UiModuleState &state, UiContextHandle handle)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return;
-    makeCurrent(*record);
     ImGui::PopFont();
 }
 
@@ -97,10 +108,15 @@ bool fontAtlas(UiModuleState &state, UiContextHandle handle, UiFontAtlas *outAtl
 {
     if (outAtlas == nullptr)
         return false;
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     if (record == nullptr)
         return false;
-    makeCurrent(*record);
+    // GetTexDataAsRGBA32 builds the atlas on demand, and ImGui forbids
+    // building while a frame is active (the atlas is locked between NewFrame
+    // and Render). Refuse the first fetch during a frame so the caller
+    // retries once the frame ended instead of tripping ImGui's lock.
+    if (record->frameActive && !ImGui::GetIO().Fonts->IsBuilt())
+        return false;
     unsigned char *pixels        = nullptr;
     int            width         = 0;
     int            height        = 0;
@@ -117,10 +133,9 @@ bool fontAtlas(UiModuleState &state, UiContextHandle handle, UiFontAtlas *outAtl
 
 bool setFontTexture(UiModuleState &state, UiContextHandle handle, UiTextureHandle texture)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     if (record == nullptr)
         return false;
-    makeCurrent(*record);
     ImGui::GetIO().Fonts->SetTexID(static_cast<ImTextureID>(texture));
     return true;
 }
@@ -128,78 +143,70 @@ bool setFontTexture(UiModuleState &state, UiContextHandle handle, UiTextureHandl
 bool pushStyleColor(UiModuleState &state, UiContextHandle handle, UiColor color, float red, float green,
     float blue, float alpha)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || !std::isfinite(red) || !std::isfinite(green) || !std::isfinite(blue)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || !std::isfinite(red) || !std::isfinite(green) || !std::isfinite(blue)
         || !std::isfinite(alpha))
         return false;
-    makeCurrent(*record);
     ImGui::PushStyleColor(nativeColor(color), ImVec4(red, green, blue, alpha));
     return true;
 }
 
 void popStyleColor(UiModuleState &state, UiContextHandle handle, std::uint32_t count)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || count == 0)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || count == 0)
         return;
-    makeCurrent(*record);
     ImGui::PopStyleColor(static_cast<int>(std::min<std::uint32_t>(count, INT_MAX)));
 }
 
 bool pushStyleVariable(UiModuleState &state, UiContextHandle handle, UiStyleVariable variable, float value)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || !std::isfinite(value))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || !std::isfinite(value))
         return false;
-    makeCurrent(*record);
     ImGui::PushStyleVar(nativeStyleVariable(variable), value);
     return true;
 }
 
 void popStyleVariable(UiModuleState &state, UiContextHandle handle, std::uint32_t count)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || count == 0)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || count == 0)
         return;
-    makeCurrent(*record);
     ImGui::PopStyleVar(static_cast<int>(std::min<std::uint32_t>(count, INT_MAX)));
 }
 
 void setNextWindowPosition(UiModuleState &state, UiContextHandle handle, float x, float y, float pivotX,
     float pivotY)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(pivotX)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(pivotX)
         || !std::isfinite(pivotY))
         return;
-    makeCurrent(*record);
     ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always, ImVec2(pivotX, pivotY));
 }
 
 void setNextWindowSize(UiModuleState &state, UiContextHandle handle, float width, float height)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || !std::isfinite(width) || !std::isfinite(height))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || !std::isfinite(width) || !std::isfinite(height))
         return;
-    makeCurrent(*record);
     ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
 }
 
 void setMouseCursor(UiModuleState &state, UiContextHandle handle, UiMouseCursor cursor)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return;
-    makeCurrent(*record);
     ImGui::SetMouseCursor(nativeMouseCursor(cursor));
 }
 
 UiMouseCursor mouseCursor(UiModuleState &state, UiContextHandle handle)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return UiMouseCursor::None;
-    makeCurrent(*record);
     return publicMouseCursor(ImGui::GetMouseCursor());
 }
 

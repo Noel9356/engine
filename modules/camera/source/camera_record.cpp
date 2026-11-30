@@ -70,6 +70,7 @@ CameraRecord CameraRecord::fromParameters(const CameraParameters *parameters, co
     record.maxDeltaSeconds_    = defaults.maximumDeltaSeconds;
     record.pitchLimitDegrees_  = defaults.pitchLimitDegrees;
     record.flyMovementFollowsPitch_ = defaults.flyMovementFollowsPitch;
+    record.orbitMouseLook_          = defaults.orbitMouseLook;
 
     glm::vec3 up(0.0f, 1.0f, 0.0f);
 
@@ -331,6 +332,7 @@ bool CameraRecord::setControlSettings(const CameraControlSettings &settings)
     maxDeltaSeconds_   = nextMaxDeltaSeconds;
     pitchLimitDegrees_ = nextPitchLimitDegrees;
     flyMovementFollowsPitch_ = settings.flyMovementFollowsPitch;
+    orbitMouseLook_          = settings.orbitMouseLook;
     const float clampedPitch = std::clamp(pitchDegrees_, -pitchLimitDegrees_, pitchLimitDegrees_);
     if (clampedPitch != pitchDegrees_)
     {
@@ -424,14 +426,20 @@ void CameraRecord::integrate(const CameraInputState *input, double deltaSeconds)
     const float lookRotation = lookSpeed_ * seconds;
 
     // Orbit: the move axes double as rotation input, zoom changes the radius
-    // (hard floor 0.5); yaw wraps at 360 and pitch is clamped, then the eye
-    // is kept on the orbit sphere.
+    // (hard floor 0.5); mouse deltas rotate too when the orbit mouse look is
+    // enabled on the record; yaw wraps at 360 and pitch is clamped, then the
+    // eye is kept on the orbit sphere.
     if (mode_ == CameraControlMode::Orbit)
     {
         const float orbitYaw   = axis(lookHorizontal + moveRight);
         const float orbitPitch = axis(lookVertical + moveForward);
         yawDegrees_ -= orbitYaw * lookRotation;
         pitchDegrees_ += orbitPitch * lookRotation;
+        if (orbitMouseLook_)
+        {
+            yawDegrees_ -= mouseDeltaX * mouseSensitivity_;
+            pitchDegrees_ -= mouseDeltaY * mouseSensitivity_;
+        }
         orbitDistance_ = std::clamp(orbitDistance_ - zoom * orbitZoomSpeed_ * seconds,
             limits::minimumOrbitZoomDistance,
             limits::maximumOrbitDistance);

@@ -48,7 +48,7 @@ enum class RopeError : std::uint32_t
     InvalidHandle,      // unknown rope handle or node index
     InvalidDescription, // null pointers, non-finite values, degenerate chain
     CapacityExceeded,   // configured rope or node budget exhausted
-    SimulationFailure   // non-finite state entered during a step; the step is rolled back to its start state
+    SimulationFailure   // the rigid capability is unavailable at creation, or a step entered a non-finite state and was rolled back to its start
 };
 
 struct RopeDescription

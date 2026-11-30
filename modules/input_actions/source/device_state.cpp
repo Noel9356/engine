@@ -54,17 +54,10 @@ bool DeviceStateRegistry::feedEvent(const InputEvent &event)
     if (event.kind == InputEventKind::FocusLost)
     {
         const auto found = devices_.find(event.device);
-        if (found == devices_.end())
-            return true;
-        DeviceState &device   = found->second;
-        device.controlCount   = 0;
-        device.keys.clear();
-        device.mouseButtons.clear();
-        device.gamepadButtons.clear();
-        device.gamepadAxes.clear();
-        device.touches.clear();
-        device.mouseDelta[0] = device.mouseDelta[1] = 0.0f;
-        device.mouseWheel[0] = device.mouseWheel[1] = 0.0f;
+        if (found != devices_.end())
+        {
+            found->second.reset();
+        }
         return true;
     }
 
@@ -139,9 +132,7 @@ bool DeviceStateRegistry::handleTouch(DeviceState &device, const InputEvent &eve
         state.pressure           = event.tertiaryValue;
         state.down               = true;
         state.pressedThisFrame   = true;
-        state.sequence           = ++device.touchSequence;
-        if (state.sequence == 0)
-            state.sequence = ++device.touchSequence;
+        state.sequence           = device.nextTouchSequence();
         if (touch == device.touches.end())
         {
             try
@@ -168,12 +159,10 @@ bool DeviceStateRegistry::handleTouch(DeviceState &device, const InputEvent &eve
         state.deltaX += event.value - state.x;
         state.deltaY += event.secondaryValue - state.y;
     }
-    state.x         = event.value;
-    state.y         = event.secondaryValue;
-    state.pressure  = event.tertiaryValue;
-    state.sequence  = ++device.touchSequence;
-    if (state.sequence == 0)
-        state.sequence = ++device.touchSequence;
+    state.x        = event.value;
+    state.y        = event.secondaryValue;
+    state.pressure = event.tertiaryValue;
+    state.sequence = device.nextTouchSequence();
     if (event.kind == InputEventKind::TouchEnded || event.kind == InputEventKind::TouchCancelled)
         state.down = false;
     return true;

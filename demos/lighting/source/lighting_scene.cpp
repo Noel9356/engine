@@ -3,11 +3,14 @@
 
 #include "lighting_scene.hpp"
 
+#include <engine/renderer/lighting_ray_core.hpp>
+
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
 #include <array>
+#include <unordered_map>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -51,6 +54,20 @@ constexpr std::uint32_t kVertexFloats   = 11; // floats per canonical vertex (kV
 constexpr std::uint32_t kGroundSegments = 16;  // 16x16 quads per tile
 constexpr double       kGroundTileMeters  = 24.0;
 constexpr std::uint32_t kGroundTileRadius = 6; // 13x13 tiles cover the field
+
+// The showcase pool's basin footprint (the curb's outer box, in ground
+// coordinates around the pool center): the ground plane - the render tiles
+// and the GI quadrants the lighting modules register - must carry a HOLE
+// exactly this size, or the basin's interior sits under the ground plane
+// and the pool's floor, its caustics and the water's transmission all
+// vanish behind it (the ground at y=0 covers a floor at y=-0.32).
+inline void showcaseBasinBounds(const glm::dvec3 &poolCenter, glm::dvec2 &outMin, glm::dvec2 &outMax)
+{
+    constexpr double kBasinHalfX = 7.2 + 0.55; // kWaterHalfX + kCurbWidth
+    constexpr double kBasinHalfZ = 4.6 + 0.55; // kWaterHalfZ + kCurbWidth
+    outMin = glm::dvec2(poolCenter.x - kBasinHalfX, poolCenter.z - kBasinHalfZ);
+    outMax = glm::dvec2(poolCenter.x + kBasinHalfX, poolCenter.z + kBasinHalfZ);
+}
 
 struct SceneVertex
 {
@@ -394,8 +411,13 @@ void buildColumnPrototype(ObjectPrototype &column)
         }
         for (std::uint32_t side = 0; side < kSides; ++side)
         {
-            const std::uint32_t lowA  = lowBase + side * 2u;      // shaft top ring
-            const std::uint32_t lowB  = lowBase + (side + 1u) * 2u;
+            // The wall's lower edge is the shaft's TOP ring (the +1 high
+            // vertices at y = kBodyHi): indexing the bottom ring instead
+            // stretched the flaring capital across the whole shaft height,
+            // overlapping the body quads and shading the rim's flare normals
+            // down a 3.7 m slanted wall.
+            const std::uint32_t lowA  = lowBase + side * 2u + 1u;      // shaft top ring
+            const std::uint32_t lowB  = lowBase + (side + 1u) * 2u + 1u;
             const std::uint32_t highA = rimBase + side;
             const std::uint32_t highB = rimBase + side + 1u;
             // Outward-and-down winding: the wall flares as it rises, so its
@@ -519,6 +541,14 @@ LightingScene::~LightingScene()
             renderCapability_.destroyMesh(renderCapability_.self, rendererHandle_, mesh);
         }
     }
+    for (const engine::renderer::MeshHandle cutTile : cutTileMeshes_)
+    {
+        if (cutTile != engine::renderer::invalidMesh)
+        {
+            renderCapability_.destroyMesh(renderCapability_.self, rendererHandle_, cutTile);
+        }
+    }
+    cutTileMeshes_.clear();
     if (groundTileMesh_ != engine::renderer::invalidMesh)
     {
         renderCapability_.destroyMesh(renderCapability_.self, rendererHandle_, groundTileMesh_);
@@ -584,27 +614,33 @@ void LightingScene::buildSkyBackdrop(const engine::pbr::PbrEnvironment &environm
 
     // The dome is a lat-long sphere around the scene origin, inside the
     // demo camera's far plane (the camera sits well inside it at every pose
-    // the demo drives). Vertex colors carry the whole look - the gradient
-    // and the sun wedge bake once from the live environment, so the dome and
-    // the shading always share one sun and one sky.
-    constexpr std::uint32_t kSegments = 96;
-    constexpr std::uint32_t kBands    = 32;
+    // the demo drives). Vertex colors carry the whole look - the sky
+    // evaluates once per vertex from the SAME analytic clear-sky model the
+    // lighting systems sample (engine/renderer/lighting_ray_core.hpp), so
+    // the dome the eye sees, the chrome the reflection field traces, the GI
+    // the radiance_cache gathers and this backdrop are one sky by
+    // construction - a painted gradient drifts from the pair every time the
+    // configuration moves and shows as a mismatched horizon in every
+    // mirror.
+    constexpr std::uint32_t kSegments = 128;
+    constexpr std::uint32_t kBands    = 48;
     constexpr double        kDomeRadiusMeters = 780.0;
 
-    const glm::vec3 ambientSky(glm::clamp(environment.ambient.skyColor[0], 0.0f, 1.0f),
-        glm::clamp(environment.ambient.skyColor[1], 0.0f, 1.0f),
-        glm::clamp(environment.ambient.skyColor[2], 0.0f, 1.0f));
-    const glm::vec3 ambientGround(environment.ambient.groundColor[0], environment.ambient.groundColor[1],
+    // The shared model's own environment snapshot: the pbr struct mapped
+    // field-for-field (the same copy copyPbrEnvironment performs for the
+    // lumen modules), with the sun's direction normalized.
+    engine::lighting::EnvironmentCore core;
+    core.hasSun         = true;
+    core.sunEnabled     = environment.sun.enabled;
+    core.sunColor       = glm::vec3(environment.sun.color[0], environment.sun.color[1], environment.sun.color[2]);
+    core.sunIntensity   = environment.sun.intensity;
+    core.ambientSky     = glm::vec3(environment.ambient.skyColor[0], environment.ambient.skyColor[1],
+        environment.ambient.skyColor[2]);
+    core.ambientGround  = glm::vec3(environment.ambient.groundColor[0], environment.ambient.groundColor[1],
         environment.ambient.groundColor[2]);
-    // Unit-luminance sun tint: the wedge and the horizon haze follow the
-    // configured sun color at any intensity.
-    const glm::vec3 sunColor(environment.sun.color[0], environment.sun.color[1], environment.sun.color[2]);
-    const float     sunLuminance = std::max(0.2126f * sunColor.r + 0.7152f * sunColor.g + 0.0722f * sunColor.b, 1.0e-4f);
-    const glm::vec3 sunTint      = sunColor / sunLuminance;
-    const bool      sunEnabled   = environment.sun.enabled;
-    glm::vec3       sunDirection(0.0f);
-    float           sunElevation = 0.5f;
-    if (sunEnabled)
+    core.ambientIntensity = environment.ambient.intensity;
+    glm::vec3 sunDirection(0.45f, 0.62f, 0.35f);
+    if (core.sunEnabled)
     {
         sunDirection = glm::normalize(glm::vec3(
             environment.sun.direction[0], environment.sun.direction[1], environment.sun.direction[2]));
@@ -612,48 +648,17 @@ void LightingScene::buildSkyBackdrop(const engine::pbr::PbrEnvironment &environm
         {
             sunDirection = glm::vec3(0.45f, 0.62f, 0.35f);
         }
-        sunElevation = glm::clamp(sunDirection.y, -1.0f, 1.0f);
     }
+    core.sunDirection = sunDirection;
 
-    // Gradient stops, keyed to the environment's hemisphere colors: a
-    // saturated late-day blue zenith, a warm horizon haze carrying the sun
-    // tint, and a dusty below-horizon haze that reads as distance beyond
-    // the ground tiles instead of the clear color. The zenith keeps only a
-    // fifth of the ambient-sky mix so the blue survives the tonemapper's
-    // desaturating shoulder.
-    const glm::vec3 zenithColor   = glm::mix(glm::vec3(0.12f, 0.28f, 0.78f), ambientSky, 0.20f) * 0.95f;
-    const glm::vec3 horizonColor  = glm::mix(glm::vec3(1.10f, 0.70f, 0.40f), sunTint, 0.35f) * 0.72f;
-    const glm::vec3 groundHaze    = glm::mix(sunTint, ambientGround, 0.50f) * 0.42f;
-    // A low sun widens and warms its glare (the Mie wedge grows toward the
-    // horizon); the scale anchors at the 3.0 default intensity.
-    const float glareBoost   = glm::mix(1.0f, 2.2f, glm::clamp((0.35f - sunElevation) / 0.33f, 0.0f, 1.0f));
-    const float glareIntensity = std::max(environment.sun.intensity, 0.0f) / 3.0f * glareBoost;
-
-    auto skyColorAt = [&](const glm::vec3 &direction) -> glm::vec3
+    // The sky evaluation the dome samples: the shared analytic model carries
+    // the gradient, the warm sector, the aureole and the sun disc together
+    // (the disc term itself is narrower than the band grid resolves - the
+    // billboard disc below renders the disc, the dome renders everything
+    // else, and both derive from the same radiance).
+    auto skyColorAt = [&core](const glm::vec3 &direction) -> glm::vec3
     {
-        const float up = glm::clamp(direction.y, -1.0f, 1.0f);
-        glm::vec3  color;
-        if (up >= 0.0f)
-        {
-            // Fast rise off the horizon: most of the gradient change sits in
-            // the first degrees of elevation, like a real atmosphere.
-            color = glm::mix(horizonColor, zenithColor, std::pow(up, 0.42f));
-        }
-        else
-        {
-            const float below = glm::clamp(-up / 0.30f, 0.0f, 1.0f);
-            color = glm::mix(horizonColor, groundHaze, below * below * (3.0f - 2.0f * below));
-        }
-        if (sunEnabled)
-        {
-            const float towardSun = glm::max(glm::dot(direction, sunDirection), 0.0f);
-            // A tight forward-scatter glow hugging the disc quad (the disc
-            // itself is the billboard mesh - the vertex grid is coarser than
-            // a two-degree feature, so the dome only carries the aureole).
-            const float wedge = std::pow(towardSun, 8.0f) * 0.30f;
-            color += sunTint * wedge * glareIntensity;
-        }
-        return color;
+        return core.skyRadiance(glm::normalize(direction));
     };
 
     std::vector<SceneVertex> vertices;
@@ -715,16 +720,31 @@ void LightingScene::buildSkyBackdrop(const engine::pbr::PbrEnvironment &environm
     // full disc brightness (well above the bloom threshold) and the rim
     // carries the dome's own color behind the sun, so the disc fades into
     // its aureole instead of ending at a hard sprite edge.
-    sunDirectionWorld_ = sunEnabled ? sunDirection : glm::vec3(0.0f);
-    sunDiscActive_     = sunEnabled;
+    sunDirectionWorld_ = core.sunEnabled ? sunDirection : glm::vec3(0.0f);
+    sunDiscActive_     = core.sunEnabled;
     if (sunDiscActive_)
     {
-        // The disc must out-shine its own aureole: the wedge below saturates
-        // the sky around the sun at a golden hour, so the disc's center
-        // carries enough brightness to stay near the tonemapper's shoulder
-        // (a distinct bright core) instead of dissolving into the glow.
-        const float     discBrightness = 2.2f + 1.8f * glareIntensity;
-        const glm::vec3 discColor  = sunTint * discBrightness;
+        // The disc's center carries the shared sky model's own disc radiance
+        // (sun color * intensity * the model's disc scale - well past the
+        // tonemapper's shoulder, so the core clips to a distinct bright
+        // spot exactly like a photographed sun), and the rim carries the
+        // model's sky behind the sun, so the disc fades into its aureole
+        // instead of ending at a hard sprite edge. The angular size below
+        // stays slightly extended past the model's physical 0.53 degrees -
+        // the band grid cannot resolve anything that small, and the bloom
+        // carries the photographic glare around whatever core the disc
+        // shows.
+        const glm::vec3 sunRadiance = core.sunRadiance();
+        // The disc's radiance is the shared model's own disc term run through
+        // the same extinction reddening the horizon wears: a low sun's disc
+        // is amber, not white-hot, exactly because the same aerosol that
+        // paints the horizon attenuated its blue on the way in.
+        const float discAirmass = glm::clamp((1.0f - glm::clamp(sunDirection.y, -1.0f, 1.0f)) * 1.2f, 0.0f, 1.0f);
+        const glm::vec3 discRedden(1.0f + discAirmass * (engine::lighting::sky::kExtinctionRedden[0] - 1.0f),
+            1.0f + discAirmass * (engine::lighting::sky::kExtinctionRedden[1] - 1.0f),
+            1.0f + discAirmass * (engine::lighting::sky::kExtinctionRedden[2] - 1.0f));
+        const glm::vec3 discColor = sunRadiance * discRedden
+            * (engine::lighting::sky::kSunDiscRadianceScale * 0.35f);
         const glm::vec3 rimColor   = skyColorAt(sunDirection);
         constexpr std::uint32_t kDiscSegments = 32;
         std::vector<SceneVertex> disc(1 + kDiscSegments);
@@ -769,6 +789,85 @@ void LightingScene::buildSkyBackdrop(const engine::pbr::PbrEnvironment &environm
         }
     }
     composeDrawCommands();
+}
+
+// The cut ground tile: the shared 24 m tile's own quad, minus the basin's
+// rectangle clamped to the tile - four axis-aligned strips (left, right,
+// front, back of the intersection), each a flat quad with the tile's UV
+// convention (normalized position over the tile extent) so the ground
+// scan tiles exactly like the shared mesh. The strips sit in the TILE's
+// local frame (the grid cell's center), exactly like the shared tile, so
+// the same transform places them.
+bool LightingScene::buildCutGroundTile(const glm::dvec3 &center, const glm::dvec2 &basinMin, const glm::dvec2 &basinMax)
+{
+    const double halfTile = 0.5 * kGroundTileMeters;
+    // The basin rectangle in the tile's local frame, clamped inside it.
+    const double cutMinX = std::clamp(basinMin.x - center.x, -halfTile, halfTile);
+    const double cutMaxX = std::clamp(basinMax.x - center.x, -halfTile, halfTile);
+    const double cutMinZ = std::clamp(basinMin.y - center.y, -halfTile, halfTile);
+    const double cutMaxZ = std::clamp(basinMax.y - center.y, -halfTile, halfTile);
+
+    struct Strip
+    {
+        double minX;
+        double minZ;
+        double maxX;
+        double maxZ;
+    };
+    const Strip strips[4] = {
+        {-halfTile, -halfTile, cutMinX, halfTile}, // left of the cut
+        {cutMaxX, -halfTile, halfTile, halfTile},  // right of the cut
+        {cutMinX, -halfTile, cutMaxX, cutMinZ},    // front of the cut
+        {cutMinX, cutMaxZ, cutMaxX, halfTile},     // back of the cut
+    };
+
+    std::vector<SceneVertex>   vertices;
+    std::vector<std::uint32_t> indices;
+    const double tileExtent = 2.0 * halfTile;
+    for (const Strip &strip : strips)
+    {
+        if (strip.maxX - strip.minX < 1.0e-6 || strip.maxZ - strip.minZ < 1.0e-6)
+        {
+            continue;
+        }
+        const std::uint32_t base = static_cast<std::uint32_t>(vertices.size());
+        const double corners[4][2] = {
+            {strip.minX, strip.minZ}, {strip.maxX, strip.minZ}, {strip.minX, strip.maxZ}, {strip.maxX, strip.maxZ}};
+        for (const double *corner : corners)
+        {
+            SceneVertex vertex{};
+            vertex.position[0] = static_cast<float>(corner[0]);
+            vertex.position[1] = 0.0f;
+            vertex.position[2] = static_cast<float>(corner[1]);
+            vertex.normal[0]   = 0.0f;
+            vertex.normal[1]   = 1.0f;
+            vertex.normal[2]   = 0.0f;
+            vertex.color[0]    = 1.0f;
+            vertex.color[1]    = 1.0f;
+            vertex.color[2]    = 1.0f;
+            vertex.uv[0]       = static_cast<float>((corner[0] + halfTile) / tileExtent);
+            vertex.uv[1]       = static_cast<float>((corner[1] + halfTile) / tileExtent);
+            vertices.push_back(vertex);
+        }
+        indices.insert(indices.end(), {base, base + 2u, base + 1u, base + 1u, base + 2u, base + 3u});
+    }
+    if (vertices.empty())
+    {
+        // The basin swallows the whole tile: nothing to draw (the curb's
+        // outer walls and the basin's own geometry own the area).
+        cutTileMesh_ = engine::renderer::invalidMesh;
+        return true;
+    }
+    const MeshDescription description = canonicalDescription(vertices, indices);
+    RenderError           error       = RenderError::None;
+    cutTileMesh_ = renderCapability_.createMesh(renderCapability_.self, rendererHandle_, &description, &error);
+    if (cutTileMesh_ == engine::renderer::invalidMesh)
+    {
+        std::fprintf(stderr, "demo_lighting: cut ground tile upload failed (error %u)\n",
+            static_cast<std::uint32_t>(error));
+        return false;
+    }
+    return true;
 }
 
 bool LightingScene::initialize(const std::filesystem::path &assetDirectory)
@@ -835,7 +934,19 @@ bool LightingScene::initialize(const std::filesystem::path &assetDirectory)
                 static_cast<std::uint32_t>(error));
             return false;
         }
-        // The tile transforms: a fixed grid centered on the anchor.
+        // The tile transforms: a fixed grid centered on the anchor. Tiles
+        // whose footprint crosses the showcase's basin box are cut (the
+        // basin carves its hole into the ground plane, so the pool's
+        // interior - floor, caustics, water transmission - is visible and
+        // lit from inside, not hidden behind the plane).
+        glm::dvec2 basinMin(0.0);
+        glm::dvec2 basinMax(0.0);
+        const bool carveBasin = parameters_.showcaseEnabled;
+        if (carveBasin)
+        {
+            showcaseBasinBounds(glm::dvec3(0.0, 0.0, parameters_.showcasePoolCenterZMeters), basinMin, basinMax);
+        }
+        const double halfTile = 0.5 * kGroundTileMeters;
         groundTransforms_.reserve((2u * kGroundTileRadius + 1u) * (2u * kGroundTileRadius + 1u));
         for (std::int32_t tileZ = -static_cast<std::int32_t>(kGroundTileRadius);
              tileZ <= static_cast<std::int32_t>(kGroundTileRadius); ++tileZ)
@@ -845,7 +956,22 @@ bool LightingScene::initialize(const std::filesystem::path &assetDirectory)
             {
                 const glm::dvec3 center(static_cast<double>(tileX) * kGroundTileMeters, 0.0,
                     static_cast<double>(tileZ) * kGroundTileMeters);
+                const glm::dvec2 tileMin(center.x - halfTile, center.z - halfTile);
+                const glm::dvec2 tileMax(center.x + halfTile, center.z + halfTile);
+                if (carveBasin && tileMax.x > basinMin.x && tileMin.x < basinMax.x
+                    && tileMax.y > basinMin.y && tileMin.y < basinMax.y)
+                {
+                    if (!buildCutGroundTile(center, basinMin, basinMax))
+                    {
+                        return false;
+                    }
+                    groundTransforms_.push_back(composeTransform(center, 0.0f, 1.0f));
+                    cutTileMeshes_.push_back(cutTileMesh_);
+                    cutTileMesh_ = engine::renderer::invalidMesh;
+                    continue;
+                }
                 groundTransforms_.push_back(composeTransform(center, 0.0f, 1.0f));
+                cutTileMeshes_.push_back(engine::renderer::invalidMesh);
             }
         }
         counts_.groundTiles = static_cast<std::uint32_t>(groundTransforms_.size());
@@ -1055,6 +1181,18 @@ void LightingScene::buildStaticMaterials()
                 material.normalScale   = 0.30f;
             }
         }
+        else if (slot == 2)
+        {
+            // The water sheet: an attenuating sun-shadow caster. The
+            // transmittance is deliberately small - the sheet delegates the
+            // sun under it to the caustics net the radiance_cache traces
+            // (the net's deposits carry the full transported energy, mean and
+            // focused modulation together, the same replacement the
+            // reflection field's own hit shading applies to caustic
+            // receivers), while the residual direct share keeps the floor a
+            // whisper of sun wherever the photon net undersamples.
+            material.sunShadowTransmittance = 0.03f;
+        }
         materialStore_.push_back(material);
     }
 }
@@ -1179,6 +1317,21 @@ void LightingScene::placeInstances()
     {
         counts_.triangles += prototypeTriangles_[instance.meshSlot];
     }
+    // The near-to-far draw order: distance to the anchor orders the field
+    // well enough (the orbit camera circles the anchor). basePosition is
+    // fixed at placement, so the order is computed once here - the serial
+    // path and the frame graph's command slices both walk it, and the
+    // scheduler never re-derives a per-frame sort.
+    instanceDrawOrder_.resize(instances_.size());
+    for (std::uint32_t index = 0; index < instances_.size(); ++index)
+    {
+        instanceDrawOrder_[index] = index;
+    }
+    std::sort(instanceDrawOrder_.begin(), instanceDrawOrder_.end(), [this](std::uint32_t a, std::uint32_t b) {
+        const glm::dvec3 &pa = instances_[a].basePosition;
+        const glm::dvec3 &pb = instances_[b].basePosition;
+        return glm::dot(pa, pa) < glm::dot(pb, pb);
+    });
 }
 
 void LightingScene::placeLights()
@@ -1266,6 +1419,69 @@ void LightingScene::placeLights()
     counts_.lights = static_cast<std::uint32_t>(lightTracks_.size());
 }
 
+// The pool's directional wave spectrum: the analytic slope field the water
+// sheet's vertex normals carry (the build's initial bake and the update's
+// re-bake both call this one definition - two textually synced copies drifted
+// before). Five trains: two crossing swells, a diagonal chop and two
+// capillary-scale trains (0.42 m / 0.21 m). The capillary pair is what a
+// real water surface always carries (wind ripple grows from centimeter
+// scales up; no outdoor pool is glass-smooth), and it is what makes the
+// refracted sun focus into a readable caustic web over the 0.58 m column:
+// the swell alone bends the beam over cell sizes the whole pool spans (the
+// smooth blob a single-frequency sheet photographs), while the short trains
+// sharpen the net into the bright filament structure a low sun throws onto
+// a pool floor. The amplitudes keep the total slope under ~0.05 so the
+// glints stay broad, and the heights never render - the geometry stays a
+// plane; only the slopes (the normals) do.
+namespace
+{
+void poolRippleNormal(double x, double z, double time, float &outNx, float &outNy, float &outNz)
+{
+    const double g = 9.81;
+    struct Train
+    {
+        double kx;
+        double kz;
+        double amplitude;
+        double omega;
+    };
+    const double k1 = 6.283185307179586 / 5.4;
+    const double k2 = 6.283185307179586 / 2.9;
+    const double k3 = 6.283185307179586 / 1.5;
+    const double k4 = 6.283185307179586 / 0.42;
+    const double k5 = 6.283185307179586 / 0.21;
+    // Capillary waves are dispersive (surface tension stiffens the short
+    // ones); the deep-water omega scaled up is a plausible stand-in without
+    // the full capillary dispersion relation.
+    static const Train trains[5] = {
+        {k1 * 0.906, k1 * 0.423, 0.024, std::sqrt(g * k1)},
+        {k2 * -0.342, k2 * 0.940, 0.012, std::sqrt(g * k2)},
+        {k3 * 0.707, k3 * 0.707, 0.005, std::sqrt(g * k3)},
+        // The capillary amplitudes carry the slope the caustic web focuses
+        // through: a real water surface's short-ripple slopes reach ~0.06
+        // (2-4 mm waves at a fifth of a meter), and it is that curvature
+        // the 0.58 m column turns into the 0.1-0.2 m caustic cells a pool
+        // floor photographs - gentler trains focus into the soft blob a
+        // single-swell sheet produces.
+        {k4 * 0.906, k4 * -0.423, 0.0045, std::sqrt(g * k4) * 1.9},
+        {k5 * -0.707, k5 * 0.707, 0.0020, std::sqrt(g * k5) * 2.8},
+    };
+    double dHdx = 0.0;
+    double dHdz = 0.0;
+    for (const Train &train : trains)
+    {
+        const double phase      = train.kx * x + train.kz * z - train.omega * time;
+        const double derivative = train.amplitude * std::cos(phase);
+        dHdx += derivative * train.kx;
+        dHdz += derivative * train.kz;
+    }
+    const double length = std::sqrt(dHdx * dHdx + 1.0 + dHdz * dHdz);
+    outNx = static_cast<float>(-dHdx / length);
+    outNy = static_cast<float>(1.0 / length);
+    outNz = static_cast<float>(-dHdz / length);
+}
+} // namespace
+
 bool LightingScene::buildShowcase()
 {
     if (!parameters_.showcaseEnabled)
@@ -1285,7 +1501,19 @@ bool LightingScene::buildShowcase()
     constexpr double kWaterHalfZ = 4.6;
     constexpr double kCurbWidth  = 0.55;
     constexpr double kCurbTop    = 0.42;
-    constexpr double kFloorY     = 0.04;
+    // The basin runs 0.58 m deep (the water plane at 0.26 above the floor
+    // at -0.32). The depth is chosen against the SUN: the refracted ray at
+    // a 10-degree elevation bends to ~7.5 degrees in water, so the beam
+    // crosses depth/tan(7.5deg) ~ 7.6 x depth meters of floor before
+    // landing; at 0.58 m that is ~4.4 m - inside the basin's 9.2 m span,
+    // so the up-sun half of the sheet delivers its focused photons onto
+    // the floor as the caustic web (a deeper basin throws the web onto the
+    // sun-facing wall instead - what a real sunset pool does, but the
+    // showcase's story is the floor net). The column still carries
+    // Beer-Lambert attenuation for the water's tint: 0.58 m of clean water
+    // transmits (0.835, 0.966, 0.988) per channel, the mild teal a
+    // shallow pool photographs, without the painted-on flatness.
+    constexpr double kFloorY     = -0.32;
     constexpr double kWaterY     = 0.26;
     const double     outerHalfX  = kWaterHalfX + kCurbWidth;
     const double     outerHalfZ  = kWaterHalfZ + kCurbWidth;
@@ -1474,8 +1702,13 @@ bool LightingScene::buildShowcase()
         // glints stay broad and the caustic net reads as gentle drift.
         std::vector<SceneVertex>   vertices;
         std::vector<std::uint32_t> indices;
-        constexpr std::uint32_t kWaterCellsX = 48;
-        constexpr std::uint32_t kWaterCellsZ = 32;
+        // 0.15 m cells: the ripple normals need finer-than-pixel variation
+        // for the specular glitter to break into discrete glints (a 0.3 m
+        // grid interpolates the slopes into a smooth sheen); every train
+        // keeps >= 4 samples per wavelength except the 0.21 m pair, whose
+        // beat pattern the interpolation carries.
+        constexpr std::uint32_t kWaterCellsX = 96;
+        constexpr std::uint32_t kWaterCellsZ = 64;
         const float hx = static_cast<float>(kWaterHalfX);
         const float hz = static_cast<float>(kWaterHalfZ);
         poolWaterCellsX_ = kWaterCellsX;
@@ -1483,42 +1716,7 @@ bool LightingScene::buildShowcase()
         poolWaterHalfX_  = hx;
         poolWaterHalfZ_  = hz;
         poolWaterY_      = static_cast<float>(kWaterY);
-        const auto rippleNormal = [](double x, double z, double time, float &outNx, float &outNy, float &outNz) {
-            // Slopes of the summed trains (analytic derivatives; the height
-            // itself never renders - the geometry stays a plane).
-            //   train 1: wavelength 5.4 m, from ~+25 deg off +X
-            //   train 2: wavelength 2.9 m, from ~-20 deg off +Z
-            //   chop:    wavelength 1.5 m, along the diagonal
-            const double g = 9.81;
-            struct Train
-            {
-                double kx;
-                double kz;
-                double amplitude;
-                double omega;
-            };
-            const double k1 = 6.283185307179586 / 5.4;
-            const double k2 = 6.283185307179586 / 2.9;
-            const double k3 = 6.283185307179586 / 1.5;
-            const Train trains[3] = {
-                {k1 * 0.906, k1 * 0.423, 0.024, std::sqrt(g * k1)},
-                {k2 * -0.342, k2 * 0.940, 0.012, std::sqrt(g * k2)},
-                {k3 * 0.707, k3 * 0.707, 0.005, std::sqrt(g * k3)},
-            };
-            double dHdx = 0.0;
-            double dHdz = 0.0;
-            for (const Train &train : trains)
-            {
-                const double phase = train.kx * x + train.kz * z - train.omega * time;
-                const double derivative = train.amplitude * std::cos(phase);
-                dHdx += derivative * train.kx;
-                dHdz += derivative * train.kz;
-            }
-            const double length = std::sqrt(dHdx * dHdx + 1.0 + dHdz * dHdz);
-            outNx = static_cast<float>(-dHdx / length);
-            outNy = static_cast<float>(1.0 / length);
-            outNz = static_cast<float>(-dHdz / length);
-        };
+        const auto rippleNormal = poolRippleNormal;
         for (std::uint32_t row = 0; row <= kWaterCellsZ; ++row)
         {
             for (std::uint32_t column = 0; column <= kWaterCellsX; ++column)
@@ -1598,7 +1796,16 @@ bool LightingScene::buildShowcase()
     showcaseMaterials_.clear();
     showcaseMaterials_.push_back({{0.62f, 0.60f, 0.55f}, 0.85f, 0.0f, 1.0f, 1.5f});  // stone
     showcaseMaterials_.push_back({{0.82f, 0.80f, 0.74f}, 0.55f, 0.0f, 1.0f, 1.5f});  // pool floor
-    showcaseMaterials_.push_back({{0.10f, 0.32f, 0.38f}, 0.04f, 0.0f, 0.62f, 1.33f}); // water
+    // The water's values are derived, not painted: the transmission tint
+    // (baseColor) is exp(-sigma * depth) of clean water over the 0.58 m
+    // column (sigma = 0.31, 0.06, 0.02 per meter for the red/green/blue of
+    // the visible band - red absorbs ~5x harder, so a real pool reads
+    // teal), the opacity is the non-transmitted share (the interface's
+    // Fresnel reflection plus the column's mean absorption), and the
+    // sun-shadow transmittance set below delegates the sun under the sheet
+    // to the caustics net the radiance_cache traces - reflection,
+    // transmission and the caustic remainder then carry one energy budget.
+    showcaseMaterials_.push_back({{0.835f, 0.966f, 0.988f}, 0.04f, 0.0f, 0.18f, 1.33f}); // water
     showcaseMaterials_.push_back({{0.90f, 0.96f, 0.94f}, 0.04f, 0.0f, 0.16f, 1.50f}); // glass
     showcaseMaterials_.push_back({{0.94f, 0.94f, 0.97f}, 0.05f, 0.96f, 1.0f, 1.5f}); // chrome
 
@@ -1771,13 +1978,56 @@ bool LightingScene::registerSurfaces()
         const glm::dvec3 quadrantCenters[4] = {
             glm::dvec3(-offset, 0.0, -offset), glm::dvec3(offset, 0.0, -offset),
             glm::dvec3(-offset, 0.0, offset), glm::dvec3(offset, 0.0, offset)};
+        // The basin's hole: the quadrant under the pool drops the triangles
+        // inside the basin box (a flat plate's diffuse field has nothing to
+        // say under a pool anyway, and the plate at y=0 would otherwise sit
+        // BETWEEN the water and the floor - every caustic photon, gather ray
+        // and reflection ray would land on the ground plane instead of the
+        // basin's interior, and the pool's floor would light nothing at all).
+        // The cull runs on each triangle's world-space centroid, so the
+        // hole's edge follows the 1.5 m grid the quadrant's own resolution
+        // already carries (the GI's ambient field resolves coarser than that
+        // anyway).
+        glm::dvec2 basinMin(0.0);
+        glm::dvec2 basinMax(0.0);
+        if (parameters_.showcaseEnabled)
+        {
+            showcaseBasinBounds(glm::dvec3(0.0, 0.0, parameters_.showcasePoolCenterZMeters), basinMin, basinMax);
+        }
         for (const glm::dvec3 &center : quadrantCenters)
         {
+            std::vector<std::uint32_t> quadrantIndices = indices;
+            if (parameters_.showcaseEnabled)
+            {
+                quadrantIndices.clear();
+                quadrantIndices.reserve(indices.size());
+                for (std::size_t triangle = 0; triangle + 2u < indices.size(); triangle += 3u)
+                {
+                    const glm::vec3 &p0 = positions[indices[triangle]];
+                    const glm::vec3 &p1 = positions[indices[triangle + 1u]];
+                    const glm::vec3 &p2 = positions[indices[triangle + 2u]];
+                    const double     centroidX
+                        = (static_cast<double>(p0.x + p1.x + p2.x) / 3.0) + center.x;
+                    const double     centroidZ
+                        = (static_cast<double>(p0.z + p1.z + p2.z) / 3.0) + center.z;
+                    const bool insideBasin = centroidX > basinMin.x && centroidX < basinMax.x
+                        && centroidZ > basinMin.y && centroidZ < basinMax.y;
+                    if (!insideBasin)
+                    {
+                        quadrantIndices.insert(quadrantIndices.end(),
+                            {indices[triangle], indices[triangle + 1u], indices[triangle + 2u]});
+                    }
+                }
+            }
+            if (quadrantIndices.empty())
+            {
+                continue;
+            }
             engine::radiance_cache::GiSurfaceHandle             giHandle = invalidGiSurface;
             engine::reflection_field::ReflectionSurfaceHandle   reflectionHandle
                 = engine::reflection_field::invalidReflectionSurface;
-            if (!registerBorrowedGeometry(positions, normals, colors, indices, composeTransform(center, 0.0f, 1.0f),
-                    facts, giHandle, reflectionHandle))
+            if (!registerBorrowedGeometry(positions, normals, colors, quadrantIndices,
+                    composeTransform(center, 0.0f, 1.0f), facts, giHandle, reflectionHandle))
             {
                 return false;
             }
@@ -1829,6 +2079,13 @@ bool LightingScene::registerSurfaces()
             facts.metallic        = showcaseMaterials_[slot].metallic;
             facts.opacity         = showcaseMaterials_[slot].opacity;
             facts.indexOfRefraction = showcaseMaterials_[slot].indexOfRefraction;
+            // Slot 2 is the animated water: updateWater re-describes its
+            // surfaces with the dynamic flag every update, so the
+            // registration must carry the same flag - a surface that flips
+            // static -> dynamic mid-run confuses the registries' static
+            // fast paths (framesSkippedStatic accounting, static-version
+            // reuse).
+            facts.dynamic         = slot == 2u;
             return facts;
         };
         struct ShowcaseMeshEntry
@@ -1925,28 +2182,25 @@ void LightingScene::update(double simSeconds, const glm::dvec3 &cameraEyeAnchorR
     {
         return;
     }
-    skyEye_ = cameraEyeAnchorRelative;
-    // Dynamic transforms: draw matrices and both lighting registries.
-    for (Instance &instance : instances_)
+    // The serial reference path: the same work the demo's frame loop runs
+    // as a frame graph, on one thread, in the historical order. The
+    // self-test proves the graph path reproduces this frame field for
+    // field.
+    beginFrameUpdate(simSeconds, cameraEyeAnchorRelative);
+    computeDynamicTransformsRange(0, instances_.size(), simSeconds);
+    pushDynamicTransforms();
+    composeDrawCommands();
+}
+
+void LightingScene::beginFrameUpdate(double simSeconds, const glm::dvec3 &cameraEyeAnchorRelative)
+{
+    if (!initialized_)
     {
-        if (!instance.dynamic)
-        {
-            continue;
-        }
-        const glm::mat4 transform = instanceTransform(instance, simSeconds);
-        instance.dynamicTransform = transform;
-        if (giCapability_ != nullptr && instance.giSurface != invalidGiSurface)
-        {
-            giCapability_->updateSurfaceTransform(giCapability_->self, instance.giSurface, &transform[0][0]);
-        }
-        if (reflectionCapability_ != nullptr
-            && instance.reflectionSurface != engine::reflection_field::invalidReflectionSurface)
-        {
-            reflectionCapability_->updateSurfaceTransform(
-                reflectionCapability_->self, instance.reflectionSurface, &transform[0][0]);
-        }
+        return;
     }
-    // Orbiting lights.
+    skyEye_ = cameraEyeAnchorRelative;
+    // Orbiting lights: the registry updates are main-thread capability
+    // calls (the frame graph brackets them; see the split docs).
     if (directLightingCapability_ != nullptr)
     {
         for (LightTrack &track : lightTracks_)
@@ -1967,7 +2221,43 @@ void LightingScene::update(double simSeconds, const glm::dvec3 &cameraEyeAnchorR
         }
     }
     updateWater(simSeconds);
-    composeDrawCommands();
+}
+
+void LightingScene::computeDynamicTransformsRange(std::size_t first, std::size_t last, double simSeconds)
+{
+    for (std::size_t index = first; index < last && index < instances_.size(); ++index)
+    {
+        Instance &instance = instances_[index];
+        if (!instance.dynamic)
+        {
+            continue;
+        }
+        instance.dynamicTransform = instanceTransform(instance, simSeconds);
+    }
+}
+
+void LightingScene::pushDynamicTransforms()
+{
+    // Dynamic transforms: the lighting registries re-read the computed
+    // matrices (the graph's transform passes finished before this runs).
+    for (Instance &instance : instances_)
+    {
+        if (!instance.dynamic)
+        {
+            continue;
+        }
+        const glm::mat4 &transform = instance.dynamicTransform;
+        if (giCapability_ != nullptr && instance.giSurface != invalidGiSurface)
+        {
+            giCapability_->updateSurfaceTransform(giCapability_->self, instance.giSurface, &transform[0][0]);
+        }
+        if (reflectionCapability_ != nullptr
+            && instance.reflectionSurface != engine::reflection_field::invalidReflectionSurface)
+        {
+            reflectionCapability_->updateSurfaceTransform(
+                reflectionCapability_->self, instance.reflectionSurface, &transform[0][0]);
+        }
+    }
 }
 
 void LightingScene::updateWater(double simSeconds)
@@ -2004,36 +2294,7 @@ void LightingScene::updateWater(double simSeconds)
     }();
 
     poolWaterLastBakeSeconds = simSeconds;
-    const auto rippleNormal = [](double x, double z, double time, float &outNx, float &outNy, float &outNz) {
-        const double g  = 9.81;
-        const double k1 = 6.283185307179586 / 5.4;
-        const double k2 = 6.283185307179586 / 2.9;
-        const double k3 = 6.283185307179586 / 1.5;
-        const struct Train
-        {
-            double kx;
-            double kz;
-            double amplitude;
-            double omega;
-        } trains[3] = {
-            {k1 * 0.906, k1 * 0.423, 0.024, std::sqrt(g * k1)},
-            {k2 * -0.342, k2 * 0.940, 0.012, std::sqrt(g * k2)},
-            {k3 * 0.707, k3 * 0.707, 0.005, std::sqrt(g * k3)},
-        };
-        double dHdx = 0.0;
-        double dHdz = 0.0;
-        for (const Train &train : trains)
-        {
-            const double phase     = train.kx * x + train.kz * z - train.omega * time;
-            const double derivative = train.amplitude * std::cos(phase);
-            dHdx += derivative * train.kx;
-            dHdz += derivative * train.kz;
-        }
-        const double length = std::sqrt(dHdx * dHdx + 1.0 + dHdz * dHdz);
-        outNx = static_cast<float>(-dHdx / length);
-        outNy = static_cast<float>(1.0 / length);
-        outNz = static_cast<float>(-dHdz / length);
-    };
+    const auto rippleNormal = poolRippleNormal;
     const std::uint32_t cellsX = poolWaterCellsX_;
     const std::uint32_t cellsZ = poolWaterCellsZ_;
     const float        hx      = poolWaterHalfX_;
@@ -2121,10 +2382,50 @@ void LightingScene::updateWater(double simSeconds)
     }
 }
 
-void LightingScene::composeDrawCommands()
+std::uint32_t LightingScene::fixedCommandPrefixCount() const
 {
-    drawCommands_.clear();
-    matrixStore_.clear();
+    // The fixed sections every frame composes before the instance slices:
+    // the sky dome, the sun disc, the ground tiles and the showcase cluster.
+    std::uint32_t count = 0;
+    if (skyDomeMesh_ != engine::renderer::invalidMesh)
+    {
+        ++count;
+    }
+    if (sunDiscActive_ && sunDiscMesh_ != engine::renderer::invalidMesh)
+    {
+        ++count;
+    }
+    count += static_cast<std::uint32_t>(groundTransforms_.size());
+    if (showcaseBuilt_)
+    {
+        if (poolCurbMesh_ != engine::renderer::invalidMesh)
+        {
+            ++count;
+        }
+        if (poolFloorMesh_ != engine::renderer::invalidMesh)
+        {
+            ++count;
+        }
+        if (poolWaterMesh_ != engine::renderer::invalidMesh)
+        {
+            ++count;
+        }
+        count += static_cast<std::uint32_t>(showcasePieces_.size());
+    }
+    return count;
+}
+
+void LightingScene::composeFramePrefix()
+{
+    // The fixed sections every frame composes into the store head; the
+    // instance slices follow at framePrefixCount() + orderPosition (the
+    // frame graph's command passes write those). Both stores are sized for
+    // the whole frame here, before any command takes a pointer into them,
+    // so no composition can reallocate under an earlier command.
+    framePrefixCount_ = fixedCommandPrefixCount();
+    matrixStore_.resize(framePrefixCount_ + instances_.size());
+    drawCommands_.resize(framePrefixCount_ + instances_.size());
+    std::size_t next = 0;
     // The sky dome first: backdrop geometry, no depth writes, so the ground
     // and the instances drawn after it win the shared pixels by depth test
     // while the dome survives everywhere the scene does not cover.
@@ -2133,14 +2434,15 @@ void LightingScene::composeDrawCommands()
         // Skybox rule: the dome centers on the eye, so every band keeps a
         // benign screen projection and the below-horizon haze fills the
         // distance past the ground grid's edge.
-        matrixStore_.push_back(
-            glm::translate(glm::mat4(1.0f), glm::vec3(static_cast<float>(skyEye_.x), static_cast<float>(skyEye_.y),
-                static_cast<float>(skyEye_.z))));
+        matrixStore_[next] = glm::translate(glm::mat4(1.0f),
+            glm::vec3(static_cast<float>(skyEye_.x), static_cast<float>(skyEye_.y),
+                static_cast<float>(skyEye_.z)));
         RenderDrawCommand command;
         command.mesh        = skyDomeMesh_;
-        command.modelMatrix = &matrixStore_.back()[0][0];
+        command.modelMatrix = &matrixStore_[next][0][0];
         command.material    = &skyBackdropMaterial_;
-        drawCommands_.push_back(command);
+        drawCommands_[next] = command;
+        ++next;
     }
     if (sunDiscActive_ && sunDiscMesh_ != engine::renderer::invalidMesh)
     {
@@ -2165,26 +2467,29 @@ void LightingScene::composeDrawCommands()
         }
         const glm::vec3 up       = glm::cross(forward, right);
         const glm::vec3 position = eye + sunDirectionWorld_ * kDiscDistanceMeters;
-        glm::mat4       billboard(glm::vec4(right * kDiscHalfSizeMeters, 0.0f), glm::vec4(up * kDiscHalfSizeMeters, 0.0f),
-            glm::vec4(forward, 0.0f), glm::vec4(position, 1.0f));
-        matrixStore_.push_back(billboard);
+        matrixStore_[next] = glm::mat4(glm::vec4(right * kDiscHalfSizeMeters, 0.0f),
+            glm::vec4(up * kDiscHalfSizeMeters, 0.0f), glm::vec4(forward, 0.0f), glm::vec4(position, 1.0f));
         RenderDrawCommand command;
         command.mesh        = sunDiscMesh_;
-        command.modelMatrix = &matrixStore_.back()[0][0];
+        command.modelMatrix = &matrixStore_[next][0][0];
         command.material    = &sunDiscMaterial_;
-        drawCommands_.push_back(command);
+        drawCommands_[next] = command;
+        ++next;
     }
     // Ground next (fills the depth buffer under everything), then the
     // showcase cluster, then the instances near-to-far for early depth
-    // rejection.
+    // rejection (the instance slices, composed by the frame graph).
     for (std::size_t tile = 0; tile < groundTransforms_.size(); ++tile)
     {
-        matrixStore_.push_back(groundTransforms_[tile]);
+        matrixStore_[next] = groundTransforms_[tile];
         RenderDrawCommand command;
-        command.mesh        = groundTileMesh_;
-        command.modelMatrix = &matrixStore_.back()[0][0];
+        command.mesh        = tile < cutTileMeshes_.size() && cutTileMeshes_[tile] != engine::renderer::invalidMesh
+                         ? cutTileMeshes_[tile]
+                         : groundTileMesh_;
+        command.modelMatrix = &matrixStore_[next][0][0];
         command.material    = &materialStore_[tile];
-        drawCommands_.push_back(command);
+        drawCommands_[next] = command;
+        ++next;
     }
     // The showcase cluster: curb and floor opaque, the transmissive water
     // and the glass pieces follow (the renderer's transparent pass sorts
@@ -2205,46 +2510,54 @@ void LightingScene::composeDrawCommands()
             {
                 continue;
             }
-            matrixStore_.push_back(composeTransform(showcasePoolCenter_, 0.0f, 1.0f));
+            matrixStore_[next] = composeTransform(showcasePoolCenter_, 0.0f, 1.0f);
             RenderDrawCommand command;
             command.mesh        = draw.mesh;
-            command.modelMatrix = &matrixStore_.back()[0][0];
+            command.modelMatrix = &matrixStore_[next][0][0];
             command.material    = &materialStore_[showcaseMaterialBase_ + draw.materialSlot];
-            drawCommands_.push_back(command);
+            drawCommands_[next] = command;
+            ++next;
         }
         for (const ShowcasePiece &piece : showcasePieces_)
         {
-            matrixStore_.push_back(composeTransform(piece.position, piece.yaw, piece.scale));
+            matrixStore_[next] = composeTransform(piece.position, piece.yaw, piece.scale);
             RenderDrawCommand command;
             command.mesh        = objectMeshes_[piece.meshSlot];
-            command.modelMatrix = &matrixStore_.back()[0][0];
+            command.modelMatrix = &matrixStore_[next][0][0];
             command.material    = &materialStore_[showcaseMaterialBase_ + piece.materialSlot];
-            drawCommands_.push_back(command);
+            drawCommands_[next] = command;
+            ++next;
         }
     }
+}
+
+void LightingScene::composeInstanceCommandsRange(std::size_t orderFirst, std::size_t orderLast)
+{
     // Near-to-far ordering against the orbit eye (the orbit circles the
-    // anchor; distance to the anchor orders the field well enough).
-    std::vector<std::uint32_t> order;
-    order.reserve(instances_.size());
-    for (std::uint32_t index = 0; index < instances_.size(); ++index)
+    // anchor; distance to the anchor orders the field well enough). The
+    // order itself is fixed at placement (basePosition never moves), so
+    // this walks a slice of the precomputed order and lands each command at
+    // its frame slot: matrix at framePrefixCount_ + order position, command
+    // at the same index. Disjoint slices, no capability calls - the frame
+    // graph runs two of these concurrently.
+    for (std::size_t position = orderFirst; position < orderLast && position < instanceDrawOrder_.size(); ++position)
     {
-        order.push_back(index);
-    }
-    std::sort(order.begin(), order.end(), [this](std::uint32_t a, std::uint32_t b) {
-        const glm::dvec3 &pa = instances_[a].basePosition;
-        const glm::dvec3 &pb = instances_[b].basePosition;
-        return glm::dot(pa, pa) < glm::dot(pb, pb);
-    });
-    for (const std::uint32_t index : order)
-    {
-        const Instance &instance = instances_[index];
-        matrixStore_.push_back(instance.dynamic ? instance.dynamicTransform : instanceTransform(instance, 0.0));
+        const std::uint32_t index = instanceDrawOrder_[position];
+        const Instance     &instance = instances_[index];
+        const std::size_t   slot  = framePrefixCount_ + position;
+        matrixStore_[slot] = instance.dynamic ? instance.dynamicTransform : instanceTransform(instance, 0.0);
         RenderDrawCommand command;
         command.mesh        = objectMeshes_[instance.meshSlot];
-        command.modelMatrix = &matrixStore_.back()[0][0];
+        command.modelMatrix = &matrixStore_[slot][0][0];
         command.material    = &materialStore_[objectMaterialBase_ + index];
-        drawCommands_.push_back(command);
+        drawCommands_[slot] = command;
     }
+}
+
+void LightingScene::composeDrawCommands()
+{
+    composeFramePrefix();
+    composeInstanceCommandsRange(0, instanceDrawOrder_.size());
 }
 
 std::uint32_t LightingScene::selfTest()
@@ -2320,24 +2633,33 @@ std::uint32_t LightingScene::selfTest()
     // Prototype winding: every mesh declares the outward convention
     // (MeshMaterial::frontFaceWinding = +1), so the generators must actually
     // wind outward - an inward face culls away on every backend's declared
-    // path. Each triangle's face normal must point away from the prototype's
-    // vertex centroid (degenerate slivers carry no normal and pass).
+    // path, and a minority orientation inside one mesh loses the winding
+    // vote and culls with it. Two checks cover both failure shapes without
+    // a per-triangle centroid heuristic, whose point-away-from-centroid test
+    // false-fails on the legitimate down-tilted faces of a concave
+    // overhang (the column's flared capital: its outward normal tilts below
+    // horizontal while the face sits above the prototype centroid).
+    //   1. Edge consistency: every shared edge is traversed once in each
+    //      direction by its two triangles - a flipped face breaks exactly
+    //      this pairing, whatever the shape.
+    //   2. Signed volume (the divergence theorem): a closed, consistently
+    //      outward-wound mesh integrates to a positive volume, a wholesale
+    //      inverted one to negative - correct for convex and concave alike.
+    // Degenerate slivers (the sphere's pole band) carry no orientation and
+    // stay out of both checks.
     for (std::size_t slot = 0; slot < prototypePositions_.size(); ++slot)
     {
-        const std::vector<glm::vec3>        &positions = prototypePositions_[slot];
-        const std::vector<std::uint32_t>    &indices   = prototypeIndices_[slot];
+        const std::vector<glm::vec3>     &positions = prototypePositions_[slot];
+        const std::vector<std::uint32_t> &indices   = prototypeIndices_[slot];
         if (positions.empty() || indices.empty())
         {
             ++failures;
             continue;
         }
-        glm::vec3 centroid(0.0f);
-        for (const glm::vec3 &position : positions)
-        {
-            centroid += position;
-        }
-        centroid /= static_cast<float>(positions.size());
-        bool windingOutward = true;
+        std::unordered_map<std::uint64_t, int> edgeDirections;
+        std::unordered_map<std::uint64_t, int> edgeRuns;
+        double                                 signedVolume = 0.0;
+        bool                                   consistent   = true;
         for (std::size_t triangle = 0; triangle + 2 < indices.size(); triangle += 3)
         {
             const glm::vec3 &a = positions[indices[triangle]];
@@ -2348,14 +2670,41 @@ std::uint32_t LightingScene::selfTest()
             {
                 continue; // degenerate sliver (the sphere's pole band)
             }
-            const glm::vec3 triangleCentroid = (a + b + c) / 3.0f;
-            if (glm::dot(faceNormal, triangleCentroid - centroid) <= 0.0f)
+            // The divergence theorem's tetrahedron term with the origin as
+            // the apex - the sum over a closed surface is the enclosed
+            // volume with the winding's sign.
+            signedVolume += static_cast<double>(glm::dot(a, glm::cross(b, c))) / 6.0;
+            const std::uint32_t triangleIndices[3] = {indices[triangle], indices[triangle + 1], indices[triangle + 2]};
+            for (std::uint32_t edge = 0; edge < 3; ++edge)
             {
-                windingOutward = false;
+                const std::uint32_t from = triangleIndices[edge];
+                const std::uint32_t to   = triangleIndices[(edge + 1u) % 3u];
+                // Undirected key (low word = smaller endpoint); the pair
+                // records the run count and the +1 (low->high) / -1
+                // (high->low) balance, so a consistently wound pair sums to
+                // zero while one flipped member leaves the balance at +/- 2.
+                const std::uint64_t low = from < to ? from : to;
+                const std::uint64_t high = from < to ? to : from;
+                const int direction = from < to ? 1 : -1;
+                const std::uint64_t key = (low << 32u) | high;
+                edgeDirections[key] += direction;
+                edgeRuns[key] += 1;
+            }
+        }
+        for (const auto &entry : edgeDirections)
+        {
+            // An edge run by two triangles must cancel (one flipped face
+            // breaks the pairing); single-run edges are the per-face-group
+            // seams the generators duplicate on purpose (separate vertex
+            // rings per face carry distinct normals), and a duplicated
+            // degenerate sliver's edges dropped out with the sliver.
+            if (edgeRuns[entry.first] >= 2 && entry.second != 0)
+            {
+                consistent = false;
                 break;
             }
         }
-        if (!windingOutward)
+        if (!consistent || signedVolume <= 0.0)
         {
             ++failures;
         }

@@ -425,12 +425,14 @@ bool importObjFile(const std::filesystem::path &path, ModelRecord &record, const
                 smoothNormalScratch,
                 smoothNormalTouchedFlags,
                 smoothNormalTouchedIndices);
-            // Reversed winding flips every triangle's orientation, so the
-            // accumulated normals (position-welded sums of the per-triangle
-            // cross products) negate exactly - the same value generating
-            // them from the flipped winding would produce (the STL importer
-            // applies the same rule to its flat normals).
-            if (transform.reverseWinding)
+            // The generated normal must match the geometric orientation of
+            // the emitted triangle: reversing the winding negates it, while
+            // a mirrored position matrix (negative determinant) negates it
+            // back. Negate iff exactly one of the two applies - the same
+            // rule the glTF importer applies to its winding (and the STL,
+            // PLY and OFF importers follow by generating from the transformed
+            // emitted triangle).
+            if (transform.reverseWinding != transform.mirrored)
             {
                 for (float &component : smoothNormalScratch)
                 {
@@ -454,10 +456,12 @@ bool importObjFile(const std::filesystem::path &path, ModelRecord &record, const
                 const tinyobj::real_t  *c = attrib.vertices.data() + static_cast<std::size_t>(indexC.vertex_index) * 3;
                 float faceNormal[3]{};
                 crossProduct3(a, b, c, faceNormal);
-                // Reversed winding flips the emitted triangle orientation,
-                // so the generated face normal flips with it (the emitted
-                // indices reverse below, after the corners are built).
-                if (transform.reverseWinding)
+                // The generated face normal must match the geometric
+                // orientation of the emitted triangle: reversing the winding
+                // negates it, while a mirrored position matrix (negative
+                // determinant) negates it back (the emitted indices reverse
+                // below, after the corners are built).
+                if (transform.reverseWinding != transform.mirrored)
                 {
                     faceNormal[0] = -faceNormal[0];
                     faceNormal[1] = -faceNormal[1];
@@ -558,9 +562,10 @@ bool importObjFile(const std::filesystem::path &path, ModelRecord &record, const
             {
                 const tinyobj::real_t *uv
                     = attrib.texcoords.data() + static_cast<std::size_t>(index.texcoord_index) * 2;
-                const float v               = options.flipTextureV ? 1.0f - uv[1] : uv[1];
-                vertices[vertexOffset + 9]  = uv[0] * options.uvScale[0] + options.uvOffset[0];
-                vertices[vertexOffset + 10] = v * options.uvScale[1] + options.uvOffset[1];
+                float transformed[2];
+                transformUv(options, static_cast<float>(uv[0]), static_cast<float>(uv[1]), transformed);
+                vertices[vertexOffset + 9]  = transformed[0];
+                vertices[vertexOffset + 10] = transformed[1];
             }
             else
             {

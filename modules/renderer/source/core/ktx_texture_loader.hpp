@@ -1,10 +1,13 @@
-// KTX texture loading for createTextureFromFile: detects KTX 1/2 containers
-// by their identifier, loads them through libktx, and produces either a
-// canonical RGBA8 TextureDescription (the same shape the stb_image path
-// feeds) or a block-compressed description that keeps the GPU-native
-// payload (BC1/BC3/BC4/BC5/BC7 blocks plus the file's own mip chain) so the
-// Vulkan backend uploads the blocks directly and the headless backend
-// software-decodes them once at creation.
+// KTX texture loading for createTextureFromFile: detects KTX 1 and KTX 2
+// containers by their identifier (both route the file here instead of the
+// stb_image path), and consumes KTX 2 through libktx - a KTX 1 file, which
+// the loader maps to no modern block format, is rejected with a
+// re-encode-as-KTX-2 message. The loader produces either a canonical RGBA8
+// TextureDescription (the same shape the stb_image path feeds) or a
+// block-compressed description that keeps the GPU-native payload (BC1/BC3/
+// BC4/BC5/BC7 blocks plus the file's own mip chain) so the Vulkan backend
+// uploads the blocks directly and the headless backend software-decodes them
+// once at creation.
 //
 // Basis-encoded KTX2 (BasisLZ/ETC1S and UASTC, optionally zstd- or
 // BasisLZ-supercompressed) is transcoded at load time to the best block
@@ -104,6 +107,14 @@ bool loadKtxTexture(const char *filePath, const BlockTextureFormatSupport &suppo
 // allocate at least this, and larger textures would also be a
 // decompression-bomb vector through the RGBA fallback).
 inline constexpr std::uint32_t maximumKtxTextureSize = 16384u;
+
+// Largest mip chain the texel cap can represent: a valid level count never
+// exceeds log2(maximumKtxTextureSize) + 1 (each level halves the extent
+// until 1x1). The loader and the backends' block-texture walks shift the
+// base extent by the level index, so a declared count beyond this would
+// shift out of range - and no conforming file carries one (libktx's own
+// header check shares the hole at extreme counts).
+inline constexpr std::uint32_t maximumKtxMipLevels = 15u;
 
 // Software-decodes one full level of BC blocks (any supported format) into
 // tightly packed RGBA8, filling partial edge blocks' padding with zeros.

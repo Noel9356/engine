@@ -29,8 +29,11 @@ namespace pbr
 namespace
 {
 
-// Validates a config-provided direction (finite, non-degenerate) and writes
-// it normalized. Returns false without touching outDirection otherwise.
+// Validates a direction triple (finite, non-degenerate) and writes the unit
+// vector: the double-precision hypot keeps the norm honest for tiny inputs.
+// Returns false without touching outDirection otherwise. The float-input
+// twin below feeds the same validation to float triples; the two call sites
+// (normalizeEnvironment, blendEnvironmentValues) share this one rule.
 bool normalizedDirection(const double *values, float *outDirection)
 {
     if (!std::isfinite(values[0]) || !std::isfinite(values[1]) || !std::isfinite(values[2]))
@@ -47,6 +50,15 @@ bool normalizedDirection(const double *values, float *outDirection)
         outDirection[axis] = static_cast<float>(values[axis] / length);
     }
     return true;
+}
+
+// Float-input twin: the stored environments carry float directions, so the
+// validation widens them to double for the same hypot and the same result.
+bool normalizedDirection(const float *values, float *outDirection)
+{
+    const double widened[3] = {static_cast<double>(values[0]), static_cast<double>(values[1]),
+        static_cast<double>(values[2])};
+    return normalizedDirection(widened, outDirection);
 }
 
 // Copies a color, clamping to the representable float range; non-finite
@@ -70,21 +82,12 @@ void copyColor(const double *values, float *outColor)
 bool normalizeEnvironment(const PbrEnvironment &source, PbrEnvironment &destination)
 {
     destination = source;
-    if (!std::isfinite(source.sun.direction[0]) || !std::isfinite(source.sun.direction[1])
-        || !std::isfinite(source.sun.direction[2]))
-    {
-        return false;
-    }
-    const double directionLength = std::hypot(
-        std::hypot(static_cast<double>(source.sun.direction[0]), static_cast<double>(source.sun.direction[1])),
-        static_cast<double>(source.sun.direction[2]));
-    if (!std::isfinite(directionLength) || directionLength <= 1e-8)
+    if (!normalizedDirection(source.sun.direction, destination.sun.direction))
     {
         return false;
     }
     for (std::size_t axis = 0; axis < 3; ++axis)
     {
-        destination.sun.direction[axis] = static_cast<float>(source.sun.direction[axis] / directionLength);
         if (!std::isfinite(source.sun.color[axis]) || !std::isfinite(source.ambient.skyColor[axis])
             || !std::isfinite(source.ambient.groundColor[axis]))
         {
@@ -143,17 +146,9 @@ bool blendEnvironmentValues(const PbrEnvironment &from, const PbrEnvironment &to
         = {lerp(a.sun.direction[0], b.sun.direction[0]),
             lerp(a.sun.direction[1], b.sun.direction[1]),
             lerp(a.sun.direction[2], b.sun.direction[2])};
-    const double directionLength
-        = std::hypot(std::hypot(static_cast<double>(direction[0]), static_cast<double>(direction[1])),
-            static_cast<double>(direction[2]));
-    if (directionLength > 1.0e-8 && std::isfinite(directionLength))
-    {
-        for (std::size_t axis = 0; axis < 3; ++axis)
-        {
-            result.sun.direction[axis] = static_cast<float>(direction[axis] / directionLength);
-        }
-    }
-    else
+    // The blended direction renormalizes through the shared rule (the
+    // nearest endpoint wins if the blend degenerates to zero).
+    if (!normalizedDirection(direction, result.sun.direction))
     {
         const PbrEnvironment &nearest = t < 0.5f ? a : b;
         std::copy(nearest.sun.direction, nearest.sun.direction + 3, result.sun.direction);

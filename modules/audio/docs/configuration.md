@@ -1,6 +1,10 @@
 # audio configuration
 
-All keys live in the `[audio]` section. Defaults ship in `config.toml`; the application config or a profile may override them. The `config_keys` list in `module.toml` mirrors this table. Values are read once in `construct()`. Invalid values are ignored and the built-in default remains active. Keys are listed alphabetically.
+All keys live in the `[audio]` section. Defaults ship in `config.toml`; the application config or a profile may override them.
+
+The `config_keys` list in `module.toml` mirrors this table. Values are read once in `construct()`.
+
+Invalid values are ignored and the built-in default remains active. Keys are listed alphabetically.
 
 | Key | Type | Valid range | Default | Effect |
 | --- | --- | --- | --- | --- |
@@ -22,23 +26,37 @@ All keys live in the `[audio]` section. Defaults ship in `config.toml`; the appl
 | `audio.max_sounds_per_engine` | integer | 0 - 1048576 | `0` | Maximum live sounds per engine. `0` is unbounded. |
 | `audio.period_size_in_frames` | integer | 0 - `UINT32_MAX` | `0` | Requested device period size. Zero leaves selection to miniaudio/backend; smaller periods may reduce latency at the cost of increased scheduling pressure. |
 | `audio.pre_mix_stack_size_in_bytes` | integer | 0 - `UINT32_MAX` | `0` | Stack budget for the pre-mix node graph. Increase it for deeper node graphs; zero uses miniaudio's default. |
-| `audio.resource_manager_job_threads` | integer | 1 - 64 | `1` | Number of miniaudio resource-manager workers used for asynchronous loading and streaming jobs. In per-engine mode, each engine creates this many workers; shared mode uses one worker pool for the module. |
+| `audio.resource_manager_job_threads` | integer | 0 - 64 | `1` | Number of miniaudio resource-manager workers used for asynchronous loading and streaming jobs. `0` runs decode/stream jobs inline instead of on a worker pool. In per-engine mode, each engine creates this many workers; shared mode uses one worker pool for the module. |
 | `audio.sample_rate` | integer | 0 - `UINT32_MAX` | `0` | Default engine sample rate. `0` uses the selected device's native rate. |
 | `audio.share_resources` | boolean | `true` / `false` | `false` | Use one module-owned resource manager for all engines. Identical assets can then share loaded data across engines. When disabled, every engine owns an isolated manager. |
 
 ## Output defaults
 
-A device-less engine requires nonzero sample rate and channel count after resolving its `AudioEngineDescription` against the configured defaults. Explicit description values share the configured bounds: channel counts above 254 are rejected (`0` still selects the device-native layout) and listener counts must stay within the backend's maximum. Each mixer-tuning field can also be overridden for an individual engine through `AudioEngineDescription`. These are tuning controls, not guaranteed latency or CPU targets; validate them on the target backend and workload.
+These rules govern what a new engine receives from the section and from its own description.
+
+A device-less engine requires nonzero sample rate and channel count after resolving its `AudioEngineDescription` against the configured defaults.
+
+Explicit description values share the configured bounds: channel counts above 254 are rejected (`0` still selects the device-native layout) and listener counts must stay within the backend's maximum.
+
+Each mixer-tuning field can also be overridden for an individual engine through `AudioEngineDescription`. These are tuning controls, not guaranteed latency or CPU targets; validate them on the target backend and workload.
 
 ## Resource manager
 
-`share_resources = true` is useful when multiple engines load overlapping asset sets and avoids creating a separate resource-manager worker pool for every engine. It also couples their resource-manager configuration and lifetime: the manager is created lazily on the first engine and released by module `stop()` after all engines are closed. Choose per-engine managers when separate resource pools or independent manager lifetimes are more important.
+`share_resources` decides between one module-wide manager and per-engine pools.
+
+`share_resources = true` is useful when multiple engines load overlapping asset sets and avoids creating a separate resource-manager worker pool for every engine. It also couples their resource-manager configuration and lifetime: the manager is created lazily on the first engine and released by module `stop()` after all engines are closed.
+
+Choose per-engine managers when separate resource pools or independent manager lifetimes are more important.
 
 For a high-throughput game mixer, a typical starting point is `decoded_format = "f32"`, `decoded_sample_rate` equal to the engine output rate, and `share_resources = true` when engines use overlapping assets. `decoded_channels = 0` preserves source channel layouts, which can be important for spatialized multichannel material. These are workload-dependent settings, not universally optimal defaults.
 
 ## Capacity and allocation policy
 
-Initial capacities reserve hash-map buckets; they do not preallocate sound or bus objects and are not limits. Set them near the expected peak object counts to reduce rehashing during gameplay. The `max_*` values enforce hard limits and failures report `AudioError::CapacityExceeded`.
+Initial capacities and maximums play different roles.
+
+Initial capacities reserve hash-map buckets; they do not preallocate sound or bus objects and are not limits. Set them near the expected peak object counts to reduce rehashing during gameplay.
+
+The `max_*` values enforce hard limits and failures report `AudioError::CapacityExceeded`.
 
 ## Build-time backend selection
 
@@ -54,8 +72,16 @@ Backend selection is compile-time. Select only backends supported by the target 
 
 ## Sound envelopes and spatial controls
 
-The capability exposes `fadeSoundGain`, `schedulePlay`, and `scheduleStop` for frame-clock-based envelopes and transport scheduling. Delays/durations are expressed in seconds at the API boundary and converted using the owning engine's actual sample rate. A scheduled start is armed on the engine graph clock; a scheduled stop can include a fade whose duration does not exceed its delay.
+Fades and scheduling run on the engine clock; the spatial parameters live on each sound.
 
-When `spatialized = true`, sound descriptions can set emitter direction, minimum/maximum gain, Doppler factor, listener index, and a directional cone. Supplying a cone or explicit listener index while spatialization is disabled is rejected. Angles are radians, cone angles must satisfy `0 <= inner <= outer <= 2*pi`, and `coneOuterGain` is linear gain. `invalidAudioListener` leaves a newly created sound on the backend's closest listener. Runtime `setSoundListener` only supports pinning to a valid listener; miniaudio does not expose a public unpin operation. The runtime setters allow these values to change without recreating a sound. `setSoundGainRange` changes minimum/maximum gain; `setSoundAttenuation` changes minimum/maximum distance, rolloff, and attenuation model together.
+The capability exposes `fadeSoundGain`, `schedulePlay`, and `scheduleStop` for frame-clock-based envelopes and transport scheduling. Delays/durations are expressed in seconds at the API boundary and converted using the owning engine's actual sample rate.
+
+A scheduled start is armed on the engine graph clock; a scheduled stop can include a fade whose duration does not exceed its delay.
+
+When `spatialized = true`, sound descriptions can set emitter direction, minimum/maximum gain, Doppler factor, listener index, and a directional cone. Supplying a cone or explicit listener index while spatialization is disabled is rejected.
+
+Angles are radians, cone angles must satisfy `0 <= inner <= outer <= 2*pi`, and `coneOuterGain` is linear gain. `invalidAudioListener` leaves a newly created sound on the backend's closest listener.
+
+Runtime `setSoundListener` only supports pinning to a valid listener; miniaudio does not expose a public unpin operation. The runtime setters allow these values to change without recreating a sound. `setSoundGainRange` changes minimum/maximum gain; `setSoundAttenuation` changes minimum/maximum distance, rolloff, and attenuation model together.
 
 The Lua surface of all of the above is documented in [lua_bridge.md](lua_bridge.md); the native capability and the mixer architecture are in [overview.md](overview.md).

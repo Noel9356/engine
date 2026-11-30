@@ -151,14 +151,9 @@ private:
             && engine::util::simulationFidelityThresholdsValid(sharedThresholds(description));
     }
 
-    // The entry threshold that granted `level`: scores below the threshold
-    // times the demotion margin release the item back down the ladder.
-    static double levelEntryThreshold(const ScheduleDescription &description, FidelityLevel level)
-    {
-        return engine::util::simulationFidelityEntryThreshold(
-            sharedThresholds(description), static_cast<engine::util::SimulationFidelity>(level));
-    }
-
+    // The band a score maps onto by the thresholds alone (no hysteresis),
+    // used when an item registers; the per-pass transitions go through the
+    // shared engine::util ladder instead.
     static FidelityLevel levelForScore(const ScheduleDescription &description, double score)
     {
         return static_cast<FidelityLevel>(engine::util::simulationFidelityForScore(
@@ -341,23 +336,15 @@ private:
         {
             item.due = (schedule->stepIndex + item.slotIndex) % item.updateInterval == 0u;
 
-            // Fidelity ladder with demotion hysteresis: promotions apply
-            // immediately, demotions wait until the score falls below the
-            // current level's entry threshold times the margin.
-            const FidelityLevel target = levelForScore(schedule->description, item.importance);
-            if (target > item.level)
-            {
-                item.level = target;
-            }
-            else if (target < item.level)
-            {
-                const double releaseAt
-                    = levelEntryThreshold(schedule->description, item.level) * schedule->description.demotionMargin;
-                if (item.importance < releaseAt)
-                {
-                    item.level = target;
-                }
-            }
+            // Fidelity ladder with demotion hysteresis, resolved through the
+            // shared engine::util helper so schedules and the simulation
+            // modules apply one identical ladder (promotions apply
+            // immediately; demotions wait for the score to fall below the
+            // current level's entry threshold times the margin, and a zero
+            // margin restores immediate switching).
+            item.level = static_cast<FidelityLevel>(engine::util::simulationFidelityForImportance(
+                sharedThresholds(schedule->description), item.importance,
+                static_cast<engine::util::SimulationFidelity>(item.level)));
 
             if (item.due)
             {

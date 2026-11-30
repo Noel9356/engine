@@ -8,15 +8,17 @@
 // lane-wise multiplies and two adds (no horizontal reductions), and every
 // normalize/division pays once for four samples. The math mirrors
 // shadeTrianglePixel's !unlit path and pbrShade's sun/ambient block operation
-// for operation (including glm's mix/normalize/smoothstep forms), so the
-// run path returns the same values the per-sample path computes. The sun
-// block additionally carries the scalar path's per-sample `nDotL > 0` skip
-// at RUN granularity: a run whose four lanes all sit in shadow skips the
-// whole Cook-Torrance sun term (the masked add contributes exact zeros
-// either way) - the 4-wide twin of pbrShade's own branch, without which
-// backlit-heavy scenes (a globe's night hemisphere, the self-shaded walls
-// of a cliff view) would pay the full sun math for lanes that all
-// contribute nothing.
+// for operation (including glm's mix/normalize/smoothstep forms), so the run
+// path returns the per-sample path's values up to the one documented operand
+// reorder: the sun/sky shadow visibility enters as a per-lane weight beside
+// sunNDotL instead of pre-scaling the sun/ambient radiance (see the sun
+// block's note below), which can move the last float ulp. The sun block
+// additionally carries the scalar path's per-sample `nDotL > 0` skip at RUN
+// granularity: a run whose four lanes all sit in shadow skips the whole
+// Cook-Torrance sun term (the masked add contributes exact zeros either way)
+// - the 4-wide twin of pbrShade's own branch, without which backlit-heavy
+// scenes (a globe's night hemisphere, the self-shaded walls of a cliff view)
+// would pay the full sun math for lanes that all contribute nothing.
 //
 // Runs only cover draws the kernel fully models: no direct lights (the
 // per-light resolve loop stays scalar in pbrShade), no cloth sheen (the
@@ -38,6 +40,8 @@
 #pragma once
 
 #include "render_shared.hpp"
+// shading_constants.hpp arrives through render_shared.hpp; the named
+// constants below reference it directly.
 
 #include <engine/pbr/capabilities.hpp>
 
@@ -164,8 +168,8 @@ inline void toneMapSoA(__m128 &x, __m128 &y, __m128 &z, pbr::ToneMapping mapper)
         const __m128 one  = _mm_set1_ps(1.0f);
         const auto aces = [zero, one](__m128 v)
         {
-            const __m128 scaled = _mm_div_ps(_mm_mul_ps(v, _mm_add_ps(_mm_mul_ps(v, _mm_set1_ps(2.51f)), _mm_set1_ps(0.03f))),
-                _mm_add_ps(_mm_mul_ps(v, _mm_add_ps(_mm_mul_ps(v, _mm_set1_ps(2.43f)), _mm_set1_ps(0.59f))), _mm_set1_ps(0.14f)));
+            const __m128 scaled = _mm_div_ps(_mm_mul_ps(v, _mm_add_ps(_mm_mul_ps(v, _mm_set1_ps(shading::acesA)), _mm_set1_ps(shading::acesB))),
+                _mm_add_ps(_mm_mul_ps(v, _mm_add_ps(_mm_mul_ps(v, _mm_set1_ps(shading::acesC)), _mm_set1_ps(shading::acesD))), _mm_set1_ps(shading::acesE)));
             return _mm_min_ps(_mm_max_ps(scaled, zero), one);
         };
         x = aces(x);
@@ -265,14 +269,25 @@ ENGINE_SHADING_INLINE void shadeRun4(const RunContext &context, const glm::vec3 
     {
         return _mm_add_ps(_mm_add_ps(_mm_mul_ps(x0, x1), _mm_mul_ps(y0, y1)), _mm_mul_ps(z0, z1));
     };
-    // glm::normalize = v * inversesqrt(dot(v, v)), inversesqrt = 1 / sqrt.
+    // Lane-wise safeNormalize (the scalar path's twin in
+    // direct_light_shading.hpp): glm::normalize = v * inversesqrt(dot(v, v))
+    // divides by zero for a degenerate vector, and the std::max-based guards
+    // downstream keep NaN through - one camera exactly on a surface point or
+    // one view exactly opposed to a light direction would poison the lane.
+    // The ordered > 0 compare is false for NaN and for the denormal dots
+    // -ffast-math flushes to zero, so both degenerate cases take the
+    // canonical fallback lane ((0, 0, 1)); healthy lanes keep the exact
+    // v * (1 / sqrt(dot)) the plain normalize computed. The select uses the
+    // and/andnot/or form (the double-sided flip's pattern below) so the
+    // kernel stays at the SSE2 baseline it guards on.
     const auto normalize3 = [&dot3](__m128 &x, __m128 &y, __m128 &z)
     {
-        const __m128 dot = dot3(x, y, z, x, y, z);
-        const __m128 inv = _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(dot));
-        x = _mm_mul_ps(x, inv);
-        y = _mm_mul_ps(y, inv);
-        z = _mm_mul_ps(z, inv);
+        const __m128 dot     = dot3(x, y, z, x, y, z);
+        const __m128 healthy = _mm_cmpgt_ps(dot, _mm_setzero_ps());
+        const __m128 inv     = _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(dot));
+        x = _mm_and_ps(healthy, _mm_mul_ps(x, inv));
+        y = _mm_and_ps(healthy, _mm_mul_ps(y, inv));
+        z = _mm_or_ps(_mm_and_ps(healthy, _mm_mul_ps(z, inv)), _mm_andnot_ps(healthy, _mm_set1_ps(1.0f)));
     };
     const auto clamp01 = [](__m128 v) { return _mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), _mm_set1_ps(1.0f)); };
 
@@ -427,9 +442,7 @@ ENGINE_SHADING_INLINE void shadeRun4(const RunContext &context, const glm::vec3 
     __m128 envSpecZ;
     {
         const __m128 twoNDotV = _mm_mul_ps(nDotV, _mm_set1_ps(2.0f));
-        const __m128 reflX = _mm_sub_ps(_mm_mul_ps(nrmX, twoNDotV), viewX);
         const __m128 reflY = _mm_sub_ps(_mm_mul_ps(nrmY, twoNDotV), viewY);
-        const __m128 reflZ = _mm_sub_ps(_mm_mul_ps(nrmZ, twoNDotV), viewZ);
         const __m128 blur = _mm_mul_ps(roughness, roughness);
         const __m128 lobeRaw = _mm_add_ps(_mm_mul_ps(reflY, _mm_set1_ps(0.5f)), _mm_set1_ps(0.5f));
         const __m128 lobeUp = _mm_add_ps(_mm_mul_ps(lobeRaw, _mm_sub_ps(_mm_set1_ps(1.0f), blur)),
@@ -444,13 +457,14 @@ ENGINE_SHADING_INLINE void shadeRun4(const RunContext &context, const glm::vec3 
         const __m128 radianceZ = _mm_add_ps(
             _mm_mul_ps(_mm_set1_ps(context.ambientGround.z), invLobeUp),
             _mm_mul_ps(_mm_set1_ps(context.ambientSky.z), lobeUp));
-        // The split-sum fit (see pbrEnvSpecular): r = roughness * x + y.
-        const __m128 rX = _mm_add_ps(_mm_mul_ps(roughness, _mm_set1_ps(-1.0f)), _mm_set1_ps(1.0f));
-        const __m128 rY = _mm_add_ps(_mm_mul_ps(roughness, _mm_set1_ps(-0.0275f)), _mm_set1_ps(0.0425f));
-        const __m128 rZ = _mm_add_ps(_mm_mul_ps(roughness, _mm_set1_ps(-0.572f)), _mm_set1_ps(1.04f));
-        const __m128 rW = _mm_add_ps(_mm_mul_ps(roughness, _mm_set1_ps(0.022f)), _mm_set1_ps(-0.04f));
-        // exp(-9.28 * nDotV) - the SSE path has no vector exp, so evaluate
-        // per lane (four scalar exp calls per run).
+        // The split-sum fit (see pbrEnvSpecular; the constants live in
+        // shading_constants.hpp): r = roughness * fitX + fitY.
+        const __m128 rX = _mm_add_ps(_mm_mul_ps(roughness, _mm_set1_ps(shading::splitSumFitX[0])), _mm_set1_ps(shading::splitSumFitY[0]));
+        const __m128 rY = _mm_add_ps(_mm_mul_ps(roughness, _mm_set1_ps(shading::splitSumFitX[1])), _mm_set1_ps(shading::splitSumFitY[1]));
+        const __m128 rZ = _mm_add_ps(_mm_mul_ps(roughness, _mm_set1_ps(shading::splitSumFitX[2])), _mm_set1_ps(shading::splitSumFitY[2]));
+        const __m128 rW = _mm_add_ps(_mm_mul_ps(roughness, _mm_set1_ps(shading::splitSumFitX[3])), _mm_set1_ps(shading::splitSumFitY[3]));
+        // exp(-splitSumExpTail * nDotV) - the SSE path has no vector exp, so
+        // evaluate per lane (four scalar exp calls per run).
         alignas(16) float nDotVLane[4];
         alignas(16) float rXLane[4];
         alignas(16) float rYLane[4];
@@ -460,12 +474,12 @@ ENGINE_SHADING_INLINE void shadeRun4(const RunContext &context, const glm::vec3 
         _mm_store_ps(rYLane, rY);
         for (int lane = 0; lane < 4; ++lane)
         {
-            a004Lane[lane] = std::min(rXLane[lane] * rXLane[lane], std::exp(-9.28f * nDotVLane[lane])) * rXLane[lane]
-                + rYLane[lane];
+            a004Lane[lane] = std::min(rXLane[lane] * rXLane[lane], std::exp(-shading::splitSumExpTail * nDotVLane[lane]))
+                * rXLane[lane] + rYLane[lane];
         }
         const __m128 a004 = _mm_load_ps(a004Lane);
-        const __m128 abX = _mm_add_ps(_mm_mul_ps(a004, _mm_set1_ps(-1.04f)), rZ);
-        const __m128 abY = _mm_add_ps(_mm_mul_ps(a004, _mm_set1_ps(1.04f)), rW);
+        const __m128 abX = _mm_add_ps(_mm_mul_ps(a004, _mm_set1_ps(-shading::splitSumAbScale)), rZ);
+        const __m128 abY = _mm_add_ps(_mm_mul_ps(a004, _mm_set1_ps(shading::splitSumAbScale)), rW);
         const __m128 envScale = _mm_mul_ps(occlusion, skyVisible);
         envSpecX = _mm_mul_ps(_mm_mul_ps(radianceX, _mm_add_ps(_mm_mul_ps(f0X, abX), abY)), envScale);
         envSpecY = _mm_mul_ps(_mm_mul_ps(radianceY, _mm_add_ps(_mm_mul_ps(f0Y, abX), abY)), envScale);
@@ -508,9 +522,9 @@ ENGINE_SHADING_INLINE void shadeRun4(const RunContext &context, const glm::vec3 
         const __m128 invD2 = _mm_div_ps(_mm_set1_ps(1.0f), _mm_mul_ps(d, d));
         const __m128 dTerm = _mm_mul_ps(_mm_mul_ps(a2, invPi), invD2);
 
-        // pbrGeometrySmith with k = (roughness + 1)^2 / 8.
+        // pbrGeometrySmith with k = (roughness + 1)^2 * geometryKScale.
         const __m128 rPlus1 = _mm_add_ps(roughness, _mm_set1_ps(1.0f));
-        const __m128 k = _mm_mul_ps(_mm_mul_ps(rPlus1, rPlus1), _mm_set1_ps(0.125f));
+        const __m128 k = _mm_mul_ps(_mm_mul_ps(rPlus1, rPlus1), _mm_set1_ps(shading::geometryKScale));
         const __m128 gView = _mm_div_ps(nDotV, _mm_add_ps(_mm_mul_ps(nDotV, _mm_sub_ps(_mm_set1_ps(1.0f), k)), k));
         const __m128 gLight = _mm_div_ps(sunNDotL, _mm_add_ps(_mm_mul_ps(sunNDotL, _mm_sub_ps(_mm_set1_ps(1.0f), k)), k));
         const __m128 gTerm = _mm_mul_ps(gView, gLight);
@@ -579,8 +593,8 @@ ENGINE_SHADING_INLINE void shadeRun4(const RunContext &context, const glm::vec3 
 #else
     // Scalar fallback: replicate the per-sample path exactly by calling the
     // scalar kernel per active lane (pbrShade handles the ambient + sun
-    // blocks; the caller already multiplied the texture maps in).
-    (void)context.sheenFactor;
+    // blocks; the caller already multiplied the texture maps in). The sheen
+    // factor rides pbrShade's sheenFactor slot (the cloth lobe blend).
     for (int lane = 0; lane < 4; ++lane)
     {
         if (!inputs.active[lane])
@@ -664,8 +678,10 @@ ENGINE_SHADING_INLINE void shadeRun4(const RunContext &context, const glm::vec3 
             nullptr,
             0u,
             nullptr,
+            1.0f,
             context.sheenFactor,
-            giSample.valid ? &giSample : nullptr),
+            giSample.valid ? &giSample : nullptr,
+            1.0f),
             context.toneMapInside ? context.exposure : 1.0f,
             context.toneMapInside ? context.toneMapping : pbr::ToneMapping::None);
         // The analytic environment specular pbrShade just added, exported so

@@ -73,7 +73,10 @@ inline double colliderMass(const engine::physics_rigid::BodyDescription &body)
 // coefficients follow the standard bluff-body table: a sphere crosses
 // smooth flow at 0.47, a box presents roughly constant separated flow at
 // 1.05, and rounded elongated bodies (capsules, cylinders) sit near 0.82.
-// The reference area is the shape's average projected cross-section.
+// The reference area is the shape's representative projected cross-section:
+// the average of the three principal face views for a box, and the broadside
+// silhouette for the rounded shapes (a capsule's rounded caps project as a
+// disc in that view).
 struct ColliderAerodynamics
 {
     double referenceArea   = 0.0;
@@ -106,8 +109,11 @@ inline ColliderAerodynamics colliderAerodynamics(const engine::physics_rigid::Sh
         aerodynamics.dragCoefficient = 0.82;
         break;
     case ShapeKind::Cylinder:
-        aerodynamics.referenceArea = pi * shape.cylinderRadius * shape.cylinderRadius
-                                     + 2.0 * shape.cylinderRadius * (2.0 * shape.cylinderHalfHeight);
+        // Broadside silhouette, as the capsule: the curved side projects as
+        // a 2r x 2H rectangle; the flat caps project nothing in the same
+        // view (they only show end-on), so unlike the capsule's rounded
+        // caps they add no disc term.
+        aerodynamics.referenceArea = 2.0 * shape.cylinderRadius * (2.0 * shape.cylinderHalfHeight);
         aerodynamics.dragCoefficient = 0.82;
         break;
     case ShapeKind::Plane:
@@ -170,11 +176,14 @@ inline void appendColliderSamplePoints(const engine::physics_rigid::ShapeDescrip
         {
             outPoints.push_back(center + axis * fraction);
         }
+        // The lateral offsets sample the capsule's cross-section, so they
+        // rotate with the body like the axis stations do - world-axis
+        // offsets would land on the axis line of a sideways capsule.
         const double lateral = shape.capsuleRadius * 0.5;
-        outPoints.push_back(center + math::Vec3{lateral, 0.0, 0.0});
-        outPoints.push_back(center + math::Vec3{-lateral, 0.0, 0.0});
-        outPoints.push_back(center + math::Vec3{0.0, 0.0, lateral});
-        outPoints.push_back(center + math::Vec3{0.0, 0.0, -lateral});
+        outPoints.push_back(center + math::rotate(transform.rotation, math::Vec3{lateral, 0.0, 0.0}));
+        outPoints.push_back(center + math::rotate(transform.rotation, math::Vec3{-lateral, 0.0, 0.0}));
+        outPoints.push_back(center + math::rotate(transform.rotation, math::Vec3{0.0, 0.0, lateral}));
+        outPoints.push_back(center + math::rotate(transform.rotation, math::Vec3{0.0, 0.0, -lateral}));
         break;
     }
     case ShapeKind::Cylinder: {
@@ -184,11 +193,12 @@ inline void appendColliderSamplePoints(const engine::physics_rigid::ShapeDescrip
         {
             outPoints.push_back(center + axis * fraction);
         }
+        // Lateral offsets rotate with the body, as the capsule's do.
         const double lateral = shape.cylinderRadius * 0.5;
-        outPoints.push_back(center + math::Vec3{lateral, 0.0, 0.0});
-        outPoints.push_back(center + math::Vec3{-lateral, 0.0, 0.0});
-        outPoints.push_back(center + math::Vec3{0.0, 0.0, lateral});
-        outPoints.push_back(center + math::Vec3{0.0, 0.0, -lateral});
+        outPoints.push_back(center + math::rotate(transform.rotation, math::Vec3{lateral, 0.0, 0.0}));
+        outPoints.push_back(center + math::rotate(transform.rotation, math::Vec3{-lateral, 0.0, 0.0}));
+        outPoints.push_back(center + math::rotate(transform.rotation, math::Vec3{0.0, 0.0, lateral}));
+        outPoints.push_back(center + math::rotate(transform.rotation, math::Vec3{0.0, 0.0, -lateral}));
         // Four rim points per cap at quarter angles keep the caps weighted,
         // so a cylinder standing upright samples its submerged base before
         // the axis reaches the surface.

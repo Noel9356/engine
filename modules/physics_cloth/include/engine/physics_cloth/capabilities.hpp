@@ -59,7 +59,7 @@ enum class ClothError : std::uint32_t
     InvalidHandle,      // unknown cloth handle or particle index
     InvalidDescription, // null pointers, non-finite values, degenerate grid
     CapacityExceeded,   // configured cloth or particle budget exhausted
-    SimulationFailure   // non-finite state entered during a step; the step is rolled back to its start state
+    SimulationFailure   // the rigid capability is unavailable at creation, or a step entered a non-finite state and was rolled back to its start
 };
 
 struct ClothDescription

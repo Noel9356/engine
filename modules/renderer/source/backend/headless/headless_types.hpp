@@ -198,7 +198,13 @@ struct HeadlessTexture
         {
             return sampleBilinearAt(static_cast<std::uint32_t>(maxLevel), u, v);
         }
-        if (footprintSquared <= 1.0f)
+        // The base-level band doubles as the sampler's NaN belt: a
+        // non-finite footprint (derivatives that overflowed the projection)
+        // fails the > compare, while letting it reach the level cast below
+        // would convert NaN through uint32 - undefined, and the one float to
+        // integer conversion in these samplers without a range gate. The
+        // base-level sample is the neutral fallback.
+        if (!(footprintSquared > 1.0f))
         {
             return sample(u, v);
         }

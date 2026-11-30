@@ -100,6 +100,14 @@ private:
     // One integration slice of update() (see kMaxDeltaSeconds there).
     void step(double deltaSeconds, const WalkIntent &intent);
 
+    // Shared ground-probe window: step-up plus snap plus the configured
+    // probe slack. Every move/snap/landing/sweep probe uses the same window
+    // so a move accepted by one is always visible to the others.
+    double probeWindowMeters() const
+    {
+        return params_.walkMaxStepUpMeters + params_.walkGroundSnapMeters + params_.walkProbeSlackMeters;
+    }
+
     const PlanetGenerationParams &params_;
     const DensityField           &field_;
     WalkState                     state_{};

@@ -115,6 +115,28 @@ bool deriveAliasingEdges(const RenderGraphPlan &plan, const RenderGraphResourceD
     return true;
 }
 
+// Borrowed state a deferred derivation needs: everything is owned by the
+// caller's stack frame, which outlives the derivation because the provider
+// runs synchronously inside the ExecutionCache::execute call.
+struct AliasingEdgeContext
+{
+    const RenderGraphPlan                *plan;
+    const RenderGraphResourceDescription *resources;
+    std::uint32_t                         resourceCount;
+    bool                                  aliasingEnabled;
+    detail::AliasingStrategy              strategy;
+};
+
+// Trampoline matching ExecutionEdgeProvider::Derive: forwards to the free
+// function above without capturing, so the provider is a plain function
+// pointer plus context (no allocation, no std::function).
+bool deriveAliasingEdgesFor(const void *context, std::vector<std::pair<std::uint32_t, std::uint32_t>> &outEdges)
+{
+    const AliasingEdgeContext *edges = static_cast<const AliasingEdgeContext *>(context);
+    return deriveAliasingEdges(
+        *edges->plan, edges->resources, edges->resourceCount, edges->aliasingEnabled, edges->strategy, outEdges);
+}
+
 // Module singleton backing RenderGraphCapability. Holds the settings, the
 // plan cache, the execution cache, and borrowed scheduler/profiler pointers;
 // delegates compilation and execution to the detail helpers.
@@ -175,7 +197,14 @@ public:
         planCache_.configure(planCacheEntries, planCacheMaxElements);
 
         // Execution cache reuses a prebuilt TaskGraph across frames when the
-        // plan came from the cache; disabled only for diagnostics.
+        // plan came from the cache. Entries bound how many alternating graph
+        // shapes stay hot (set execution_cache_entries = 0 to disable); the
+        // execution_cache switch is kept for diagnostics.
+        std::size_t executionCacheEntries = 4;
+        if (const auto value = context.configurationIntegerInSection("render_graph", "execution_cache_entries");
+            value && *value >= 0 && *value <= 16)
+            executionCacheEntries = static_cast<std::size_t>(*value);
+        executionCache_.configure(executionCacheEntries);
         const bool executionCacheEnabled
             = context.configurationBooleanInSection("render_graph", "execution_cache").value_or(true);
         executionCache_.setEnabled(executionCacheEnabled);
@@ -399,8 +428,10 @@ private:
     }
 
     // Obtains a plan (with transient lifetimes, so execute shares the
-    // compile path's cached analysis) and the slot handoff edges, then
-    // delegates to the execution cache.
+    // compile path's cached analysis) and hands the execution cache a
+    // deferred aliasing-edge provider. The provider is consulted only when a
+    // TaskGraph is actually built - first use or eviction - so a frame that
+    // rebinds a cached graph never runs the aliasing allocator at all.
     bool executeImpl(const RenderGraphPassDescription *passes, std::uint32_t passCount,
         const RenderGraphResourceDescription *resources, std::uint32_t resourceCount,
         RenderGraphExecuteCallback callback, void *userData, RenderGraphError *outError) const
@@ -426,14 +457,13 @@ private:
                 passes, passCount, resources, resourceCount, true, localPlan, cachedPlan, analysis, analysisError))
             return fail(analysisError);
 
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> aliasingEdges;
-        if (!deriveAliasingEdges(*analysis, resources, resourceCount, settings.transientAliasing,
-                snapshotAliasingStrategy(), aliasingEdges))
-            return fail(RenderGraphError::InvalidInput);
+        const AliasingEdgeContext edgeContext{
+            analysis, resources, resourceCount, settings.transientAliasing, snapshotAliasingStrategy()};
+        const detail::ExecutionEdgeProvider edgeProvider{&deriveAliasingEdgesFor, &edgeContext};
 
         RenderGraphError executeError = RenderGraphError::None;
         if (!executionCache_.execute(
-                cachedPlan, *analysis, passCount, callback, userData, *scheduler_, executeError, &aliasingEdges))
+                cachedPlan, *analysis, passCount, callback, userData, *scheduler_, executeError, edgeProvider))
             return fail(executeError);
         if (outError != nullptr)
             *outError = RenderGraphError::None;

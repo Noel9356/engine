@@ -2,7 +2,7 @@
 // module.
 //
 // Character physics over a physics_rigid world and a physics_articulated
-// figure: humanoid ragdoll construction (a standard ten-part template
+// figure: humanoid ragdoll construction (a standard eleven-part template
 // scaled to the character), physical animation (per-joint pose targets
 // driven through the articulated PD drives), active ragdoll control (a
 // mode switch and drive-strength blend between full pose tracking and free

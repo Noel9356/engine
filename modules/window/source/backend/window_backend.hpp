@@ -23,11 +23,38 @@ namespace engine
 namespace window
 {
 
-inline constexpr std::size_t maximumClipboardTextBytes = 1024u * 1024u;
-inline constexpr std::size_t maximumDroppedFilePathBytes = 32768u;
-inline constexpr std::size_t maximumDroppedFileBatchBytes = 8u * 1024u * 1024u;
-inline constexpr std::size_t maximumDroppedFilesPerBatch = 256u;
-inline constexpr std::size_t maximumPendingDroppedFileBatches = 64u;
+inline constexpr std::size_t defaultClipboardLimitBytes = 1024u * 1024u;
+inline constexpr std::size_t defaultDropPathLimitBytes = 32768u;
+inline constexpr std::size_t defaultDropBatchLimitBytes = 8u * 1024u * 1024u;
+inline constexpr std::uint32_t defaultDropFileLimit = 256u;
+inline constexpr std::uint32_t defaultDropBatchLimit = 64u;
+inline constexpr std::size_t defaultSurfaceBudgetBytes = 512ull * 1024ull * 1024ull;
+
+// Resource limits the module applies to its helpers and backends. The
+// defaults are built in (see [window] configuration), and every window record
+// carries its own copy so OS callbacks and headless allocations honor the
+// limits that were configured when the window was created.
+struct WindowLimits
+{
+    // Longest clipboard text the module accepts, in bytes (including the
+    // terminating NUL).
+    std::size_t clipboardBytes = defaultClipboardLimitBytes;
+
+    // Longest single dropped-file path, in bytes.
+    std::size_t dropPathBytes = defaultDropPathLimitBytes;
+
+    // Largest dropped-file batch, in bytes (paths plus their NULs).
+    std::size_t dropBatchBytes = defaultDropBatchLimitBytes;
+
+    // Most files in one dropped-file batch.
+    std::uint32_t dropFiles = defaultDropFileLimit;
+
+    // Most dropped-file batches retained per window at once.
+    std::uint32_t dropBatches = defaultDropBatchLimit;
+
+    // Largest CPU surface one headless window may allocate, in bytes.
+    std::size_t surfaceBudgetBytes = defaultSurfaceBudgetBytes;
+};
 
 // Runtime knobs for backend gamepad polling. enabled skips the per-frame
 // joystick scan entirely; axisEpsilon is the minimum absolute change an axis
@@ -38,6 +65,22 @@ struct GamepadPollingOptions
     bool  enabled    = true;
     float axisEpsilon = 0.0005f;
 };
+
+// Length of the NUL-terminated string at text, capped at limit: the scan
+// stops at limit + 1, so a return value above limit means "no NUL within the
+// limit". Shared by the clipboard paths of both backends.
+inline std::size_t boundedStringLength(const char *text, std::size_t limit) noexcept
+{
+    std::size_t length = 0;
+    if (text != nullptr)
+    {
+        while (length <= limit && text[length] != '\0')
+        {
+            ++length;
+        }
+    }
+    return length;
+}
 
 // Validates a bounded UTF-8 byte sequence without allocating. Rejects overlong
 // encodings, surrogate code points, truncated sequences, and values above U+10FFFF.
@@ -140,6 +183,12 @@ struct WindowRecord
     std::int32_t positionY = 0;
 
     bool closeRequested = false;
+
+    // Resource limits this window was created with (clipboard cap, dropped-
+    // file batch caps, headless surface budget); copied from the module
+    // configuration at creation so callbacks and backend allocations need no
+    // access to module state.
+    WindowLimits limits;
 
     // Bit (1 << Key value) set for each pressed key.
     std::uint64_t keyStateMask = 0;
@@ -363,11 +412,13 @@ inline bool submitTouchContact(WindowRecord &record, const TouchEventDescription
 
 // Stores a complete drop batch before publishing its event. The count, each
 // path length, total bytes, UTF-8 encoding and outstanding-batch count are
-// bounded so native callbacks cannot retain arbitrary memory.
+// bounded by the window's configured limits so native callbacks cannot
+// retain arbitrary memory.
 inline bool queueDroppedFileBatch(WindowRecord &record, const char *const *paths, std::uint32_t count)
 {
-    if (paths == nullptr || count == 0 || count > maximumDroppedFilesPerBatch
-        || record.droppedFileBatches.size() >= maximumPendingDroppedFileBatches
+    const WindowLimits &limits = record.limits;
+    if (paths == nullptr || count == 0 || count > limits.dropFiles
+        || record.droppedFileBatches.size() >= limits.dropBatches
         || record.nextDroppedFileBatchId == 0)
         return false;
 
@@ -381,11 +432,9 @@ inline bool queueDroppedFileBatch(WindowRecord &record, const char *const *paths
         {
             if (paths[index] == nullptr)
                 return false;
-            std::size_t length = 0;
-            while (length <= maximumDroppedFilePathBytes && paths[index][length] != '\0')
-                ++length;
-            if (length == 0 || length > maximumDroppedFilePathBytes
-                || length + 1 > maximumDroppedFileBatchBytes - totalBytes
+            const std::size_t length = boundedStringLength(paths[index], limits.dropPathBytes);
+            if (length == 0 || length > limits.dropPathBytes
+                || length + 1 > limits.dropBatchBytes - totalBytes
                 || !isValidUtf8(paths[index], length))
                 return false;
             totalBytes += length + 1;

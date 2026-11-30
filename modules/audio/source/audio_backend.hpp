@@ -1,14 +1,16 @@
 // Private backend surface shared by the audio module's translation units.
 //
 // Owns the miniaudio-facing state types: the validation helpers, the engine/
-// bus/sound records, the resolved [audio] configuration, and the lock guards
-// the capability implementations use to hold an engine while operating on it.
-// Only compiled when the miniaudio backend is enabled; consumers include it
-// unconditionally and guard their backend-specific code the same way.
+// bus/sound records, and the lock guards the capability implementations use
+// to hold an engine while operating on it. The parsed [audio] configuration
+// lives in audio_configuration.hpp. Only compiled when the miniaudio backend
+// is enabled; consumers include it unconditionally and guard their
+// backend-specific code the same way.
 
 #pragma once
 
 #include <engine/audio/capabilities.hpp>
+#include "audio_configuration.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -20,43 +22,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-namespace engine
-{
-namespace audio
-{
-namespace backend
-{
-
-// The [audio] configuration section resolved once in construct(). Zero
-// capacities are unbounded; initial capacities reserve hash-map buckets
-// without imposing a hard limit.
-struct AudioConfiguration
-{
-    std::uint32_t sampleRate                      = 0;
-    std::uint32_t channels                        = 0;
-    std::uint32_t listenerCount                   = 1;
-    float         masterVolume                    = 1.0f;
-    bool          sharedResources                 = false;
-    std::uint32_t resourceManagerThreads          = 1;
-    bool          decodedFormatFloat32            = false;
-    std::uint32_t decodedChannels                 = 0;
-    std::uint32_t decodedSampleRate               = 0;
-    std::uint32_t initialEngineCapacity           = 4;
-    std::uint32_t initialSoundCapacity            = 64;
-    std::uint32_t initialBusCapacity              = 8;
-    std::uint32_t maximumEngines                  = 0;
-    std::uint32_t maximumSoundsPerEngine          = 0;
-    std::uint32_t maximumBusesPerEngine           = 0;
-    std::uint32_t periodSizeInFrames              = 0;
-    std::uint32_t gainSmoothTimeInFrames          = 0;
-    std::uint32_t defaultVolumeSmoothTimeInFrames = 0;
-    std::uint32_t preMixStackSizeInBytes          = 0;
-};
-
-} // namespace backend
-} // namespace audio
-} // namespace engine
 
 #if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
 #include <miniaudio.h>
@@ -177,6 +142,14 @@ struct SoundRecord
     // cache fills in on the first successful query.
     std::uint32_t dataSampleRate       = 0;
     bool          dataSampleRateKnown  = false;
+
+    // Absolute engine-time stop frame of the most recent scheduleStop call.
+    // A stop that already fired leaves a stale stop time and a completed
+    // fade inside the sound node, which keeps a restarted sound silent; the
+    // play paths compare the engine clock against this frame to reset both
+    // before restarting. A stop still in the future stays armed.
+    ma_uint64 scheduledStopTimeFrames = 0;
+    bool      hasScheduledStop        = false;
 
     ~SoundRecord()
     {

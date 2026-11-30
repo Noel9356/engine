@@ -19,24 +19,29 @@ float FrameEvaluator::readBinding(const InputBinding &binding)
     if (devicePtr == nullptr)
         return 0.0f;
     const DeviceState &device = *devicePtr;
-    float              value  = 0.0f;
+    // Touch controls share one contact lookup (anyTouchContact selects the
+    // most recently updated active contact); non-touch bindings leave it
+    // empty and never touch it.
+    const TouchState *touch = isTouchControl(binding.control) ? devices_.findTouch(device, binding.code) : nullptr;
+    // Digital controls read 1.0 while their stored state is set, 0.0
+    // otherwise (including "never reported").
+    const auto digital = [](const auto &controls, std::uint32_t code)
+    {
+        const auto found = controls.find(code);
+        return found != controls.end() && found->second ? 1.0f : 0.0f;
+    };
+    float value = 0.0f;
     switch (binding.control)
     {
-    case InputControlKind::Key: {
-        const auto found = device.keys.find(binding.code);
-        value            = found != device.keys.end() && found->second ? 1.0f : 0.0f;
+    case InputControlKind::Key:
+        value = digital(device.keys, binding.code);
         break;
-    }
-    case InputControlKind::MouseButton: {
-        const auto found = device.mouseButtons.find(binding.code);
-        value            = found != device.mouseButtons.end() && found->second ? 1.0f : 0.0f;
+    case InputControlKind::MouseButton:
+        value = digital(device.mouseButtons, binding.code);
         break;
-    }
-    case InputControlKind::GamepadButton: {
-        const auto found = device.gamepadButtons.find(binding.code);
-        value            = found != device.gamepadButtons.end() && found->second ? 1.0f : 0.0f;
+    case InputControlKind::GamepadButton:
+        value = digital(device.gamepadButtons, binding.code);
         break;
-    }
     case InputControlKind::GamepadAxis: {
         const auto found = device.gamepadAxes.find(binding.code);
         value            = found != device.gamepadAxes.end() ? found->second : 0.0f;
@@ -60,36 +65,24 @@ float FrameEvaluator::readBinding(const InputBinding &binding)
     case InputControlKind::MousePositionY:
         value = device.mousePosition[1];
         break;
-    case InputControlKind::TouchContact: {
-        const TouchState *touch = devices_.findTouch(device, binding.code);
+    case InputControlKind::TouchContact:
         value = touch != nullptr && (touch->down || touch->pressedThisFrame) ? 1.0f : 0.0f;
         break;
-    }
-    case InputControlKind::TouchPositionX: {
-        const TouchState *touch = devices_.findTouch(device, binding.code);
-        value                   = touch != nullptr ? touch->x : 0.0f;
+    case InputControlKind::TouchPositionX:
+        value = touch != nullptr ? touch->x : 0.0f;
         break;
-    }
-    case InputControlKind::TouchPositionY: {
-        const TouchState *touch = devices_.findTouch(device, binding.code);
-        value                   = touch != nullptr ? touch->y : 0.0f;
+    case InputControlKind::TouchPositionY:
+        value = touch != nullptr ? touch->y : 0.0f;
         break;
-    }
-    case InputControlKind::TouchDeltaX: {
-        const TouchState *touch = devices_.findTouch(device, binding.code);
-        value                   = touch != nullptr ? touch->deltaX : 0.0f;
+    case InputControlKind::TouchDeltaX:
+        value = touch != nullptr ? touch->deltaX : 0.0f;
         break;
-    }
-    case InputControlKind::TouchDeltaY: {
-        const TouchState *touch = devices_.findTouch(device, binding.code);
-        value                   = touch != nullptr ? touch->deltaY : 0.0f;
+    case InputControlKind::TouchDeltaY:
+        value = touch != nullptr ? touch->deltaY : 0.0f;
         break;
-    }
-    case InputControlKind::TouchPressure: {
-        const TouchState *touch = devices_.findTouch(device, binding.code);
-        value                   = touch != nullptr ? touch->pressure : 0.0f;
+    case InputControlKind::TouchPressure:
+        value = touch != nullptr ? touch->pressure : 0.0f;
         break;
-    }
     }
     if (binding.control == InputControlKind::GamepadAxis)
     {
@@ -166,6 +159,13 @@ void FrameEvaluator::advanceFrame(float deltaSeconds)
                 }
                 next.value[0] = std::clamp(next.value[0], -1.0f, 1.0f);
                 next.value[1] = std::clamp(next.value[1], -1.0f, 1.0f);
+                // std::clamp leaves NaN unchanged (every comparison is
+                // false), and a Sum of +inf and -inf produces exactly that;
+                // read a non-finite component as "no input" instead.
+                if (!std::isfinite(next.value[0]))
+                    next.value[0] = 0.0f;
+                if (!std::isfinite(next.value[1]))
+                    next.value[1] = 0.0f;
                 if (action.smoothingSeconds > 0.0f && action.type != InputActionType::Button && frameDelta > 0.0f)
                 {
                     // Exponential smoothing toward the raw value; the time

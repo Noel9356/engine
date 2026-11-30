@@ -84,11 +84,11 @@ cloud_shadow_sun_direction = [0.55, 0.34, 0.76]
 # shaded ground by a quarter, enough that the dappled sun (banks drifting
 # over lit terrain) models the mid ground the way the relief overlay models
 # the near field.
-cloud_shadow_strength = 0.38
+cloud_shadow_strength = 0.52
 # A readable surf line at the waterline: real coasts photograph a white
 # breaking band where the swash runs out, and without it the water-to-sand
 # edge reads as a painted gradient.
-surf_foam_strength = 0.95
+surf_foam_strength = 0.75
 # A wider shadow penumbra than the banks' own outline: sun arrives around a
 # cloud over several degrees, and a hard-edged shade reads as a stencil cut.
 cloud_shadow_softness = 0.80
@@ -98,12 +98,13 @@ cloud_shadow_softness = 0.80
 # billow lobes run at the module's full strength (the cauliflower clumping
 # the per-pixel read resolves). A very narrow band smears the whole deck;
 # a very wide one erases the bank boundaries.
-# Coverage runs under the module's 0.42 default: the showcase's weather and
+# Coverage runs under the module's 0.40 default: the showcase's weather and
 # convective organization piles the provinces' partial cover on top of the
 # base amount, and the sum reads from orbit as a near-continuous shroud that
 # buries the land/ocean contrast (the orbital view is the one frame where
-# the whole field shows at once). 0.30 keeps pronounced banks with real gaps
-# between the systems; the ground sky clears by the same share.
+# the whole field shows at once). 0.34 keeps pronounced banks with real gaps
+# between the systems while the deck reads from orbit as a distinct layer
+# over the terrain; the ground sky clears by the same share.
 # The breakup family stays DELIBERATELY gentle (all three near or under the
 # module defaults): the banks must read as coherent masses whose edges
 # break up, not as noise soup. A detail/billow/convective stack anywhere
@@ -112,11 +113,11 @@ cloud_shadow_softness = 0.80
 # wavelength (cloud_wavelength_meters, 520 km: dozens of distinct masses per
 # disc instead of a handful of continental smears) already carries the
 # variety the older large-bank tuning asked the breakup octaves for.
-cloud_coverage_amount = 0.20
+cloud_coverage = 0.34
 cloud_wavelength_meters = 520000.0
-cloud_edge_softness   = 0.20
+cloud_edge_softness   = 0.10
 cloud_billow_strength = 0.30
-cloud_detail_strength = 0.12
+cloud_detail_strength = 0.06
 # Weather organization (the module's cloud_weather_strength /
 # cloud_latitude_band_strength): the showcase planet's banks organize into
 # large cloudy and clear systems with the circulation-cell banding readable
@@ -137,7 +138,7 @@ cloud_weather_strength        = 0.62
 # boundaries into the same spatial frequency as the banks themselves, and
 # the whole field reads as one self-similar marble texture.
 cloud_weather_wavelength_multiple = 12.0
-cloud_latitude_band_strength  = 0.48
+cloud_latitude_band_strength  = 0.5
 # The seeded storm family: the spiral shear that wraps nearby banks into
 # comma heads and arms. The strength reads as wrapped but STORM-LOCAL
 # weather at the macro scale: the module clamps each storm's displacement
@@ -156,8 +157,8 @@ cloud_cyclone_strength        = 1.2
 # strong veil whites out the whole disc: the cumulus banks, their provinces
 # and the storms all lose contrast under it (the disc reads as an
 # undifferentiated shroud no matter how organized the field below is).
-cirrus_strength           = 0.35
-cirrus_coverage_amount    = 0.18
+cirrus_strength           = 0.22
+cirrus_coverage_amount    = 0.12
 # Convective clumping (the module's cloud_convective_strength): the sky
 # above ~25 deg of elevation samples only the few kilometers of cloud shell
 # around the eye's zenith, so the bank-scale field alone reads there as a
@@ -216,13 +217,14 @@ clear_color = [0.012, 0.014, 0.028, 1.0]
 # (threshold 0.8 in linear: only near-white pixels glow). This showcase
 # carries a visible sun disc whose core saturates to white: the raised
 # threshold keeps everything but true saturations out of the bright pass
-# (snow faces, cloud tops and the ocean glint sit under it), while the
-# stronger gain gives the saturated core the camera's bloom response - the
-# blown-out glare halo a real lens throws around a low sun - without
-# letting mid-tone highlights smear.
+# (snow faces, cloud tops and the ocean glint sit under it), and the modest
+# gain gives the saturated sun core its camera glare response without
+# smearing bright cloud tops across the disc (the space views carry clouds
+# and glints over most of the frame, and a strong bloom there reads as a
+# global overcast haze instead of individual sunlit banks).
 bloom          = true
-bloom_strength = 1.15
-bloom_threshold = 0.85
+bloom_strength = 0.45
+bloom_threshold = 0.88
 lod_enabled = false
 # Terrain must render TWO-SIDED: the planet's marching-cubes meshes carry
 # legitimate inward-facing surfaces (overhang undersides, cave walls), and

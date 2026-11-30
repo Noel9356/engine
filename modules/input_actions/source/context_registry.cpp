@@ -21,16 +21,26 @@ InputContextHandle ContextRegistry::createContext(const InputContextDescription 
         return invalidInputContext;
     if (nextContext_ == invalidInputContext || nextContext_ == std::numeric_limits<InputContextHandle>::max())
         return invalidInputContext;
-    auto context    = std::make_unique<ContextRecord>();
-    context->handle = nextContext_++;
-    context->name   = description.name != nullptr ? description.name : "input_context";
-    context->priority          = description.priority;
-    context->enabled           = description.enabled;
-    context->consumeWhenActive = description.consumeWhenActive;
-    const InputContextHandle handle = context->handle;
-    contexts_.emplace(handle, std::move(context));
-    contextsOrderDirty_ = true;
-    return handle;
+    // Allocation failures (the record, its name, and the map insert all
+    // allocate) report the documented failure result instead of escaping the
+    // capability boundary; the id is only consumed once the context exists.
+    try
+    {
+        auto context    = std::make_unique<ContextRecord>();
+        context->handle = nextContext_++;
+        context->name   = description.name != nullptr ? description.name : "input_context";
+        context->priority          = description.priority;
+        context->enabled           = description.enabled;
+        context->consumeWhenActive = description.consumeWhenActive;
+        const InputContextHandle handle = context->handle;
+        contexts_.emplace(handle, std::move(context));
+        contextsOrderDirty_ = true;
+        return handle;
+    }
+    catch (...)
+    {
+        return invalidInputContext;
+    }
 }
 
 void ContextRegistry::destroyContext(InputContextHandle handle)
@@ -75,15 +85,25 @@ InputActionHandle ContextRegistry::createAction(
         context->actionNames.erase(description.name);
         return invalidInputAction;
     }
-    ActionRecord action{};
-    action.handle           = nextAction_++;
-    action.name             = description.name;
-    action.type             = description.type;
-    action.threshold        = description.activationThreshold;
-    action.combineMode      = description.combineMode;
-    action.smoothingSeconds = description.smoothingSeconds;
-    const InputActionHandle result = action.handle;
-    context->actions.emplace(result, std::move(action));
+    // The record's name and the map insert allocate; a failure rolls the
+    // reserved name back so it stays usable for a retry instead of leaking.
+    const InputActionHandle result = nextAction_++;
+    try
+    {
+        ActionRecord action{};
+        action.handle           = result;
+        action.name             = description.name;
+        action.type             = description.type;
+        action.threshold        = description.activationThreshold;
+        action.combineMode      = description.combineMode;
+        action.smoothingSeconds = description.smoothingSeconds;
+        context->actions.emplace(result, std::move(action));
+    }
+    catch (...)
+    {
+        context->actionNames.erase(description.name);
+        return invalidInputAction;
+    }
     return result;
 }
 
@@ -120,7 +140,14 @@ bool ContextRegistry::bindAction(
         return false;
     if (action->type == InputActionType::Axis1D && binding.component != 0)
         return false;
-    action->bindings.push_back(binding);
+    try
+    {
+        action->bindings.push_back(binding);
+    }
+    catch (...)
+    {
+        return false;
+    }
     return true;
 }
 

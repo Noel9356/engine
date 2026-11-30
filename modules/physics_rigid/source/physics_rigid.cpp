@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <string>
@@ -113,7 +114,10 @@ public:
     {
         worlds_.clear();
         worldIndexByHandle_.clear();
-        nextWorldHandle_ = 1;
+        nextWorldHandle_  = 1;
+        nextBodyHandle_   = 1;
+        nextJointHandle_  = 1;
+        nextTriggerHandle_ = 1;
     }
 
     void *capabilityPointerFor(const std::string &name) override
@@ -182,7 +186,7 @@ private:
             value && *value >= 1.0 && std::isfinite(*value))
             settings_.maximumAngularVelocity = *value;
         if (const auto value = context.configurationFloatingInSection("physics_rigid", "fixed_rate_hz");
-            value && *value >= 1.0 && *value <= 1000.0 && std::isfinite(*value))
+            value && *value >= 10.0 && *value <= 1000.0 && std::isfinite(*value))
             settings_.fixedRateHz = *value;
         if (const auto value = context.configurationFloatingInSection("physics_rigid", "substep_maximum_delta");
             value && *value >= 0.0 && *value <= 0.1 && std::isfinite(*value))
@@ -219,8 +223,10 @@ private:
         // Per-band solver iteration budgets: five values, one per fidelity
         // band (Cached, Animation, Procedural, Simplified, Full). A 0 entry
         // keeps the derived budget (Full keeps the configured iterations,
-        // each lower band halves, floored at one); explicit values clamp to
-        // [1, configured iterations] at world creation.
+        // Simplified halves them, Procedural quarters them, and
+        // Animation/Cached keep one - the shared substep convention);
+        // explicit values clamp to [1, configured iterations] at world
+        // creation.
         const auto readBudget = [&context](const char *key, std::uint32_t *targets, std::uint32_t maximum) {
             const auto values = context.configurationFloatingArrayInSection("physics_rigid", key);
             if (values.size() < engine::util::kSimulationFidelityBandCount)
@@ -419,9 +425,11 @@ private:
         {
             return false;
         }
-        BodyDescription description;
+        // Value-initialized so the local record's padding starts defined -
+        // see copyBodyStateImpl for the byte-image rationale.
+        BodyDescription description{};
         fillBodyDescriptionFromRecord(*body, description);
-        *outDescription = std::move(description);
+        *outDescription = description;
         return true;
     }
 
@@ -437,7 +445,15 @@ private:
         {
             return false;
         }
-        const Body &body          = world->bodies[iterator->second];
+        const Body &body = world->bodies[iterator->second];
+        // The record is value-initialized before the field fill: struct
+        // assignment copies each member but leaves the record's tail padding
+        // (after the awake flag) carrying whatever the caller's buffer held,
+        // so two semantically identical states could compare unequal byte for
+        // byte. Defining the padding makes the whole byte image well-defined,
+        // which the memcmp-based determinism checks and replays the module's
+        // deterministic-stepping contract invites rely on.
+        *outState                 = BodyState{};
         outState->transform       = body.transform;
         outState->linearVelocity  = body.linearVelocity;
         outState->angularVelocity = body.angularVelocity;
@@ -519,6 +535,16 @@ private:
         Body &body = world->bodies[iterator->second];
         if (body.shape.kind == ShapeKind::Plane && kind != BodyKind::Static)
         {
+            return false;
+        }
+        if (kind == BodyKind::Dynamic && body.densitySource <= 0.0 && body.explicitMassSource <= 0.0)
+        {
+            // No usable mass source was recorded at creation (a description
+            // with neither a positive finite density nor a positive finite
+            // mass), so the promotion has nothing to derive mass properties
+            // from. Rejecting the switch keeps the body in its working kind
+            // instead of producing a dynamic body with zero inverse mass -
+            // one that integrates gravity yet ignores every contact.
             return false;
         }
         body.kind = kind;
@@ -823,7 +849,13 @@ private:
         }
         Joint joint;
         joint.description = *description;
-        if (joint.description.kind == JointKind::Hinge || joint.description.kind == JointKind::Prismatic)
+        // The joint axis is validated and normalized for every kind that
+        // reads it: hinges and prismatic joints slide about it, and the
+        // ball-socket's cone, twist limit, and twist motor all measure about
+        // it (the documented contract - copyJointDescription echoes the raw
+        // input, so consumers normalize what they read back).
+        if (joint.description.kind == JointKind::Hinge || joint.description.kind == JointKind::Prismatic
+            || joint.description.kind == JointKind::BallSocket)
         {
             const math::Vec3 axis{description->axisLocalA.x, description->axisLocalA.y, description->axisLocalA.z};
             if (!math::isFinite(axis) || math::lengthSquared(axis) < 1.0e-12)
@@ -1159,9 +1191,23 @@ private:
             // The capability documents that entries for unknown handles stay
             // default-constructed, so every slot is written: resolved handles
             // get their record, unresolved ones get the documented default
-            // instead of the caller's uninitialized buffer contents.
-            OutRecord &record = outRecords[index];
-            record            = OutRecord{};
+            // instead of the caller's uninitialized buffer contents. The
+            // memset (not an aggregate assignment) also defines the record's
+            // padding bytes: struct assignment copies members and leaves
+            // padding carrying the caller's buffer, so two semantically
+            // identical states could compare unequal byte for byte - the
+            // memcmp-based determinism checks and replays the module's
+            // deterministic-stepping contract invites would see phantom
+            // differences.
+            OutRecord           &record = outRecords[index];
+            // Value-initialized (not aggregate-assigned) so the record's
+            // padding bytes are defined too: struct assignment copies members
+            // and would leave the padding carrying the caller's buffer, so
+            // two semantically identical states could compare unequal byte
+            // for byte - the memcmp-based determinism checks and replays the
+            // module's deterministic-stepping contract invites would see
+            // phantom differences.
+            record              = OutRecord{};
             const auto iterator = world->bodyIndexByHandle.find(bodies[index]);
             if (iterator != world->bodyIndexByHandle.end())
             {
@@ -1177,7 +1223,11 @@ private:
     {
         return copyBodiesBatched(findWorld(worldHandle), bodies, bodyCount, outStates, [](BodyState &target, const Body &body)
         {
-            BodyState state;
+                // Value-initialized so the local record's padding starts defined:
+            // the copy into the target record cannot carry stack garbage into
+            // the caller's buffer (memcmp-based determinism checks and
+            // replays read the whole byte image).
+            BodyState state{};
             state.transform         = body.transform;
             state.linearVelocity    = body.linearVelocity;
             state.angularVelocity   = body.angularVelocity;
@@ -1194,7 +1244,9 @@ private:
         return copyBodiesBatched(
             findWorld(worldHandle), bodies, bodyCount, outDescriptions, [](BodyDescription &target, const Body &body)
             {
-                BodyDescription description;
+                // Value-initialized so the local record's padding starts
+                // defined - see copyBodyStateImpl for the byte-image rationale.
+                BodyDescription description{};
                 fillBodyDescriptionFromRecord(body, description);
                 target = description;
             });
@@ -1413,11 +1465,17 @@ private:
         {
             *outRequired = static_cast<std::uint32_t>(trigger->overlapping.size());
         }
-        if (outBodies == nullptr || capacity < trigger->overlapping.size())
+        // Partial writes are the documented contract ("writes up to
+        // capacity handles and reports the required count"): a short buffer
+        // receives the leading handles instead of nothing, mirroring
+        // copyTriggerEvents' capacity handling.
+        if (outBodies == nullptr && capacity > 0u)
         {
             return false;
         }
-        for (std::size_t index = 0; index < trigger->overlapping.size(); ++index)
+        const std::size_t copied = capacity < trigger->overlapping.size() ? static_cast<std::size_t>(capacity)
+                                                                          : trigger->overlapping.size();
+        for (std::size_t index = 0; index < copied; ++index)
         {
             outBodies[index] = trigger->overlapping[index];
         }

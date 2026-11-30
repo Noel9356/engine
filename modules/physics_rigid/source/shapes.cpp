@@ -16,7 +16,6 @@ namespace engine::physics_rigid
 namespace
 {
 
-constexpr double kPi      = 3.14159265358979323846;
 constexpr double kEpsilon = 1.0e-9;
 
 bool finiteExtents(const double *values, std::uint32_t count)
@@ -373,7 +372,7 @@ bool boxBox(const RigidTransform &transformA, const double halfExtentsA[3], cons
         }
     }
 
-    const bool      useEdgeAxis = edgeBest.separation >= 0.0 && edgeBest.separation < faceBest.separation * 1.05;
+    const bool      useEdgeAxis = edgeBest.separation >= 0.0 && edgeBest.separation < faceBest.separation * 0.95;
     const SatResult chosen      = useEdgeAxis ? edgeBest : faceBest;
     // For edge axes either box works as the clipping reference; A is used.
     const bool referenceIsA = chosen.source < 3 || chosen.source >= 6;
@@ -548,6 +547,7 @@ bool boxCapsule(const RigidTransform &transformA, const double halfExtents[3], c
     manifold.pointCount       = 0;
     manifold.normal           = math::Vec3{0.0, 1.0, 0.0};
     bool             touching = false;
+    double           bestSeparation = 0.0;
     const math::Vec3 axis     = math::rotate(transformB.rotation, math::Vec3{0.0, halfLengthB, 0.0});
     const double     sampleOffsets[3] = {-halfLengthB, 0.0, halfLengthB};
     for (const double offset : sampleOffsets)
@@ -557,8 +557,28 @@ bool boxCapsule(const RigidTransform &transformA, const double halfExtents[3], c
         ContactManifold sampleManifold;
         if (sphereBox(sphereTransform, radiusB, transformA, halfExtents, margin, sampleManifold))
         {
-            touching        = true;
-            manifold.normal = sampleManifold.normal * -1.0;
+            // Deepest sample wins the shared manifold normal (the
+            // sampled-sphere idiom boxCylinder documents): rank by the
+            // sample's signed separation along its own normal instead of
+            // letting the fixed sample order hand the normal to the last
+            // touching sample.
+            double sampleSeparation = 0.0;
+            for (std::uint32_t point = 0; point < sampleManifold.pointCount; ++point)
+            {
+                const double pointSeparation = math::dot(sampleManifold.points[point].pointA
+                                                             - sampleManifold.points[point].pointB,
+                    sampleManifold.normal);
+                if (point == 0 || pointSeparation < sampleSeparation)
+                {
+                    sampleSeparation = pointSeparation;
+                }
+            }
+            if (!touching || sampleSeparation < bestSeparation)
+            {
+                bestSeparation  = sampleSeparation;
+                manifold.normal = sampleManifold.normal * -1.0;
+            }
+            touching = true;
             for (std::uint32_t point = 0; point < sampleManifold.pointCount; ++point)
             {
                 appendContact(manifold, sampleManifold.points[point].pointB, sampleManifold.points[point].pointA);
@@ -589,7 +609,12 @@ bool boxPlane(const RigidTransform &transformA, const double halfExtents[3], con
         const double     signedDistance = math::dot(corner, planeNormal) - planeOffset;
         if (signedDistance < margin)
         {
-            appendContact(manifold, corner, corner - planeNormal * std::min(signedDistance, 0.0));
+            // Witness points as capsulePlane: the corner and its projection
+            // onto the plane, so the separation measures the true signed gap
+            // (negative while penetrating, positive inside the speculative
+            // margin) and the velocity solve closes speculative gaps within
+            // the step instead of stopping the body at the margin wall.
+            appendContact(manifold, corner, corner - planeNormal * signedDistance);
         }
     }
     if (manifold.pointCount == 0)
@@ -695,7 +720,7 @@ void appendCylinderSurfaceSamples(const RigidTransform &transform, double radius
         const math::Vec3 capCenter = rim == 0 ? endpointA : endpointB;
         for (std::uint32_t quadrant = 0; quadrant < 4; ++quadrant)
         {
-            const double     angle = static_cast<double>(quadrant) * kPi * 0.5;
+            const double     angle = static_cast<double>(quadrant) * math::kPi * 0.5;
             const math::Vec3 radial = tangentU * (std::cos(angle) * radius) + tangentV * (std::sin(angle) * radius);
             outPoints[index++]      = capCenter + radial;
         }
@@ -794,20 +819,24 @@ bool sphereCylinder(const RigidTransform &transformA, double radiusA, const Rigi
 // Box against solid cylinder: the box's eight corners are projected onto the
 // cylinder and the cylinder's ten surface samples onto the box; the deepest
 // contact's normal becomes the manifold normal (the sampled-sphere idiom).
+// Depth is ranked as a signed separation (negative while penetrating,
+// positive as a speculative gap), so an inside sample's push-out distance
+// always outranks an outside sample's gap and the deepest escape wins among
+// penetrations.
 bool boxCylinder(const RigidTransform &transformA, const double halfExtents[3], const RigidTransform &transformB,
     double radiusB, double halfHeightB, double margin, ContactManifold &manifold)
 {
     manifold.pointCount       = 0;
     manifold.normal           = math::Vec3{0.0, 1.0, 0.0};
     bool             touching = false;
-    double           bestDepth = 0.0;
+    double           bestSeparation = 0.0;
 
     const auto offerContact = [&](const math::Vec3 &pointA, const math::Vec3 &pointB, const math::Vec3 &normal,
-                              double depth)
+                              double separation)
     {
-        if (!touching || depth > bestDepth)
+        if (!touching || separation < bestSeparation)
         {
-            bestDepth      = depth;
+            bestSeparation  = separation;
             manifold.normal = normal;
         }
         touching = true;
@@ -831,7 +860,7 @@ bool boxCylinder(const RigidTransform &transformA, const double halfExtents[3], 
             const double escape = insideSolidCylinderEscape(local, radiusB, halfHeightB, localNormal);
             const math::Vec3 normal = math::rotate(transformB.rotation, localNormal);
             const math::Vec3 surface = transformB.position + math::rotate(transformB.rotation, local + localNormal * escape);
-            offerContact(corner, surface, normal, escape);
+            offerContact(corner, surface, normal, -escape);
         }
         else
         {
@@ -862,7 +891,7 @@ bool boxCylinder(const RigidTransform &transformA, const double halfExtents[3], 
             std::clamp(local.z, -halfExtents[2], halfExtents[2])};
         math::Vec3 localNormal;
         math::Vec3 closestLocal;
-        double     depth = 0.0;
+        double     separation = 0.0;
         if (math::distanceSquared(local, clamped) <= kEpsilon * kEpsilon)
         {
             // Sample inside the box: push out through the nearest face.
@@ -879,7 +908,7 @@ bool boxCylinder(const RigidTransform &transformA, const double halfExtents[3], 
             }
             localNormal                           = math::Vec3{};
             math::component(localNormal, nearestAxis) = math::component(local, nearestAxis) >= 0.0 ? 1.0 : -1.0;
-            depth                                 = faceDistances[nearestAxis];
+            separation                            = -faceDistances[nearestAxis];
             closestLocal                          = localNormal * halfExtents[nearestAxis];
         }
         else
@@ -892,12 +921,12 @@ bool boxCylinder(const RigidTransform &transformA, const double halfExtents[3], 
             }
             const double distance = std::sqrt(distanceSquared);
             localNormal           = distance > kEpsilon ? delta * (1.0 / distance) : math::Vec3{0.0, 1.0, 0.0};
-            depth                 = distance;
+            separation            = distance;
             closestLocal          = clamped;
         }
         const math::Vec3 normal      = math::rotate(transformA.rotation, localNormal) * -1.0;
         const math::Vec3 pointOnBox  = transformA.position + math::multiplyMatrixVector(rotationA, closestLocal);
-        offerContact(pointOnBox, samples[sampleIndex], normal, depth);
+        offerContact(pointOnBox, samples[sampleIndex], normal, separation);
     }
 
     if (!touching)
@@ -917,6 +946,7 @@ bool capsuleCylinder(const RigidTransform &transformA, double radiusA, double ha
     manifold.pointCount       = 0;
     manifold.normal           = math::Vec3{0.0, 1.0, 0.0};
     bool             touching = false;
+    double           bestSeparation = 0.0;
     const math::Vec3 axis     = math::rotate(transformA.rotation, math::Vec3{0.0, halfLengthA, 0.0});
     const double     sampleOffsets[3] = {-halfLengthA, 0.0, halfLengthA};
     for (const double offset : sampleOffsets)
@@ -926,8 +956,26 @@ bool capsuleCylinder(const RigidTransform &transformA, double radiusA, double ha
         ContactManifold sampleManifold;
         if (sphereCylinder(sphereTransform, radiusA, transformB, radiusB, halfHeightB, margin, sampleManifold))
         {
-            touching        = true;
-            manifold.normal = sampleManifold.normal;
+            // Deepest sample wins the shared manifold normal, as boxCapsule
+            // and boxCylinder: rank by the sample's signed separation along
+            // its own normal instead of the fixed sample order.
+            double sampleSeparation = 0.0;
+            for (std::uint32_t point = 0; point < sampleManifold.pointCount; ++point)
+            {
+                const double pointSeparation = math::dot(sampleManifold.points[point].pointA
+                                                             - sampleManifold.points[point].pointB,
+                    sampleManifold.normal);
+                if (point == 0 || pointSeparation < sampleSeparation)
+                {
+                    sampleSeparation = pointSeparation;
+                }
+            }
+            if (!touching || sampleSeparation < bestSeparation)
+            {
+                bestSeparation  = sampleSeparation;
+                manifold.normal = sampleManifold.normal;
+            }
+            touching = true;
             for (std::uint32_t point = 0; point < sampleManifold.pointCount; ++point)
             {
                 appendContact(manifold, sampleManifold.points[point].pointA, sampleManifold.points[point].pointB);
@@ -944,14 +992,16 @@ bool capsuleCylinder(const RigidTransform &transformA, double radiusA, double ha
 
 // Solid cylinder against solid cylinder: each cylinder's ten surface samples
 // are projected onto the other solid; the deepest contact's normal becomes
-// the manifold normal. The fixed sample sets keep the result deterministic.
+// the manifold normal. Depth is ranked as a signed separation (negative
+// while penetrating, positive as a speculative gap), matching boxCylinder.
+// The fixed sample sets keep the result deterministic.
 bool cylinderCylinder(const RigidTransform &transformA, double radiusA, double halfHeightA,
     const RigidTransform &transformB, double radiusB, double halfHeightB, double margin, ContactManifold &manifold)
 {
     manifold.pointCount       = 0;
     manifold.normal           = math::Vec3{0.0, 1.0, 0.0};
     bool             touching = false;
-    double           bestDepth = 0.0;
+    double           bestSeparation = 0.0;
 
     const auto projectSamples = [&](const RigidTransform &fromTransform, double fromRadius, double fromHalfHeight,
                                 const RigidTransform &toTransform, double toRadius, double toHalfHeight,
@@ -966,14 +1016,15 @@ bool cylinderCylinder(const RigidTransform &transformA, double radiusA, double h
             bool        inside  = false;
             const math::Vec3 closest = closestPointOnSolidCylinderLocal(local, toRadius, toHalfHeight, inside);
             math::Vec3 normal;
-            double     depth      = 0.0;
+            double     separation = 0.0;
             math::Vec3 pointOnTo;
             if (inside)
             {
                 math::Vec3 localNormal;
-                depth          = insideSolidCylinderEscape(local, toRadius, toHalfHeight, localNormal);
+                const double escape = insideSolidCylinderEscape(local, toRadius, toHalfHeight, localNormal);
+                separation     = -escape;
                 normal         = math::rotate(toTransform.rotation, localNormal);
-                pointOnTo      = toTransform.position + math::rotate(toTransform.rotation, local + localNormal * depth);
+                pointOnTo      = toTransform.position + math::rotate(toTransform.rotation, local + localNormal * escape);
             }
             else
             {
@@ -987,16 +1038,16 @@ bool cylinderCylinder(const RigidTransform &transformA, double radiusA, double h
                 normal                = distance > kEpsilon
                         ? delta * (1.0 / distance)
                         : math::Vec3{0.0, 1.0, 0.0};
-                depth                 = distance;
+                separation            = distance;
                 pointOnTo             = toTransform.position + math::rotate(toTransform.rotation, closest);
             }
             if (flip)
             {
                 normal = normal * -1.0;
             }
-            if (!touching || depth > bestDepth)
+            if (!touching || separation < bestSeparation)
             {
-                bestDepth       = depth;
+                bestSeparation  = separation;
                 manifold.normal = normal;
             }
             touching = true;
@@ -1038,7 +1089,10 @@ bool cylinderPlane(const RigidTransform &transformA, double radiusA, double half
         const double     signedDistance = math::dot(point, planeNormal) - planeOffset;
         if (signedDistance < margin)
         {
-            appendContact(manifold, point, point - planeNormal * std::min(signedDistance, 0.0));
+            // Unclamped plane witness, as capsulePlane and boxPlane: the
+            // separation carries the true signed gap through the speculative
+            // margin band.
+            appendContact(manifold, point, point - planeNormal * signedDistance);
         }
     }
     if (manifold.pointCount == 0)
@@ -1079,16 +1133,16 @@ double computeShapeVolume(const Shape &shape)
     switch (shape.kind)
     {
     case ShapeKind::Sphere:
-        return (4.0 / 3.0) * kPi * shape.sphereRadius * shape.sphereRadius * shape.sphereRadius;
+        return (4.0 / 3.0) * math::kPi * shape.sphereRadius * shape.sphereRadius * shape.sphereRadius;
     case ShapeKind::Box:
         return 8.0 * shape.boxHalfExtents[0] * shape.boxHalfExtents[1] * shape.boxHalfExtents[2];
     case ShapeKind::Capsule: {
-        const double cylinderVolume = 2.0 * shape.capsuleHalfLength * kPi * shape.capsuleRadius * shape.capsuleRadius;
-        const double sphereVolume = (4.0 / 3.0) * kPi * shape.capsuleRadius * shape.capsuleRadius * shape.capsuleRadius;
+        const double cylinderVolume = 2.0 * shape.capsuleHalfLength * math::kPi * shape.capsuleRadius * shape.capsuleRadius;
+        const double sphereVolume = (4.0 / 3.0) * math::kPi * shape.capsuleRadius * shape.capsuleRadius * shape.capsuleRadius;
         return cylinderVolume + sphereVolume;
     }
     case ShapeKind::Cylinder:
-        return 2.0 * shape.cylinderHalfHeight * kPi * shape.cylinderRadius * shape.cylinderRadius;
+        return 2.0 * shape.cylinderHalfHeight * math::kPi * shape.cylinderRadius * shape.cylinderRadius;
     case ShapeKind::Plane:
     default:
         return 0.0;
@@ -1124,18 +1178,21 @@ bool computeMassProperties(
     case ShapeKind::Capsule: {
         // Exact solid capsule: cylinder (height 2 * halfLength) plus two
         // hemispheres whose centers of mass sit 3r/8 beyond their flat
-        // faces; the parallel-axis theorem lifts each hemisphere.
+        // faces; the parallel-axis theorem lifts each hemisphere for the
+        // TRANSVERSE axes only - translating a hemisphere along the
+        // capsule's own axis moves no mass away from that axis, so the
+        // axial moment is the plain cylinder plus hemisphere disc terms.
         const double radius           = shape.capsuleRadius;
         const double radiusSquared    = radius * radius;
-        const double cylinderVolume   = 2.0 * shape.capsuleHalfLength * kPi * radiusSquared;
-        const double hemisphereVolume = (2.0 / 3.0) * kPi * radiusSquared * radius;
+        const double cylinderVolume   = 2.0 * shape.capsuleHalfLength * math::kPi * radiusSquared;
+        const double hemisphereVolume = (2.0 / 3.0) * math::kPi * radiusSquared * radius;
         const double totalVolume      = cylinderVolume + 2.0 * hemisphereVolume;
         const double cylinderMass     = mass * cylinderVolume / totalVolume;
         const double hemisphereMass   = mass * hemisphereVolume / totalVolume;
         const double hemisphereOffset = shape.capsuleHalfLength + 0.375 * radius;
         const double offsetSquared    = hemisphereOffset * hemisphereOffset;
         const double yAxis            = 0.5 * cylinderMass * radiusSquared
-                                      + 2.0 * (0.4 * hemisphereMass * radiusSquared + hemisphereMass * offsetSquared);
+                                      + 2.0 * 0.4 * hemisphereMass * radiusSquared;
         const double transverse
             = (1.0 / 12.0) * cylinderMass
                 * (4.0 * shape.capsuleHalfLength * shape.capsuleHalfLength + 3.0 * radiusSquared)
@@ -1848,6 +1905,9 @@ bool sweepSphereSolid(const math::Vec3 &start, double radius, const math::Vec3 &
         double           exit           = length;
         std::uint32_t    entryAxis      = 0;
         double           entrySign      = 0.0;
+        std::uint32_t    exitAxis       = 0;
+        double           exitSign       = 0.0;
+        bool             exitTracked    = false;
         bool             hit            = true;
         for (std::uint32_t axis = 0; axis < 3; ++axis)
         {
@@ -1877,7 +1937,16 @@ bool sweepSphereSolid(const math::Vec3 &start, double radius, const math::Vec3 &
                 entryAxis = axis;
                 entrySign = sign;
             }
-            exit = std::min(exit, far);
+            if (far < exit)
+            {
+                exit        = far;
+                exitAxis    = axis;
+                // The face the sweep leaves through is the one on the side
+                // the motion points along; the shared tail below flips the
+                // normal to face back against the motion.
+                exitSign    = axisDirection > 0.0 ? 1.0 : -1.0;
+                exitTracked = true;
+            }
             if (entry > exit)
             {
                 hit = false;
@@ -1889,6 +1958,18 @@ bool sweepSphereSolid(const math::Vec3 &start, double radius, const math::Vec3 &
             math::Vec3 localNormal{};
             math::component(localNormal, entryAxis) = entrySign;
             bestDistance                = entry;
+            bestNormal                  = math::rotate(solidTransform.rotation, localNormal);
+        }
+        else if (hit && entry <= 0.0 && exitTracked && exit > 0.0 && exit < length)
+        {
+            // The sweep starts inside the inflated box (every slab bound is
+            // behind the origin, so entry never advances past zero). The
+            // other shape branches stop at the far surface in this case;
+            // stopping there too keeps the sweep contract that a sweep never
+            // tunnels through the solid within one delta.
+            math::Vec3 localNormal{};
+            math::component(localNormal, exitAxis) = exitSign;
+            bestDistance                = exit;
             bestNormal                  = math::rotate(solidTransform.rotation, localNormal);
         }
         break;
@@ -1938,11 +2019,16 @@ bool sweepSphereSolid(const math::Vec3 &start, double radius, const math::Vec3 &
                     const double y = localOrigin.y + localDirection.y * t;
                     if (std::abs(y) <= solidShape.capsuleHalfLength)
                     {
-                        const math::Vec3 hitLocal{localOrigin.x + localDirection.x * t,
-                            y,
+                        // Side-surface hit: the outward normal is radial
+                        // (the cap axis contributes nothing to it); the
+                        // center-to-hit direction would tilt toward the axis
+                        // by up to atan(halfLength / radius) and misdirect
+                        // both the reported normal and the CCD restitution.
+                        const math::Vec3 radialLocal{localOrigin.x + localDirection.x * t,
+                            0.0,
                             localOrigin.z + localDirection.z * t};
                         bestDistance = t;
-                        bestNormal   = math::rotate(solidTransform.rotation, math::normalized(hitLocal));
+                        bestNormal   = math::rotate(solidTransform.rotation, math::normalized(radialLocal));
                         break;
                     }
                 }
@@ -1998,11 +2084,13 @@ bool sweepSphereSolid(const math::Vec3 &start, double radius, const math::Vec3 &
                     const double y = localOrigin.y + localDirection.y * t;
                     if (std::abs(y) <= solidShape.cylinderHalfHeight)
                     {
-                        const math::Vec3 hitLocal{localOrigin.x + localDirection.x * t,
-                            y,
+                        // Side-surface hit: radial normal, as with the
+                        // capsule's side band above.
+                        const math::Vec3 radialLocal{localOrigin.x + localDirection.x * t,
+                            0.0,
                             localOrigin.z + localDirection.z * t};
                         bestDistance = t;
-                        bestNormal   = math::rotate(solidTransform.rotation, math::normalized(hitLocal));
+                        bestNormal   = math::rotate(solidTransform.rotation, math::normalized(radialLocal));
                         break;
                     }
                 }

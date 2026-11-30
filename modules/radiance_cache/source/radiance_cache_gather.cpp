@@ -18,6 +18,7 @@
 // frame only with debug.continuous_gather).
 
 #include <engine/kernel/task_scheduler.hpp>
+#include <engine/renderer/gbuffer_raster.hpp>
 #include <engine/util/ppm.hpp>
 #include "radiance_cache_internal.hpp"
 
@@ -54,17 +55,16 @@ using ClipVertex = GatherClipVertex;
 using ScreenVertex = GatherScreenVertex;
 using ScreenTriangle = GatherScreenTriangle;
 
-// Clip distance (clip-space w). Clipping closer than this projects vertices to
-// enormous pixel coordinates and the edge functions lose all precision.
-constexpr float nearW = 0.05f;
-constexpr std::uint32_t bandRows = 16;
+// Clip distance and band granularity come from the shared GBuffer raster
+// core (engine/renderer/gbuffer_raster.hpp, shared with reflection_field).
+constexpr std::uint32_t bandRows = engine::renderer::gbufferRasterBandRows;
 
 // Exact FNV-1a over the transform's sixteen float bits: the per-surface
 // cache key for the gather raster caches (a transform the renderer would
 // see as a different matrix retires the surface's projections).
 std::uint64_t gatherTransformBitsOf(const glm::mat4 &transform)
 {
-    std::uint64_t hash = 1469598103934665603ull;
+    std::uint64_t hash = 14695981039346656037ull;
     for (std::size_t column = 0; column < 4; ++column)
     {
         for (std::size_t row = 0; row < 4; ++row)
@@ -76,25 +76,6 @@ std::uint64_t gatherTransformBitsOf(const glm::mat4 &transform)
         }
     }
     return hash;
-}
-
-bool surfaceOutsideFrustum(const glm::mat4 &viewProjection, const GiSurface &surface)
-{
-    std::uint32_t outcodeAnd = 0x3fu;
-    for (std::uint32_t corner = 0; corner < 8; ++corner)
-    {
-        const glm::vec3 world((corner & 1u) ? surface.worldMax.x : surface.worldMin.x,
-            (corner & 2u) ? surface.worldMax.y : surface.worldMin.y, (corner & 4u) ? surface.worldMax.z : surface.worldMin.z);
-        const glm::vec4 clip = viewProjection * glm::vec4(world, 1.0f);
-        std::uint32_t   code = 0;
-        code |= clip.x > clip.w ? 1u : 0u;
-        code |= clip.x < -clip.w ? 2u : 0u;
-        code |= clip.y > clip.w ? 4u : 0u;
-        code |= clip.y < -clip.w ? 8u : 0u;
-        code |= clip.w < nearW ? 16u : 0u;
-        outcodeAnd &= code;
-    }
-    return (outcodeAnd & 0x1fu) != 0u;
 }
 
 void setupSurfaceTriangles(GiPipelineState &state, std::uint32_t surfaceIndex, std::uint32_t width,
@@ -123,7 +104,8 @@ void setupSurfaceTriangles(GiPipelineState &state, std::uint32_t surfaceIndex, s
     // surface's own diffuse share rides its material opacity, and its
     // specular arrives through the reflection field's refracted chains,
     // not this field.
-    if (surface.excluded || surface.opacity < 1.0f || surfaceOutsideFrustum(state.viewProjection, surface))
+    if (surface.excluded || surface.opacity < 1.0f
+        || engine::renderer::gbufferSurfaceOutsideFrustum(state.viewProjection, surface))
     {
         return;
     }
@@ -152,7 +134,6 @@ void setupSurfaceTriangles(GiPipelineState &state, std::uint32_t surfaceIndex, s
     for (std::uint32_t triangle = 0; triangle < triangleCount; ++triangle)
     {
         ClipVertex polygon[4];
-        std::uint32_t count = 0;
         ClipVertex input[3];
         for (std::uint32_t corner = 0; corner < 3; ++corner)
         {
@@ -161,28 +142,9 @@ void setupSurfaceTriangles(GiPipelineState &state, std::uint32_t surfaceIndex, s
             input[corner].world = world[index];
             input[corner].bary  = glm::vec3(corner == 0 ? 1.0f : 0.0f, corner == 1 ? 1.0f : 0.0f, corner == 2 ? 1.0f : 0.0f);
         }
-        // Sutherland-Hodgman against the near plane w = nearW: triangles that
+        // Sutherland-Hodgman against the shared near plane: triangles that
         // cross it are clipped instead of discarded.
-        for (std::uint32_t corner = 0; corner < 3; ++corner)
-        {
-            const ClipVertex &current = input[corner];
-            const ClipVertex &next    = input[(corner + 1) % 3];
-            const float       dCurrent = current.clip.w - nearW;
-            const float       dNext    = next.clip.w - nearW;
-            if (dCurrent >= 0.0f)
-            {
-                polygon[count++] = current;
-            }
-            if ((dCurrent >= 0.0f) != (dNext >= 0.0f))
-            {
-                const float t = dCurrent / (dCurrent - dNext);
-                ClipVertex  edge;
-                edge.clip  = glm::mix(current.clip, next.clip, t);
-                edge.world = glm::mix(current.world, next.world, t);
-                edge.bary  = glm::mix(current.bary, next.bary, t);
-                polygon[count++] = edge;
-            }
-        }
+        const std::uint32_t count = engine::renderer::gbufferClipTriangleNearPlane(input, polygon);
         if (count < 3)
         {
             continue;
@@ -190,12 +152,7 @@ void setupSurfaceTriangles(GiPipelineState &state, std::uint32_t surfaceIndex, s
         ScreenVertex projected[4];
         for (std::uint32_t corner = 0; corner < count; ++corner)
         {
-            const glm::vec4 &c = polygon[corner].clip;
-            projected[corner].pixel    = glm::vec2((c.x / c.w * 0.5f + 0.5f) * static_cast<float>(width),
-                (0.5f - c.y / c.w * 0.5f) * static_cast<float>(height));
-            projected[corner].inverseW = 1.0f / c.w;
-            projected[corner].world    = polygon[corner].world;
-            projected[corner].bary     = polygon[corner].bary;
+            engine::renderer::gbufferProjectVertex(polygon[corner], projected[corner], width, height);
         }
         for (std::uint32_t fan = 1; fan + 1 < count; ++fan)
         {
@@ -248,37 +205,24 @@ void rasterizeBand(GiPipelineState &state, const std::vector<ScreenTriangle> &tr
         {
             for (std::int32_t x = xBegin; x < xEnd; ++x)
             {
-                const glm::vec2 toPixel(static_cast<float>(x) + 0.5f - a.x, static_cast<float>(y) + 0.5f - a.y);
-                const float     u = (toPixel.x * edge2.y - edge2.x * toPixel.y) / denominator;
-                const float     v = (edge1.x * toPixel.y - toPixel.x * edge1.y) / denominator;
-                if (u < 0.0f || v < 0.0f || u + v > 1.0f)
+                // Coverage and perspective-correct weights from the shared
+                // GBuffer raster core (identical in reflection_field).
+                engine::renderer::GbufferSampleWeights weights;
+                if (!engine::renderer::gbufferTriangleSample(screen,
+                        1.0f / denominator,
+                        glm::vec2(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f),
+                        weights))
                 {
                     continue;
                 }
-                // Perspective-correct weights: screen-space barycentrics scaled
-                // by 1/w and renormalized (interpolating world position or
-                // normals linearly in screen space, as before, bends them).
-                const float w0 = (1.0f - u - v) * screen.vertex[0].inverseW;
-                const float w1 = u * screen.vertex[1].inverseW;
-                const float w2 = v * screen.vertex[2].inverseW;
-                const float sum = w0 + w1 + w2;
-                if (sum <= 0.0f)
-                {
-                    continue;
-                }
-                const float mu0 = w0 / sum;
-                const float mu1 = w1 / sum;
-                const float mu2 = w2 / sum;
-                const glm::vec3 worldPosition = screen.vertex[0].world * mu0 + screen.vertex[1].world * mu1
-                                              + screen.vertex[2].world * mu2;
-                const float       distance   = glm::length(worldPosition - state.cameraPosition);
-                const std::size_t pixelIndex = static_cast<std::size_t>(y) * width + static_cast<std::size_t>(x);
+                const glm::vec3 &worldPosition = weights.worldPosition;
+                const float      distance     = glm::length(worldPosition - state.cameraPosition);
+                const std::size_t pixelIndex  = static_cast<std::size_t>(y) * width + static_cast<std::size_t>(x);
                 if (distance >= state.viewDepth[pixelIndex])
                 {
                     continue;
                 }
-                const glm::vec3 bary = screen.vertex[0].bary * mu0 + screen.vertex[1].bary * mu1
-                                     + screen.vertex[2].bary * mu2;
+                const glm::vec3 &bary = weights.bary;
                 glm::vec3 localNormal = geometry.normals[i0] * bary.x + geometry.normals[i1] * bary.y
                                       + geometry.normals[i2] * bary.z;
                 const float normalLength = glm::length(localNormal);
@@ -334,7 +278,12 @@ void rasterizeViewGBuffer(GiPipelineState &state, TaskScheduler *scheduler)
         state.gatherRasterViewValid      = true;
         ++state.gatherRasterSerial;
     }
-    if (state.gatherRasterTriangles.size() < state.surfaces.size())
+    // The per-surface lists follow the registry exactly (both directions):
+    // a destroyed surface's list would otherwise keep referencing its
+    // now-stale surface index, and the concat walk below would hand those
+    // triangles to the rasterizer against a surfaces vector that no longer
+    // holds that index.
+    if (state.gatherRasterTriangles.size() != state.surfaces.size())
     {
         state.gatherRasterTriangles.resize(state.surfaces.size());
         ++state.gatherRasterSerial;
@@ -467,11 +416,12 @@ void traceScreenProbes(GiPipelineState &state, TaskScheduler *scheduler)
     state.screenProbeHeight = probeHeight;
 
     const std::uint32_t rayCount = std::max(state.settings.gatherRaysPerProbe, 1u);
-    // Contact radius of the openness measure (see screenProbeOpenness): the
-    // band around a shaded point where a surface meeting the ray darkens the
-    // contact the irradiance averages away at field resolution. Room-scale
-    // geometry beyond it is the irradiance's job, not occlusion.
-    constexpr float kContactRadius = 0.6f;
+    // Contact radius of the openness measure (see screenProbeOpenness):
+    // the configurable band (gather.contact_radius_m) around a shaded point
+    // where a surface meeting the ray darkens the contact the irradiance
+    // averages away at field resolution. Room-scale geometry beyond it is
+    // the irradiance's job, not occlusion.
+    const float contactRadius = std::max(state.settings.gatherContactRadius, 0.01f);
     parallelRange(scheduler, probeHeight, 1,
         [&](std::size_t rowBegin, std::size_t rowEnd)
         {
@@ -547,7 +497,7 @@ void traceScreenProbes(GiPipelineState &state, TaskScheduler *scheduler)
                         {
                             candidates.push_back(texel);
                             const glm::vec3 &value = radiance[texel];
-                            const float l = 0.2126f * value.r + 0.7152f * value.g + 0.0722f * value.b;
+                            const float l = lighting::luminance(value);
                             luminance.push_back(l);
                             luminanceTotal += l;
                         }
@@ -618,12 +568,12 @@ void traceScreenProbes(GiPipelineState &state, TaskScheduler *scheduler)
                         float hitDistance = -1.0f;
                         const glm::vec3 value = gatherRayRadiance(state, position + normal * state.settings.traceBias, direction,
                             &hitDistance);
-                        if (hitDistance >= 0.0f && hitDistance <= kContactRadius)
+                        if (hitDistance >= 0.0f && hitDistance <= contactRadius)
                         {
                             // Quadratic falloff over the contact radius: a
                             // 5 cm contact counts ~0.81, a mid-radius hit
                             // ~0.25, a graze at the radius' edge ~0.
-                            const float closeness = 1.0f - hitDistance / kContactRadius;
+                            const float closeness = 1.0f - hitDistance / contactRadius;
                             contactClosure += closeness * closeness;
                         }
                         // The sample belongs to the stratum it was selected
@@ -802,7 +752,8 @@ void resolvePixelIrradiance(GiPipelineState &state, TaskScheduler *scheduler)
                         {
                             const float previousDepth = state.gatherPreviousDepth[pixelIndex];
                             if (!isBackground(previousDepth)
-                                && std::fabs(previousDepth - depth) / (depth + 1.0f) < 0.2f)
+                                && std::fabs(previousDepth - depth) / (depth + 1.0f)
+                                    < state.settings.gatherTemporalDepthTolerance)
                             {
                                 irradiance = glm::mix(irradiance, state.gatherIrradiancePrevious[pixelIndex], temporalBlend);
                             }
@@ -824,7 +775,8 @@ void resolvePixelIrradiance(GiPipelineState &state, TaskScheduler *scheduler)
                                         + static_cast<std::size_t>(previousXi);
                                     const float previousDepth = state.gatherPreviousDepth[previousIndex];
                                     const float depthChange   = std::fabs(previousDepth - depth) / (depth + 1.0f);
-                                    if (!isBackground(previousDepth) && depthChange < 0.2f)
+                                    if (!isBackground(previousDepth)
+                                        && depthChange < state.settings.gatherTemporalDepthTolerance)
                                     {
                                         irradiance = glm::mix(irradiance, state.gatherIrradiancePrevious[previousIndex], temporalBlend);
                                     }
@@ -931,7 +883,8 @@ void resolvePixelIrradiance(GiPipelineState &state, TaskScheduler *scheduler)
                                 continue;
                             }
                             const float depthWeight  = std::exp(-std::fabs(state.viewDepth[sampleIndex] - centerDepth)
-                                / (0.05f * centerDepth + 0.05f));
+                                / (state.settings.gatherBilateralDepthFalloff * centerDepth
+                                    + state.settings.gatherBilateralDepthFalloff));
                             const float normalWeight = std::max(glm::dot(state.viewNormal[sampleIndex], centerNormal), 0.0f);
                             const float weight       = depthWeight * normalWeight;
                             sum += state.gatherIrradiance[sampleIndex] * weight;

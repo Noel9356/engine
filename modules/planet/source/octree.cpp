@@ -99,26 +99,28 @@ PlanetOctree::PlanetOctree(const PlanetGenerationParams &params, const DensityFi
     , field_(field)
     , nodes_(32768)
 {
-    // Per-depth probe margins. The corner probe prunes a node as fully
-    // solid/air when every probe point sits beyond `margin` on the same side
-    // of the isolevel; for that verdict to be sound, the margin must cover
-    // the WORST-CASE rise of the density between a probe point and any
-    // interior point. The 20-point probe set (corners + edge midpoints)
-    // covers the node with radius half the node size, and the density moves
-    // at most (1 + relief gradient) per meter - the +1 being the radial -|p|
-    // term of the field - so the sound margin is the band-limited relief
-    // gradient bound plus one radial, times half the node size, plus the
-    // bounded 3D terms (overhang, strata, caves) each weighted by its fade at
-    // the node's own probe cutoff. Margins are precomputed per depth: the
-    // cutoff follows the node's lattice, so both the gradient bound and the
-    // node size are functions of depth alone.
+    // Per-depth probe margins. The 27-point probe set (corners, edge
+    // midpoints, face centers, the center) covers the node with radius half
+    // the node size: every interior point sits within that radius of a probe
+    // point. For the prune verdict to be sound the margin must cover the
+    // worst-case density difference between a probe reading and any interior
+    // point the subtree could ever mesh - at the node's own cutoff (what the
+    // probes read) and at every finer cutoff the subtree can build with
+    // (finest = the max-depth cutoff): the radial -|p| term moves exactly one
+    // per meter, and bandLimitedProbeMargin bounds the composed field's
+    // movement (smooth streams' spatial movement, terrace quantization
+    // residual, eroded-profile and cutoff residuals, bounded 3D terms).
+    // Margins are precomputed per depth: the cutoff follows the node's
+    // lattice, so both the bound and the node size are functions of depth
+    // alone.
+    const double finestCutoff = chunkStepMeters(params, params.derivedMaxDepth) * params.lodBandLimitFactor;
     for (std::uint32_t depth = 0; depth < probeMargins_.size(); ++depth)
     {
         const double nodeSize = chunkSizeMeters(params, depth);
         const double coveringRadius = 0.5 * nodeSize;
         const double probeCutoff = chunkStepMeters(params, depth) * params.lodBandLimitFactor;
-        probeMargins_[depth] = (1.0 + bandLimitedReliefGradient(params, probeCutoff)) * coveringRadius
-            + bandLimitedBoundedTerms(params, probeCutoff);
+        probeMargins_[depth] = coveringRadius
+            + bandLimitedProbeMargin(params, probeCutoff, finestCutoff, coveringRadius);
         // The node bounding sphere's radius is a pure function of depth.
         boundRadii_[depth] = coveringRadius * std::sqrt(3.0);
     }

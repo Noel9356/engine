@@ -73,20 +73,17 @@ std::size_t selectSlot(const std::vector<AvailableSlot> &bucket, std::uint64_t s
     {
     case AliasingStrategy::FirstFit:
     {
-        // Earliest-available slot the resource fits into; first-fit is a
-        // placement rule, so a non-fitting pool falls through to growth.
-        bool fits = false;
+        // The bucket is in availability order, so the first slot the
+        // resource fits into IS the earliest-available fit; the early exit
+        // keeps first-fit the cheapest strategy. A pool nothing fits into
+        // falls through to growth (first-fit is a placement rule, not a
+        // growth bound).
         for (std::size_t index = 0; index < bucket.size(); ++index)
         {
-            if (bucket[index].size >= sizeBytes && (!fits || prefer(index, selected)))
+            if (bucket[index].size >= sizeBytes)
             {
-                selected = index;
-                fits     = true;
+                return index;
             }
-        }
-        if (fits)
-        {
-            return selected;
         }
         break;
     }

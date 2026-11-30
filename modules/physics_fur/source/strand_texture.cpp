@@ -104,10 +104,19 @@ void generateFurTexturePixels(const FurParameters &parameters, std::uint32_t wid
 {
     // Strand cells: patternScale vertical strand columns per UV unit across
     // the tile; strands run along +V (tapering toward v = 1). The density
-    // scales the column count so denser coats get finer strands.
-    const float columnCount = std::clamp(parameters.patternScale, 0.25f, 64.0f) * 8.0f;
-    const float noisePeriodX = std::max(columnCount * 0.5f, 2.0f);
-    const float noisePeriodY = std::max(columnCount * 0.5f, 2.0f);
+    // scales the column count so denser coats get finer strands. Column and
+    // noise periods are ROUNDED TO INTEGERS: the wrapped hash lattice only
+    // tiles exactly when one UV unit spans a whole number of cells, and the
+    // shipped presets (4.5/9.0/6.0 x 8 = 36/72/48 columns) already sit on
+    // integers, so the rounding changes nothing for them.
+    const float columnCount = std::max(1.0f, std::round(std::clamp(parameters.patternScale, 0.25f, 64.0f) * 8.0f));
+    const float noisePeriodX = std::max(2.0f, std::round(columnCount * 0.5f));
+    const float noisePeriodY = std::max(2.0f, std::round(columnCount * 0.5f));
+    // The wisp octave stretches along V; its V period is the rounded cell
+    // count the coordinate actually spans, so the noise wraps exactly once
+    // across the tile's V axis (a fractional span would leave the last row
+    // sampling a different lattice band than the first - a visible seam).
+    const float wispCellsY = std::max(1.0f, std::round(noisePeriodY * 0.35f));
 
     const float density        = std::clamp(parameters.density, 0.0f, 1.0f);
     const float lengthVariance = std::clamp(parameters.lengthVariance, 0.0f, 1.0f);
@@ -172,8 +181,10 @@ void generateFurTexturePixels(const FurParameters &parameters, std::uint32_t wid
             }
 
             // Wispiness: fine stretched noise breaks the perfectly straight
-            // strand edges (stretched along V - the strand direction).
-            const float wisp = valueNoise(u * noisePeriodX, v * noisePeriodY * 0.35f, noisePeriodX, noisePeriodY, seed ^ 0x5bd1e995u);
+            // strand edges (stretched along V - the strand direction). The
+            // V coordinate spans exactly the wisp's integer period, so the
+            // octave is tileable in V like the U axis is.
+            const float wisp = valueNoise(u * noisePeriodX, v * wispCellsY, noisePeriodX, wispCellsY, seed ^ 0x5bd1e995u);
             field = std::clamp(field + (wisp - 0.5f) * 0.14f, 0.0f, 1.0f);
 
             // Albedo variation: per-strand tint plus per-texel noise, kept

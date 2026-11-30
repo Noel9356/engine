@@ -123,8 +123,12 @@ struct ClothRecord
 
     // Pre-step copies of the particle state, restored when a step diverges
     // into non-finite values (reused buffers; capture is one copy per step).
-    std::vector<double> preStepPositions;
-    std::vector<double> preStepVelocities;
+    // The tear flags ride along: tearing mutates constraint state mid-step,
+    // and a rolled-back step must not leave tears behind.
+    std::vector<double>      preStepPositions;
+    std::vector<double>      preStepVelocities;
+    std::vector<std::uint8_t> preStepBroken;
+    std::uint32_t            preStepBrokenCount = 0;
 
     // Self-collision spatial hash: the shared sorted-bucket structure rebuilt
     // per substep while enabled (reused buffers; a warmed-up record rebuilds

@@ -116,6 +116,12 @@ inline constexpr std::uint32_t keyboardMouseDevice = 0u;
 inline constexpr std::uint32_t gamepadDeviceIdBase = 0x40000000u;
 inline constexpr std::uint32_t touchDeviceIdBase = 0x80000000u;
 
+// GLFW-standardized gamepad control counts. GamepadButton/GamepadAxis codes
+// are raw indices; the window adapter validates forwarded codes against these
+// bounds, so bindings can address every control the window module reports.
+inline constexpr std::uint32_t gamepadButtonCount = 15u;
+inline constexpr std::uint32_t gamepadAxisCount   = 6u;
+
 // Context creation parameters. Higher-`priority` contexts evaluate (and may
 // consume controls) first; consumeWhenActive hides this context's active
 // controls from every lower-priority context for the frame.

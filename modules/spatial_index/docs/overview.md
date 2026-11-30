@@ -1,16 +1,26 @@
-# spatial_index module
+# spatial_index library
 
-spatial_index is a header-only geometry acceleration library: an axis-aligned bounding box (AABB) primitive, ray/AABB intersection, an incrementally updated dynamic AABB tree for moving objects, a statically built bounding volume hierarchy (BVH) for static geometry, and a combined scene index that supports AABB, sphere, frustum, and ray queries across both. A matrix helper extracts normalized frustum planes directly from the camera module’s column-major OpenGL view-projection matrix. It is not a loadable kernel module — there is no `.so`, no capability struct, and no `engineQueryModuleEntryTable()`; consumers simply include the headers and link the INTERFACE CMake target.
+spatial_index is a header-only geometry acceleration library: an axis-aligned bounding box (AABB) primitive, ray/AABB intersection, an incrementally updated dynamic AABB tree for moving objects, a statically built bounding volume hierarchy (BVH) for static geometry, and a combined scene index that supports AABB, sphere, frustum, and ray queries across both.
+
+A matrix helper extracts normalized frustum planes directly from the camera module's column-major OpenGL view-projection matrix.
+
+It is a build component rather than a loadable kernel module — there is no `.so`, no capability struct, and no `engineQueryModuleEntryTable()`; consumers simply include the headers and link the INTERFACE CMake target. The directory sits under `modules/` because it ships and builds with the module set, but it never registers with the kernel and provides no capability.
 
 ## Capability
 
-None. spatial_index does not provide kernel capabilities and is not discovered or loaded by the kernel. It exposes plain C++ classes in `engine::spatial` from `include/engine/spatial_index/spatial_index.hpp` (umbrella header). There is no ABI version constant because the types are compiled into each consumer.
+None. spatial_index does not provide kernel capabilities and is not discovered or loaded by the kernel.
+
+It exposes plain C++ classes in `engine::spatial` from `include/engine/spatial_index/spatial_index.hpp` (umbrella header). There is no ABI version constant because the types are compiled into each consumer.
 
 ## Provided / required / optional capabilities
 
-None, on all three counts. The module directory has no `module.toml` and no module entry table; the CMake target `engine_module_spatial_index` (alias `engine_spatial_index`) is an INTERFACE library that only forwards its include directory and requires C++20. Because it is header-only, nothing is published on the kernel's capability resolver, and the permission system is not involved.
+None, on all three counts. The module directory has no `module.toml` and no module entry table; the CMake target `engine_module_spatial_index` (alias `engine_spatial_index`) is an INTERFACE library that only forwards its include directory and requires C++20.
+
+Because it is header-only, nothing is published on the kernel's capability resolver, and the permission system is not involved.
 
 ## Architecture
+
+The table lists the headers and what each provides.
 
 | File | Purpose |
 | --- | --- |
@@ -25,36 +35,58 @@ None, on all three counts. The module directory has no `module.toml` and no modu
 
 ## How it works
 
-**AABB, sphere, frustum, and ray primitives.** `Aabb` stores per-axis min/max. `valid()` rejects NaNs and inverted boxes; `surfaceArea()` (computed in double) is the cost metric for both builders; `intersects()` is inclusive on touching edges. `intersectsSphere()` uses the exact closest-point test between an AABB and a sphere. `Frustum3` contains six inward-facing planes using `dot(normal, point) + distance >= 0` for inside points; normals do not need to be normalized. `extractFrustum()` derives and normalizes the six planes from a column-major view-projection matrix using OpenGL clip depth (`-w <= z <= w`); it leaves the output unchanged on invalid input. A zero-normal plane with a non-negative constant is treated as an inactive plane, allowing infinite-far projections. `intersectsFrustum()` uses the AABB positive support vertex and is conservative for the geometry enclosed by that box. `Ray3` stores a world-space origin, direction, and maximum distance. `intersectRay()` uses a double-precision slab test, normalizes the direction for distance reporting, treats a ray starting inside a box as a zero-distance hit, and rejects non-finite/zero directions and negative or NaN maximum distances. Positive infinity means no distance limit.
+The paragraphs cover the primitive types first, then the two trees, the shared query semantics, and the scene facade.
+
+**AABB, sphere, frustum, and ray primitives.** `Aabb` stores per-axis min/max. `valid()` rejects NaNs and inverted boxes; `surfaceArea()` (computed in double) is the cost metric for both builders; `intersects()` is inclusive on touching edges. `intersectsSphere()` uses the exact closest-point test between an AABB and a sphere.
+
+`Frustum3` contains six inward-facing planes using `dot(normal, point) + distance >= 0` for inside points; normals do not need to be normalized. `extractFrustum()` derives and normalizes the six planes from a column-major view-projection matrix using OpenGL clip depth (`-w <= z <= w`); it leaves the output unchanged on invalid input. A zero-normal plane with a non-negative constant is treated as an inactive plane, allowing infinite-far projections. `intersectsFrustum()` uses the AABB positive support vertex and is conservative for the geometry enclosed by that box.
+
+`Ray3` stores a world-space origin, direction, and maximum distance. `intersectRay()` uses a double-precision slab test, normalizes the direction for distance reporting, treats a ray starting inside a box as a zero-distance hit, and rejects non-finite/zero directions and negative or NaN maximum distances. Positive infinity means no distance limit.
 
 **Dynamic AABB tree** (`DynamicAabbTree`). Each proxy is a leaf holding two boxes: a fat bound used for traversal and a tight bound used to confirm hits. The fat bound is the tight bound expanded by `fatMargin` plus the predicted motion (`displacement * displacementMultiplier`, per axis, sign-aware), so slow movers never trigger reinsertion.
 
-- *Insert/update:* `update()` keeps the leaf where it is if the new tight bound still fits the old fat bound; otherwise the leaf is removed and reinserted. Insertion descends from the root choosing the child with the smallest inherited surface-area increase, with an early stop when pairing the leaf with the current node is cheapest; a new parent node is spliced in above the chosen sibling.
+- *Insert/update:* `update()` keeps the leaf where it is if the new tight bound still fits the old fat bound; otherwise the leaf is removed and reinserted. A reinsertion that cannot allocate its splicing parent removes the proxy instead of leaving it half-detached, so the stale handle fails cleanly. Insertion descends from the root choosing the child with the smallest inherited surface-area increase, with an early stop when pairing the leaf with the current node is cheapest; a new parent node is spliced in above the chosen sibling.
 - *Balancing:* after every structural change `refitAndBalance()` walks to the root, recomputing bounds/masks/heights and applying AVL-style single rotations (`balance()`) wherever sibling heights differ by more than one.
 - *Removal:* the leaf's parent is replaced by the leaf's sibling, the parent slot is freed onto a free list, and the slot's generation counter is bumped.
-- *Handles:* `ProxyHandle` packs (generation, slot + 1); `resolve()` rejects stale generations, freed slots, and internal nodes, so using an old handle after removal fails cleanly instead of corrupting the tree.
-- *Rebuild:* `rebuild()` collects all leaves, resets them, reuses the previous internal-node slots as the new internal nodes, and builds a fresh median-split tree bottom-up; `needsRebuild()` hints when height or the surface-area ratio (default threshold `8 * log2(n + 1)`) degraded too far.
+- *Handles:* `ProxyHandle` packs (generation, slot + 1); `resolve()` rejects stale generations, freed slots, and internal nodes, so using an old handle after removal fails cleanly instead of corrupting the tree. A slot whose generation wraps is retired: it is never re-issued, not even by `rebuild()`.
+- *Rebuild:* `rebuild()` collects all leaves, resets them, reuses the previous non-retired internal-node slots as the new internal nodes, and builds a fresh median-split tree bottom-up; `needsRebuild()` hints when height or the surface-area ratio degraded too far. The thresholds are part of `DynamicAabbTreeOptions` (`rebuildMaximumHeight`, `rebuildSurfaceAreaRatio`; a ratio of 0 keeps the size-aware default `8 * log2(n + 1)`), and the zero arguments of `needsRebuild()` fall back to them.
 - *Volume queries:* `querySphere()` and `queryFrustum()` prune against fat node bounds and confirm leaf hits against tight proxy bounds. Frustum planes point inward; invalid planes and invalid spheres return no hits.
 
-**Static BVH** (`StaticBvh`). Built once from `SpatialItem`s (bounds + category mask + user payload). Splits pick the widest centroid axis; the `BinnedSah` strategy evaluates binned split costs on all three axes and accepts the cheapest partition unless either side would get fewer than a quarter of the items, in which case a deterministic median split (`nth_element`, ties broken by item index) is used. The structure never changes after build:
+**Static BVH** (`StaticBvh`). Built once from `SpatialItem`s (bounds + category mask + user payload). Splits pick the widest centroid axis; the `BinnedSah` strategy evaluates binned split costs on all three axes and accepts the cheapest partition unless either side would get fewer than a quarter of the items, in which case a deterministic median split (`nth_element`, ties broken by item index) is used.
+
+The structure never changes after build:
 
 - `refit()` recomputes every node bound bottom-up for a wholesale bounds update.
-- `refitItems()` applies per-item updates and refits only the affected root paths, deduplicating shared ancestors with generation stamps and processing them child-first (nodes are stored child-before-parent).
+- `refitItems()` applies per-item updates and refits only the affected root paths, deduplicating shared ancestors with generation stamps and processing them child-first (nodes are stored parent-before-child, so descending index order visits children before parents).
 - `query()`, `querySphere()`, `queryFrustum()`, and `raycast()` use iterative traversals over a shared stack type: a 128-slot inline array that, when a deep or skewed tree needs more, spills order-preservingly to a heap-backed stack instead of truncating results (allocation failure is the only remaining truncation path). Sphere and frustum hits are confirmed against exact item bounds; ray hits carry world-space distance from the ray origin. Every query applies category masks.
 
-**Volume-query semantics.** Sphere queries use the closest point on each AABB, so tangent contact counts as an intersection. Frustum queries test the AABB support vertex farthest along each inward plane normal; a box is rejected only when that vertex is outside one plane. This is conservative with respect to the enclosed geometry. The six planes can be supplied in any order; each normal must be finite. Nonzero normals may have any finite scale. A zero normal is accepted only with a non-negative distance, in which case that plane imposes no constraint (useful for an infinite far plane).
+**Volume-query semantics.** Sphere queries use the closest point on each AABB, so tangent contact counts as an intersection. Frustum queries test the AABB support vertex farthest along each inward plane normal; a box is rejected only when that vertex is outside one plane. This is conservative with respect to the enclosed geometry.
+
+The six planes can be supplied in any order; each normal must be finite. Nonzero normals may have any finite scale. A zero normal is accepted only with a non-negative distance, in which case that plane imposes no constraint (useful for an infinite far plane).
 
 **Category masks.** Every node stores the OR of its subtree's category masks, so a query with a mask can skip whole subtrees with one AND — the same filtering applies again per item/proxy at the leaves. A query mask of 0 disables the query.
 
-**Scene index** (`SceneSpatialIndex`). Holds one `StaticBvh` and one `DynamicAabbTree`. `query()`, `querySphere()`, and `queryFrustum()` run both traversals into caller-owned scratch buffers, then append static hits (item index) followed by dynamic hits (proxy handle) to the output list, each tagged with `SceneMobility`. `raycast()` follows the same static-first ordering and preserves hit distances. The returned `QueryStatistics` sums both traversals.
+**Scene index** (`SceneSpatialIndex`). Holds one `StaticBvh` and one `DynamicAabbTree`, both tuned through `SceneSpatialIndexOptions` (`dynamic` and `staticBuild`; `options()`/`setOptions()` read and replace them).
+
+`buildStatic()` without an options argument builds with the stored recipe, and an explicit options argument to `buildStatic()` becomes the stored recipe for subsequent rebuilds. `query()`, `querySphere()`, and `queryFrustum()` run both traversals into caller-owned scratch buffers, then append static hits (item index) followed by dynamic hits (proxy handle) to the output list, each tagged with `SceneMobility`. `raycast()` follows the same static-first ordering and preserves hit distances. The returned `QueryStatistics` sums both traversals.
 
 ## Threading and lifetime
 
-No class in this module contains locks or atomics. Ray direction does not need to be normalized: hit distances are reported in world units. Query outputs are appended rather than cleared, and scene-index query scratch buffers are cleared/reused internally. Ray hit order is traversal order, not distance order. Each tree/index instance is single-threaded: one thread may query while nobody mutates, but concurrent mutation and querying of the same instance is undefined. Instances are plain C++ objects — create them where you use them, and destroy all proxies before destroying the tree if you want clean ownership (destroying the tree is safe at any time; outstanding handles simply dangle until `resolve()` is next called, at which point they fail). Item indices in `StaticBvh` stay valid across `refit`/`refitItems`; `build()` invalidates everything.
+No class in this module contains locks or atomics. Ray direction does not need to be normalized: hit distances are reported in world units.
+
+Query outputs are appended rather than cleared, and scene-index query scratch buffers are cleared/reused internally. Ray hit order is traversal order, not distance order.
+
+Each tree/index instance is single-threaded: one thread may query while nobody mutates, but concurrent mutation and querying of the same instance is undefined.
+
+Instances are plain C++ objects — create them where you use them, and destroy all proxies before destroying the tree if you want clean ownership (destroying the tree is safe at any time; outstanding handles simply dangle until `resolve()` is next called, at which point they fail).
+
+Item indices in `StaticBvh` stay valid across `refit`/`refitItems`; `build()` invalidates everything.
 
 ## Configuration
 
-Not configurable. The module has no `config.toml`, reads no configuration keys, and has no kernel construct phase; tuning happens through the typed options structs (`DynamicAabbTreeOptions`, `StaticBvhBuildOptions`) passed to the classes.
+Not kernel-configurable. The module has no `config.toml`, reads no configuration keys, and has no kernel construct phase; tuning happens through the typed options structs (`DynamicAabbTreeOptions`, `StaticBvhBuildOptions`, and the `SceneSpatialIndexOptions` bundle) passed to the classes.
+
+`DynamicAabbTreeOptions` covers the fat margin, the displacement multiplier, and the rebuild thresholds; `StaticBvhBuildOptions` covers the leaf size, split strategy, and SAH bin count.
 
 ## Integration
 
@@ -114,7 +146,7 @@ std::sort(rayHits.begin(), rayHits.end(), [](const auto &a, const auto &b)
 { return a.distance < b.distance; });
 ```
 
-Extract a frustum directly from the camera module’s column-major view/projection matrices, then query the same combined index:
+Extract a frustum directly from the camera module's column-major view/projection matrices, then query the same combined index:
 
 ```cpp
 #include <glm/gtc/type_ptr.hpp>

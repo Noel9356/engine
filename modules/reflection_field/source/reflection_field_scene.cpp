@@ -27,13 +27,15 @@ namespace
 // safeInverseDirection, slabTest, and the Moller-Trumbore kernel come from
 // engine/renderer/lighting_ray_core.hpp (shared with radiance_cache).
 
-constexpr std::uint32_t traversalStackSize = 96;
+constexpr std::uint32_t traversalStackSize = engine::lighting::rayBvhTraversalStackSize;
 
 // Attribute strides must hold their three floats and stay sane (an interleaved
 // vertex layout has no reason to jump pages between attributes); a smaller
 // stride would read past the attribute the index addresses.
-constexpr std::uint32_t minimumAttributeStrideBytes = 3 * sizeof(float);
-constexpr std::uint32_t maximumAttributeStrideBytes = 4096;
+// Stride bounds come from the shared ray core (identical in
+// radiance_cache's registry).
+constexpr std::uint32_t minimumAttributeStrideBytes = engine::lighting::minimumAttributeStrideBytes;
+constexpr std::uint32_t maximumAttributeStrideBytes = engine::lighting::maximumAttributeStrideBytes;
 // Registry descriptions are module-internal API input, not trusted data: a
 // vertex count above this is rejected before any allocation is sized from it.
 constexpr std::uint32_t maximumDescriptionVertices = 1u << 24;
@@ -873,7 +875,14 @@ bool probeFootprint(const RfPipelineState &state, const RfProbeLevel &level, con
         glm::vec3(-1.0e9f), glm::vec3(1.0e9f));
     const glm::vec3 cell       = scaledCell;
     const glm::ivec3 base    = glm::clamp(glm::ivec3(glm::floor(cell)), glm::ivec3(0), level.dims - glm::ivec3(2));
-    const glm::vec3 fraction = glm::clamp(cell - glm::vec3(base), 0.0f, 1.0f);
+    // Smoothstep per axis (the DDGI probe-blend convention the radiance
+    // cache's own lattice walk and the renderer's gi_probe_sampling twin both
+    // apply): plain trilinear weights step their derivative at every lattice
+    // boundary, and broad flats photograph the lattice as a cell grid. The
+    // curve keeps the weights' endpoints and unit sum while making the join
+    // C1, so every walk of the same probe grid blends identically.
+    const glm::vec3 rawFraction = glm::clamp(cell - glm::vec3(base), 0.0f, 1.0f);
+    const glm::vec3 fraction   = rawFraction * rawFraction * (3.0f - 2.0f * rawFraction);
     if (!cache.filled || cache.version != grid.version || cache.base != base
         || cache.spacing != level.spacing || cache.dims != level.dims || cache.offset != level.offset
         || cache.anchor != level.anchor)
@@ -966,6 +975,7 @@ bool rfProbeIrradiance(
     const float baseAlignment = glm::dot(
         normal, level->anchor + glm::vec3(irradianceCache.base) * level->spacing - position) * inverseSpacing;
     float     valid = 0.0f;
+    float     weightedSum = 0.0f;
     glm::vec3 sum(0.0f);
     for (std::uint32_t slot = 0; slot < 8; ++slot)
     {
@@ -991,16 +1001,22 @@ bool rfProbeIrradiance(
         {
             continue;
         }
-        const float blend = weight / weightSum;
-        sum += engine::lighting::evaluateSh2IrradianceVec3(&irradianceCache.sh2[slot][0].x, basis) * blend;
-        valid += irradianceCache.validity[slot] * blend;
+        sum += engine::lighting::evaluateSh2IrradianceVec3(&irradianceCache.sh2[slot][0].x, basis) * weight;
+        valid += irradianceCache.validity[slot] * weight;
+        weightedSum += weight;
     }
-    if (valid <= 0.0f)
+    if (weightedSum <= 1.0e-6f)
     {
         return false;
     }
-    outIrradiance = sum;
-    return true;
+    // Renormalized like the renderer's giProbeGridIrradiance and the world
+    // cache's worldCacheIrradiance: the tangent-plane factor gates WHICH
+    // probes blend (the anti-leak rule), it does not attenuate the blend of
+    // the survivors - attenuating here would darken reflections' diffuse GI
+    // against the same scene's shading, and both sides of the exported-grid
+    // convention must agree.
+    outIrradiance = sum / weightedSum;
+    return valid > 0.0f;
 }
 
 bool rfProbeRadiance(

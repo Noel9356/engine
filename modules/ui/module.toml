@@ -1,4 +1,18 @@
-config_keys = ["ui.save_window_layout", "ui.ini_filename", "ui.default_style", "ui.default_font_size"]
+config_keys = [
+    "ui.default_font_size",
+    "ui.default_style",
+    "ui.gamepad_navigation",
+    "ui.global_scale",
+    "ui.ini_filename",
+    "ui.keyboard_navigation",
+    "ui.maximum_commands",
+    "ui.maximum_indices",
+    "ui.maximum_vertices",
+    "ui.reserve_commands",
+    "ui.reserve_indices",
+    "ui.reserve_vertices",
+    "ui.save_window_layout",
+]
 name        = "ui"
 provides    = ["ui"]
 requires    = []

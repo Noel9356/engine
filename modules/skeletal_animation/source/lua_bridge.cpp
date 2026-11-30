@@ -1,3 +1,4 @@
+#include <engine/script_runtime/bridge_registration.hpp>
 #include <engine/script_runtime/capabilities.hpp>
 #include <engine/skeletal_animation/capabilities.hpp>
 #include "lua_bridge.hpp"
@@ -17,7 +18,6 @@ namespace engine::skeletal_animation
 {
 namespace
 {
-using script_runtime::ScriptNativeFunction;
 using script_runtime::ScriptRuntimeHandle;
 using script_runtime::ScriptValue;
 using script_runtime::ScriptValueType;
@@ -100,7 +100,7 @@ bool finishSkeleton(void *userData,const ScriptValue*a,std::uint32_t n,ScriptVal
 bool beginClip(void *userData,const ScriptValue*a,std::uint32_t n,ScriptValue*r,std::uint32_t cap,std::uint32_t*outCount)
 {
     auto &b=*static_cast<Bridge*>(userData);const char*name=nullptr;float duration=0;if(n!=2||cap<1||!stringValue(a,n,0,name)||!floatValue(a,n,1,duration))return false;
-    std::lock_guard lock(b.mutex);if(name[0]=='\0'||duration<0.0f||b.clipBuilders.size()>=b.maximumClipBuilders){resultNil(r,0);*outCount=1;return true;}
+    std::lock_guard lock(b.mutex);if(name[0]=='\0'||duration<=0.0f||b.clipBuilders.size()>=b.maximumClipBuilders){resultNil(r,0);*outCount=1;return true;}
     std::uint32_t handle=0;if(!allocateBuilderHandle(b,handle)){resultNil(r,0);*outCount=1;return true;}
     Bridge::ClipBuilder builder;builder.name=name;builder.durationSeconds=duration;b.clipBuilders.emplace(handle,std::move(builder));resultNumber(r,0,handle);*outCount=1;return true;
 }
@@ -212,7 +212,10 @@ bool clipDuration(void*u,const ScriptValue*a,std::uint32_t n,ScriptValue*r,std::
 
 bool createPlayer(void*u,const ScriptValue*a,std::uint32_t n,ScriptValue*r,std::uint32_t cap,std::uint32_t*o)
 {
-    std::uint32_t clip=0;AnimationPlaybackDescription d{};if(n>5||cap<2||!uint32Value(a,n,0,clip))return false;d.clip=clip;
+    // The Lua surface documents looping = false as the omitted-argument
+    // default (a one-shot player); the struct's own default is true for native
+    // AnimationPlaybackDescription users, so the bridge overrides it here.
+    std::uint32_t clip=0;AnimationPlaybackDescription d{};d.looping=false;if(n>5||cap<2||!uint32Value(a,n,0,clip))return false;d.clip=clip;
     if (n > 1 && !floatValue(a, n, 1, d.speed)) return false;
     if (n > 2 && !floatValue(a, n, 2, d.initialTimeSeconds)) return false;
     if (n > 3 && !boolean(a, n, 3, d.looping)) return false;
@@ -230,20 +233,19 @@ bool advancePlayer(void*u,const ScriptValue*a,std::uint32_t n,ScriptValue*r,std:
 bool playerState(void*u,const ScriptValue*a,std::uint32_t n,ScriptValue*r,std::uint32_t c,std::uint32_t*o)
 {std::uint32_t p=0;if(n!=1||c<4||!uint32Value(a,n,0,p))return false;AnimationPlayerState s{};auto&b=*static_cast<Bridge*>(u);std::lock_guard lock(b.apiMutex);auto&api=*b.animation;if(!api.playerState(api.self,p,&s)){resultNil(r,0);*o=1;return true;}resultNumber(r,0,s.timeSeconds);resultNumber(r,1,s.normalizedTime);resultBoolean(r,2,s.playing);resultBoolean(r,3,s.finished);*o=4;return true;}
 
-bool outputPoseJoint(Bridge&b,AnimationPlayerHandle player,SkeletonHandle skeleton,std::uint32_t joint,bool evaluate,ScriptValue*r,std::uint32_t cap,std::uint32_t*outCount)
+bool outputPoseJoint(Bridge&b,AnimationPlayerHandle player,SkeletonHandle skeleton,std::uint32_t joint,ScriptValue*r,std::uint32_t cap,std::uint32_t*outCount)
 {
     std::lock_guard apiLock(b.apiMutex);
     std::uint32_t jointCount=0;if(!b.animation->skeletonInfo(b.animation->self,skeleton,&jointCount)||joint>=jointCount){resultNil(r,0);*outCount=1;return true;}
     thread_local std::vector<JointDescription> pose;pose.resize(jointCount);AnimationError error=AnimationError::None;
-    const bool ok=evaluate?b.animation->evaluatePlayer(b.animation->self,player,skeleton,pose.data(),jointCount,&error)
-        :false;
-    if(!evaluate||!ok){resultNil(r,0);*outCount=1;return true;}
+    const bool ok=b.animation->evaluatePlayer(b.animation->self,player,skeleton,pose.data(),jointCount,&error);
+    if(!ok){resultNil(r,0);*outCount=1;return true;}
     const JointDescription&v=pose[joint];std::uint32_t k=0;for(float x:v.translation)resultNumber(r,k++,x);for(float x:v.rotation)resultNumber(r,k++,x);for(float x:v.scale)resultNumber(r,k++,x);
     *outCount=k;return cap>=k;
 }
 
 bool evaluateJoint(void*u,const ScriptValue*a,std::uint32_t n,ScriptValue*r,std::uint32_t c,std::uint32_t*o)
-{std::uint32_t p=0,s=0,j=0;if(n!=3||c<10||!uint32Value(a,n,0,p)||!uint32Value(a,n,1,s)||!uint32Value(a,n,2,j))return false;return outputPoseJoint(*static_cast<Bridge*>(u),p,s,j,true,r,c,o);}
+{std::uint32_t p=0,s=0,j=0;if(n!=3||c<10||!uint32Value(a,n,0,p)||!uint32Value(a,n,1,s)||!uint32Value(a,n,2,j))return false;return outputPoseJoint(*static_cast<Bridge*>(u),p,s,j,r,c,o);}
 
 bool sampleJoint(void*u,const ScriptValue*a,std::uint32_t n,ScriptValue*r,std::uint32_t c,std::uint32_t*o)
 {
@@ -460,8 +462,7 @@ bool skinningMatrix(void *userData, const ScriptValue *args, std::uint32_t count
     return true;
 }
 
-struct Binding{const char*name;ScriptNativeFunction function;};
-constexpr Binding bindings[]={
+constexpr script_runtime::bridge::NamedFunction bindings[]={
     {"skeletal_animation.begin_skeleton",beginSkeleton},{"skeletal_animation.set_joint",setJoint},
     {"skeletal_animation.finish_skeleton",finishSkeleton},{"skeletal_animation.begin_clip",beginClip},
     {"skeletal_animation.begin_track",beginTrack},{"skeletal_animation.add_keyframe",addKeyframe},
@@ -491,13 +492,8 @@ bool initializeSkeletalAnimationLuaRuntime(void *userData, ScriptRuntimeHandle r
     if(context==nullptr||context->scriptRuntime==nullptr||context->animation==nullptr)return false;
     try
     {
-        for (const Binding &binding : bindings)
-        {
-            if (!context->scriptRuntime->registerNativeFunction(context->scriptRuntime->self,
-                    runtime, binding.name, binding.function, context))
-                return false;
-        }
-        return true;
+        return script_runtime::bridge::registerNamedFunctions(
+            *context->scriptRuntime, runtime, bindings, context);
     }
     catch (...)
     {

@@ -1,10 +1,12 @@
 # Plugins
 
-A plugin is a directory under a configured plugins directory containing `plugin.toml`. The manifest declares the plugin identity, engine API version, kind, entry file, requested capabilities, permissions, and optional configuration keys.
+A plugin is a directory under a configured plugins directory containing `plugin.toml`. This page describes what that manifest declares, which paths are accepted, and how script plugins run.
 
 ## Manifest
 
-`plugin.toml` uses TOML and is limited to 1 MiB. Manifest strings are limited to 4096 bytes and each string-array field accepts at most 256 non-empty entries. `id` contains 1–128 ASCII letters, digits, or underscores. `engine_api` is an unsigned 32-bit integer and must match `enginePluginInterfaceVersion`.
+`plugin.toml` uses TOML and is limited to 1 MiB. The bounds mirror the module manifest's: strings are limited to 4096 bytes, and each string-array field accepts at most 512 non-empty entries.
+
+Identity and compatibility come first. `id` contains 1–128 ASCII letters, digits, or underscores, and `engine_api` is an unsigned 32-bit integer that must match `enginePluginInterfaceVersion`. A mismatch is refused with a rebuild hint.
 
 A native plugin uses `type = "native"`; `entry` is a library base name without path separators. Its compiled module descriptor supplies the factory and runtime capabilities.
 

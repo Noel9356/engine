@@ -82,7 +82,7 @@ public:
             value && *value > 0 && *value <= 1000)
             settings_.maximumStepsPerSimulate = static_cast<std::uint32_t>(*value);
         if (const auto value = context.configurationFloatingInSection("physics_foliage", "fixed_rate_hz");
-            value && *value >= 1.0 && *value <= 1000.0 && std::isfinite(*value))
+            value && *value >= 10.0 && *value <= 1000.0 && std::isfinite(*value))
             settings_.fixedRateHz = *value;
         if (const auto value = context.configurationFloatingArrayInSection("physics_foliage", "ambient_wind_direction");
             value.size() == 2 && std::isfinite(value[0]) && std::isfinite(value[1]))
@@ -173,20 +173,22 @@ private:
         return true;
     }
 
-    void stepField(FieldRecord &field, double stepDeltaSeconds, std::uint64_t stepCounter)
+    void stepField(FieldRecord &field, double stepDeltaSeconds)
     {
         // Per-instance spring-damper toward the wind target with the phase
         // cycle; semi-implicit Euler at the fixed step. Wind samples
         // amortize over the configured stride: each instance refreshes its
-        // cached sample when (stepCounter + instance index) mod stride hits
-        // zero, so large fields spread the wind calls across steps while the
-        // bend target stays a bounded number of steps stale.
+        // cached sample when (the field's due-step count + instance index)
+        // mod stride hits zero, so large fields spread the wind calls across
+        // due steps while the bend target stays a bounded number of due
+        // steps stale - whatever the field's LOD cadence is.
         const std::uint32_t stride = settings_.windSampleStride;
+        const std::uint64_t dueStepCount = field.dueStepCount++;
         for (std::size_t instanceIndex = 0; instanceIndex < field.instances.size(); ++instanceIndex)
         {
             InstanceState &instance = field.instances[instanceIndex];
             if (stride <= 1 || !instance.windCached
-                || (stepCounter + static_cast<std::uint64_t>(instanceIndex)) % stride == 0u)
+                || (dueStepCount + static_cast<std::uint64_t>(instanceIndex)) % stride == 0u)
             {
                 sampleWindAt(field, instance.description.position, instance.cachedWind);
                 instance.windCached = true;
@@ -439,11 +441,6 @@ private:
             return false;
         }
         bool diverged = false;
-        // The wind-sample stride rides a module-level step counter so the
-        // refresh phases advance every step whether LOD is on or off (a
-        // per-field cadence counter would freeze at zero with lod disabled
-        // and hold most cached samples forever).
-        const std::uint64_t stepCounter = stepCounter_++;
         for (FieldRecord &field : fieldRecords_)
         {
             // Simulation LOD: resolve the band, refresh the staggered
@@ -461,7 +458,7 @@ private:
             {
                 continue;
             }
-            stepField(field, fixedDeltaSeconds * static_cast<double>(interval), stepCounter);
+            stepField(field, fixedDeltaSeconds * static_cast<double>(interval));
             for (InstanceState &instance : field.instances)
             {
                 if (!std::isfinite(instance.bend[0]) || !std::isfinite(instance.bend[1])
@@ -554,10 +551,6 @@ private:
 
     // Registration ordinal for LOD stagger phases.
     std::uint64_t registrationOrdinal_ = 0;
-
-    // Module-level fixed-step counter for the per-instance wind-sample
-    // stride (advances every stepImpl call, LOD or not).
-    std::uint64_t stepCounter_ = 0;
 
     std::vector<FieldRecord>                       fieldRecords_;
     std::unordered_map<FieldHandle, std::size_t>   fieldIndexByHandle_;

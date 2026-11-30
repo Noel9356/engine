@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <engine/math/quaternion.hpp>
 #include <engine/models/capabilities.hpp>
 #include <engine/models/material.hpp>
 #include <engine/renderer/mesh.hpp>
@@ -18,6 +19,7 @@
 #include <filesystem>
 #include <limits>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -70,9 +72,11 @@ struct ModelOptimizationOptions
     // Smaller values preserve shape better at the cost of fewer reductions; the
     // meshopt default of 1e-2f is a reasonable starting point.
     float simplifyTargetError = 1.0e-2f;
-    // When true, passes meshopt_SimplifyLockBorder so boundary vertices (mesh
-    // edges, attribute seams) are never collapsed. Improves LOD seam behaviour
-    // at the cost of fewer reductions.
+    // When true, passes meshopt_SimplifyLockBorder so vertices on open mesh
+    // boundaries (mesh edges) stay in place. Improves LOD seam behaviour at
+    // the cost of fewer reductions. Attribute seams are preserved by the
+    // attribute-aware simplification call itself (seam vertices collapse in
+    // pairs, keeping both attribute sets), independent of this flag.
     bool  simplifyLockBorder = false;
 };
 
@@ -101,6 +105,11 @@ struct ModelTransform
     float normalMatrix[3][3]{};
     float translation[3]{};
     float pivot[3]{};
+    // True when the position matrix's determinant is negative (an odd number
+    // of negative scale axes): the transform mirrors space, so generated
+    // normals of the emitted triangles must flip relative to the source-space
+    // normals (see the importers' normal generation).
+    bool  mirrored = false;
     bool  reverseWinding = false;
 };
 
@@ -140,19 +149,29 @@ inline void normalizeVector(float *value, const float *fallback = nullptr)
     }
 }
 
+// Validates a rotation quaternion (finite components, length above the shared
+// math's near-zero threshold) and normalizes it in place through the shared
+// engine quaternion helpers; returns false for inputs the option pipeline
+// must reject or leave at their default.
+inline bool normalizedRotation(float rotation[4])
+{
+    for (std::size_t component = 0; component < 4; ++component)
+    {
+        if (!std::isfinite(rotation[component]))
+            return false;
+    }
+    return engine::math::normalizeQuaternion(rotation);
+}
+
 // Builds the option transform. Winding reversal happens for ModelWindingMode::Reverse
 // and, in Automatic mode, when an odd number of scale axes is negative (handedness
 // flip); Preserve always keeps the source order.
 inline ModelTransform makeTransform(const ModelLoadOptions &options)
 {
-    const float x = options.rotation[0];
-    const float y = options.rotation[1];
-    const float z = options.rotation[2];
-    const float w = options.rotation[3];
-    const float rotation[3][3]
-        = {{1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y - z * w), 2.0f * (x * z + y * w)},
-            {2.0f * (x * y + z * w), 1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z - x * w)},
-            {2.0f * (x * z - y * w), 2.0f * (y * z + x * w), 1.0f - 2.0f * (x * x + y * y)}};
+    // options.rotation is normalized before the transform is built (validOptions
+    // normalizes both configured defaults and per-load overrides).
+    float rotationMatrix[9];
+    engine::math::quaternionToRotationMatrix(options.rotation, rotationMatrix);
     ModelTransform transform;
     for (std::size_t row = 0; row < 3; ++row)
     {
@@ -160,15 +179,18 @@ inline ModelTransform makeTransform(const ModelLoadOptions &options)
         transform.pivot[row]       = options.pivot[row];
         for (std::size_t column = 0; column < 3; ++column)
         {
-            transform.positionMatrix[row][column] = rotation[row][column] * options.scale[column];
+            transform.positionMatrix[row][column] = rotationMatrix[row * 3 + column] * options.scale[column];
             // Dividing by scale is correct for normals; zero scales collapse that axis to 0.
             transform.normalMatrix[row][column]
-                = std::abs(options.scale[column]) > 1e-12f ? rotation[row][column] / options.scale[column] : 0.0f;
+                = std::abs(options.scale[column]) > 1e-12f ? rotationMatrix[row * 3 + column] / options.scale[column] : 0.0f;
         }
     }
     const bool negativeScaleParity = (options.scale[0] < 0.0f) ^ (options.scale[1] < 0.0f) ^ (options.scale[2] < 0.0f);
-    transform.reverseWinding       = options.windingMode == ModelWindingMode::Reverse
-                                  || (options.windingMode == ModelWindingMode::Automatic && negativeScaleParity);
+    // The rotation's determinant is +1, so the parity of the negative scale
+    // axes is exactly the sign of the position matrix's determinant.
+    transform.mirrored       = negativeScaleParity;
+    transform.reverseWinding = options.windingMode == ModelWindingMode::Reverse
+                              || (options.windingMode == ModelWindingMode::Automatic && negativeScaleParity);
     if (options.windingMode == ModelWindingMode::Preserve)
     {
         transform.reverseWinding = false;
@@ -350,6 +372,59 @@ inline void reportError(ModelLoadError *error, ModelLoadError value)
 inline float canonicalizeZero(float value) noexcept
 {
     return value == 0.0f ? 0.0f : value;
+}
+
+// Default interleaved vertex row (position, +Y normal, white color, zero uv)
+// importers start from before filling the fields their format carries.
+inline constexpr std::array<float, renderer::meshVertexFloatCount> defaultVertexRow
+    = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+
+// One-file import prologue shared by the whole-file readers: the source size
+// (used to bound declared header counts) or a ParseFailed report when the file
+// cannot be stat'ed. Callers that already hold the size skip this.
+inline bool statSourceFile(const std::filesystem::path &path, std::uint64_t &fileSize, ModelLoadError *error)
+{
+    std::error_code fileError;
+    fileSize = std::filesystem::file_size(path, fileError);
+    if (fileError)
+    {
+        reportError(error, ModelLoadError::ParseFailed);
+        return false;
+    }
+    return true;
+}
+
+// Applies the flip_texture_v / uv_scale / uv_offset option transform shared by
+// every importer that reads uv coordinates: u passes through scaled, v flips
+// first when the option is set.
+inline void transformUv(const ModelLoadOptions &options, float u, float v, float output[2])
+{
+    output[0] = u * options.uvScale[0] + options.uvOffset[0];
+    output[1] = (options.flipTextureV ? 1.0f - v : v) * options.uvScale[1] + options.uvOffset[1];
+}
+
+// Computes smooth normals from an interleaved vertex buffer and its triangle
+// list, then splices them over the normal slots of the same buffer. Returns
+// false on the same conditions `accumulateIndexedSmoothNormals` rejects.
+inline bool applySmoothNormals(std::vector<float> &vertices, const std::vector<std::uint32_t> &indices)
+{
+    std::vector<float> normals;
+    if (!accumulateIndexedSmoothNormals(vertices, indices, normals))
+        return false;
+    for (std::size_t vertex = 0; vertex < normals.size() / 3; ++vertex)
+    {
+        std::copy_n(normals.data() + vertex * 3, 3, vertices.data() + vertex * renderer::meshVertexFloatCount + 3);
+    }
+    return true;
+}
+
+// Formats with no material information fill one invalidMaterial entry per
+// triangle when import_materials keeps the slot alive, matching the importer
+// convention for formats that do carry materials.
+inline void fillInvalidTriangleMaterials(ModelPart &part, bool importMaterials)
+{
+    if (importMaterials)
+        part.triangleMaterials.assign(part.indices.size() / 3, invalidMaterial);
 }
 
 // Accumulates an axis-aligned bounds box from the interleaved vertex stream of

@@ -30,12 +30,13 @@ namespace planet
 
 // Low-frequency climate fields shared by many neighboring vertices, evaluated
 // on the mesher's macro grid (see buildChunkMesh): every field here varies on
-// landscape scales (thousands of meters to tens of thousands), so the mesher
-// samples it once per grid corner and interpolates per vertex instead of
-// re-evaluating the full noise stacks per vertex. The grid anchors to exact
-// planet-local positions, so the interpolation is a pure function of position:
-// vertices shared between neighbor chunks (and across LOD depths) evaluate
-// bit-identical values. Consumers that sample single points (the capability
+// climate scales (hundreds of kilometers at the default wavelengths), so the
+// mesher samples it once per grid corner and interpolates per vertex instead
+// of re-evaluating the full noise stacks per vertex. The grid anchors to exact
+// planet-local positions and its band limit rides the grid's own stride, so
+// the interpolation is a pure function of position: vertices shared between
+// neighbor chunks (and across LOD depths) evaluate bit-identical values.
+// Consumers that sample single points (the capability
 // path) evaluate the same fields exactly for that point - the interpolated
 // values land between the same bounds.
 struct ClimateMacroSample

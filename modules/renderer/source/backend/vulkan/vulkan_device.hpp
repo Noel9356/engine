@@ -89,8 +89,8 @@ class VulkanDeviceContext
 {
 public:
     static std::unique_ptr<VulkanDeviceContext> create(window::WindowHandle surface, bool validation,
-        DevicePreference preference, std::uint32_t maxPendingUploads, window::VulkanSurfaceCapability *vulkanSurface,
-        RenderError *error);
+        DevicePreference preference, std::uint32_t maxPendingUploads, std::uint64_t stagingBlockBytes,
+        std::uint64_t stagingPoolBytes, window::VulkanSurfaceCapability *vulkanSurface, RenderError *error);
 
     ~VulkanDeviceContext();
 
@@ -292,7 +292,9 @@ private:
     // token - 1 would be wrong once blocks are dropped, so tokens are
     // looked up linearly - live blocks are few). The pool is re-created at
     // device bring-up with the device's nonCoherentAtomSize as the span
-    // alignment; the declaration initializer only provides safe defaults.
+    // alignment; the declaration initializer only provides safe defaults
+    // (the create call overrides the block/pool ceilings from the
+    // [renderer] staging_block_mb / staging_pool_mb keys).
     static constexpr std::uint64_t kMaxPooledStagingBlockBytes = 16ull * 1024ull * 1024ull;
     static constexpr std::uint64_t kMaxPooledStagingBytes      = 64ull * 1024ull * 1024ull;
     struct StagingBlockStorage

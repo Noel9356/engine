@@ -181,6 +181,7 @@ private:
         streamMountains,
         streamRegional,
         streamHills,
+        streamFluvial,
         streamCliffMask,
         streamDetail,
         streamCaveA,
@@ -208,6 +209,7 @@ private:
     std::int64_t seedMountainMass_;
     std::int64_t seedRangeCluster_;
     std::int64_t seedRegional_;
+    std::int64_t seedFluvial_;
     std::int64_t seedErosion_;
 
     // Eroded-mountain field (see erosion.hpp), seeded above.

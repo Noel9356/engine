@@ -1,4 +1,5 @@
 #include <engine/camera/capabilities.hpp>
+#include <engine/script_runtime/bridge_registration.hpp>
 #include <engine/script_runtime/capabilities.hpp>
 #include "lua_bridge.hpp"
 
@@ -314,17 +315,19 @@ bool setControlSettings(void *userData, const ScriptValue *args, std::uint32_t c
     float *fields[] = {&settings.moveSpeed, &settings.lookSpeed, &settings.mouseSensitivity,
         &settings.orbitDistance, &settings.orbitZoomSpeed, &settings.sprintMultiplier,
         &settings.maxDeltaSeconds, &settings.pitchLimitDegrees};
-    // The ninth value (fly_movement_follows_pitch) is optional and defaults
-    // to the struct's built-in; calls that omit it keep the eight-field
-    // legacy signature.
+    // The ninth value (fly_movement_follows_pitch) and the tenth
+    // (orbit_mouse_look) are optional booleans and default to the struct's
+    // built-ins; calls that omit them keep the eight-field legacy signature.
     if (capacity < 1 || !uint32Value(args, count, 0, handle))
         return false;
-    if (count != 9 && count != 10)
+    if (count != 9 && count != 10 && count != 11)
         return false;
     for (std::uint32_t i = 0; i < 8; ++i)
         if (!floatValue(args, count, i + 1, *fields[i]))
             return false;
-    if (count == 10 && !boolean(args, count, 9, settings.flyMovementFollowsPitch))
+    if (count >= 10 && !boolean(args, count, 9, settings.flyMovementFollowsPitch))
+        return false;
+    if (count == 11 && !boolean(args, count, 10, settings.orbitMouseLook))
         return false;
     std::lock_guard lock(bridge.apiMutex);
     if (bridge.camera == nullptr)
@@ -335,13 +338,7 @@ bool setControlSettings(void *userData, const ScriptValue *args, std::uint32_t c
     return true;
 }
 
-struct Binding
-{
-    const char *name;
-    ScriptNativeFunction function;
-};
-
-constexpr Binding bindings[] = {
+constexpr script_runtime::bridge::NamedFunction bindings[] = {
     {"camera.create", createCamera},
     {"camera.destroy", destroyCamera},
     {"camera.set_mode", setMode},
@@ -360,15 +357,19 @@ constexpr Binding bindings[] = {
 bool initializeCameraLuaRuntime(void *userData, ScriptRuntimeHandle runtime) noexcept
 {
     auto *context = static_cast<CameraLuaBridgeContext *>(userData);
-    if (context == nullptr || context->scriptRuntime == nullptr || context->camera == nullptr)
+    if (context == nullptr)
+        return false;
+    // Read the bridge pointers under the mutex stop() uses to null them:
+    // script_runtime invokes initializers from a snapshot outside its own
+    // locks, so this mutex is the only serialization point against a
+    // concurrent module stop.
+    std::lock_guard lock(context->apiMutex);
+    if (context->scriptRuntime == nullptr || context->camera == nullptr)
         return false;
     try
     {
-        for (const Binding &binding : bindings)
-            if (!context->scriptRuntime->registerNativeFunction(
-                    context->scriptRuntime->self, runtime, binding.name, binding.function, context))
-                return false;
-        return true;
+        return script_runtime::bridge::registerNamedFunctions(
+            *context->scriptRuntime, runtime, bindings, context);
     }
     catch (...)
     {

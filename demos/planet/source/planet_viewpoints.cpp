@@ -220,13 +220,26 @@ glm::dvec3 pickMacroViewDirection(planet::PlanetCapability &planetCapability, pl
         const planet::Vec3 sunRotated = rotateDirection(sunLocal,
             planet::Vec3{up.x, up.y, up.z}, -longitude);
         const glm::dvec3 sunRot = glm::normalize(glm::dvec3(sunRotated.x, sunRotated.y, sunRotated.z));
-        glm::dvec3     side = glm::cross(sunRot, up);
-        if (glm::length(side) < 1.0e-6)
-        {
-            side = glm::cross(sunRot, glm::dvec3(1.0, 0.0, 0.0));
-        }
-        side = glm::normalize(side);
-        const glm::dvec3 direction = glm::normalize(sunRot * sunWeight + side * sideWeight + up * lift);
+        const glm::dvec3 side = glm::cross(sunRot, up);
+        // A sun exactly antiparallel to the up axis with equal sun and lift
+        // weights composes to the zero vector; normalizing it would return
+        // NaN and the census would sample nothing while the camera followed.
+        // The up axis itself is the least surprising bearing for that
+        // degenerate configuration.
+        const glm::dvec3 composed = sunRot * sunWeight + side * sideWeight + up * lift;
+        glm::dvec3 direction = glm::length(composed) > 1.0e-12 ? glm::normalize(composed) : up;
+        // Rotate the bearing back into the TRUE frame: the composition
+        // above anchors the off-sun angle against the ROTATED sun, so the
+        // candidate carries the intended phase (the terminator crossing the
+        // disc, the polar lift, the relief-modeling off-sun light) only
+        // after the matching rotation is undone. Without it the winning
+        // longitude lands at an arbitrary sun angle - a full-phase disc
+        // with no terminator, or a back-lit one with none of the relief
+        // modeling - whatever the census picks.
+        const planet::Vec3 directionLocal{direction.x, direction.y, direction.z};
+        const planet::Vec3 directionTrue = rotateDirection(directionLocal,
+            planet::Vec3{up.x, up.y, up.z}, longitude);
+        direction = glm::normalize(glm::dvec3(directionTrue.x, directionTrue.y, directionTrue.z));
 
         // Equatorial basis of the candidate; the cap spiral's +Z rides it.
         glm::dvec3     east = glm::cross(up, direction);
@@ -320,13 +333,39 @@ glm::dvec3 pickMacroViewDirection(planet::PlanetCapability &planetCapability, pl
     if (bestScore < 0.0)
     {
         // No candidate scored (the capability refused every sample): fall
-        // back to the historical fixed bearing.
-        bestDirection = glm::normalize(sun * sunWeight
-            + glm::normalize(glm::cross(sun, up)) * sideWeight + up * lift);
+        // back to the historical fixed bearing. The side vector needs its
+        // own degenerate guard (a sun parallel to the up axis makes the
+        // cross vanish) and the composition the same zero-length guard the
+        // census loop carries: a sun antiparallel to the up axis with equal
+        // sun and lift weights composes to zero, and normalizing that would
+        // hand the caller a NaN bearing.
+        glm::dvec3 fallbackSide = glm::cross(sun, up);
+        if (glm::length(fallbackSide) < 1.0e-6)
+        {
+            fallbackSide = glm::cross(sun, glm::dvec3(1.0, 0.0, 0.0));
+        }
+        if (glm::length(fallbackSide) < 1.0e-6)
+        {
+            fallbackSide = glm::cross(sun, glm::dvec3(0.0, 0.0, 1.0));
+        }
+        const glm::dvec3 fallbackComposed = sun * sunWeight + fallbackSide * sideWeight + up * lift;
+        bestDirection = glm::length(fallbackComposed) > 1.0e-12 ? glm::normalize(fallbackComposed) : up;
     }
-    std::printf("demo_planet: macro view bearing - land %.0f%% of cap, %zu climate zones (score %.2f)\n",
-        100.0 * static_cast<double>(bestLand) / static_cast<double>(capSamples.size()),
-        bestBiomes, bestScore);
+    // The per-candidate guard skips every candidate when every
+    // sampleSurfaceRadius call was refused (empty census): the summary's
+    // percentage must not divide the empty size (it would print nan%).
+    const std::size_t capSampleCount = capSamples.size();
+    if (capSampleCount == 0)
+    {
+        std::printf("demo_planet: macro view bearing - no cap samples, %zu climate zones (score %.2f)\n",
+            bestBiomes, bestScore);
+    }
+    else
+    {
+        std::printf("demo_planet: macro view bearing - land %.0f%% of cap, %zu climate zones (score %.2f)\n",
+            100.0 * static_cast<double>(bestLand) / static_cast<double>(capSampleCount),
+            bestBiomes, bestScore);
+    }
     return bestDirection;
 }
 
@@ -481,7 +520,6 @@ bool pickViewpoint(planet::PlanetCapability &planetCapability, planet::PlanetHan
                             break; // dry land on this bearing: stop expanding
                         }
                     }
-                    bool marched = false;
                     if (landBearing < 8)
                     {
                         // The winning bearing's tangent axis (the march
@@ -576,7 +614,6 @@ bool pickViewpoint(planet::PlanetCapability &planetCapability, planet::PlanetHan
                         if (!duplicate)
                         {
                             candidates.push_back(inland);
-                            marched = true;
                         }
                     }
                     continue;

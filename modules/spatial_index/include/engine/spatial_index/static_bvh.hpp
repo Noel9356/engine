@@ -165,30 +165,11 @@ public:
                 return false;
         for (std::size_t index = 0; index < items_.size(); ++index)
             items_[index].bounds = updatedBounds[index];
-        // Nodes are stored child-before-parent, so a reverse walk refits the
-        // whole tree in one pass.
+        // Nodes are stored parent-before-child (children carry higher indices),
+        // so a reverse walk visits every subtree before its parent and refits
+        // the whole tree in one pass.
         for (std::size_t reverse = nodes_.size(); reverse != 0; --reverse)
-        {
-            Node &node = nodes_[reverse - 1u];
-            if (node.count != 0u)
-            {
-                Aabb          combined = items_[order_[node.first]].bounds;
-                std::uint64_t mask     = 0;
-                for (std::uint32_t offset = 0; offset < node.count; ++offset)
-                {
-                    const SpatialItem &item = items_[order_[node.first + offset]];
-                    combined                = merge(combined, item.bounds);
-                    mask |= item.categoryMask;
-                }
-                node.bounds       = combined;
-                node.categoryMask = mask;
-            }
-            else
-            {
-                node.bounds       = merge(nodes_[node.left].bounds, nodes_[node.right].bounds);
-                node.categoryMask = nodes_[node.left].categoryMask | nodes_[node.right].categoryMask;
-            }
-        }
+            refitNode(nodes_[reverse - 1u]);
         return true;
     }
 
@@ -234,31 +215,11 @@ public:
             }
         }
 
-        // Descending index order == child-before-parent, so each node sees
-        // already-updated children.
+        // Descending index order visits children (higher indices) before
+        // parents, so each node sees already-updated children.
         std::sort(refitScratch_.begin(), refitScratch_.end(), std::greater<>());
         for (const std::uint32_t nodeIndex : refitScratch_)
-        {
-            Node &node = nodes_[nodeIndex];
-            if (node.count != 0u)
-            {
-                Aabb          combined = items_[order_[node.first]].bounds;
-                std::uint64_t mask     = 0;
-                for (std::uint32_t offset = 0; offset < node.count; ++offset)
-                {
-                    const SpatialItem &item = items_[order_[node.first + offset]];
-                    combined                = merge(combined, item.bounds);
-                    mask |= item.categoryMask;
-                }
-                node.bounds       = combined;
-                node.categoryMask = mask;
-            }
-            else
-            {
-                node.bounds       = merge(nodes_[node.left].bounds, nodes_[node.right].bounds);
-                node.categoryMask = nodes_[node.left].categoryMask | nodes_[node.right].categoryMask;
-            }
-        }
+            refitNode(nodes_[nodeIndex]);
         return true;
     }
 
@@ -269,35 +230,20 @@ public:
     QueryStatistics query(const Aabb &area, std::vector<std::uint32_t> &out,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        QueryStatistics stats{};
-        if (!area.valid() || nodes_.empty() || categoryMask == 0)
-            return stats;
-        query_detail::TraversalStack stack(0u);
-        while (!stack.empty())
-        {
-            const std::uint32_t index = stack.pop();
-            const Node         &node  = nodes_[index];
-            ++stats.nodesVisited;
-            if ((node.categoryMask & categoryMask) == 0 || !node.bounds.intersects(area))
-                continue;
-            if (node.count != 0u)
+        if (!area.valid() || categoryMask == 0)
+            return {};
+        return traverse(
+            [&area, categoryMask](const Node &node) noexcept
             {
-                for (std::uint32_t offset = 0; offset < node.count; ++offset)
-                {
-                    const std::uint32_t itemIndex = order_[node.first + offset];
-                    ++stats.leavesVisited;
-                    const SpatialItem &item = items_[itemIndex];
-                    if ((item.categoryMask & categoryMask) != 0 && item.bounds.intersects(area))
-                    {
-                        out.push_back(itemIndex);
-                        ++stats.hits;
-                    }
-                }
-            }
-            else if (!stack.pushChildren(node.right, node.left))
-                return stats;
-        }
-        return stats;
+                return (node.categoryMask & categoryMask) != 0 && node.bounds.intersects(area);
+            },
+            [&area, categoryMask, &out](std::uint32_t itemIndex, const SpatialItem &item)
+            {
+                if ((item.categoryMask & categoryMask) == 0 || !item.bounds.intersects(area))
+                    return false;
+                out.push_back(itemIndex);
+                return true;
+            });
     }
 
     // Sphere query: appends original item indices whose AABBs intersect the
@@ -306,38 +252,23 @@ public:
         std::vector<std::uint32_t> &out,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        QueryStatistics stats{};
-        if (nodes_.empty() || categoryMask == 0 || !std::isfinite(center[0])
-            || !std::isfinite(center[1]) || !std::isfinite(center[2])
-            || !std::isfinite(radius) || radius < 0.0f)
-            return stats;
-        query_detail::TraversalStack stack(0u);
-        while (!stack.empty())
-        {
-            const std::uint32_t index = stack.pop();
-            const Node &node = nodes_[index];
-            ++stats.nodesVisited;
-            if ((node.categoryMask & categoryMask) == 0 || !query_detail::intersectsSphereValid(node.bounds, center, radius))
-                continue;
-            if (node.count != 0u)
+        if (categoryMask == 0 || !std::isfinite(center[0]) || !std::isfinite(center[1])
+            || !std::isfinite(center[2]) || !std::isfinite(radius) || radius < 0.0f)
+            return {};
+        return traverse(
+            [&center, radius, categoryMask](const Node &node) noexcept
             {
-                for (std::uint32_t offset = 0; offset < node.count; ++offset)
-                {
-                    const std::uint32_t itemIndex = order_[node.first + offset];
-                    ++stats.leavesVisited;
-                    const SpatialItem &item = items_[itemIndex];
-                    if ((item.categoryMask & categoryMask) != 0
-                        && query_detail::intersectsSphereValid(item.bounds, center, radius))
-                    {
-                        out.push_back(itemIndex);
-                        ++stats.hits;
-                    }
-                }
-            }
-            else if (!stack.pushChildren(node.right, node.left))
-                return stats;
-        }
-        return stats;
+                return (node.categoryMask & categoryMask) != 0
+                    && query_detail::intersectsSphereValid(node.bounds, center, radius);
+            },
+            [&center, radius, categoryMask, &out](std::uint32_t itemIndex, const SpatialItem &item)
+            {
+                if ((item.categoryMask & categoryMask) == 0
+                    || !query_detail::intersectsSphereValid(item.bounds, center, radius))
+                    return false;
+                out.push_back(itemIndex);
+                return true;
+            });
     }
 
     // Frustum query: appends original item indices whose AABBs intersect all
@@ -345,35 +276,22 @@ public:
     QueryStatistics queryFrustum(const Frustum3 &frustum, std::vector<std::uint32_t> &out,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        QueryStatistics stats{};
-        if (!frustum.valid() || nodes_.empty() || categoryMask == 0)
-            return stats;
-        query_detail::TraversalStack stack(0u);
-        while (!stack.empty())
-        {
-            const std::uint32_t index = stack.pop();
-            const Node &node = nodes_[index];
-            ++stats.nodesVisited;
-            if ((node.categoryMask & categoryMask) == 0 || !query_detail::intersectsFrustumValid(node.bounds, frustum))
-                continue;
-            if (node.count != 0u)
+        if (!frustum.valid() || categoryMask == 0)
+            return {};
+        return traverse(
+            [&frustum, categoryMask](const Node &node) noexcept
             {
-                for (std::uint32_t offset = 0; offset < node.count; ++offset)
-                {
-                    const std::uint32_t itemIndex = order_[node.first + offset];
-                    ++stats.leavesVisited;
-                    const SpatialItem &item = items_[itemIndex];
-                    if ((item.categoryMask & categoryMask) != 0 && query_detail::intersectsFrustumValid(item.bounds, frustum))
-                    {
-                        out.push_back(itemIndex);
-                        ++stats.hits;
-                    }
-                }
-            }
-            else if (!stack.pushChildren(node.right, node.left))
-                return stats;
-        }
-        return stats;
+                return (node.categoryMask & categoryMask) != 0
+                    && query_detail::intersectsFrustumValid(node.bounds, frustum);
+            },
+            [&frustum, categoryMask, &out](std::uint32_t itemIndex, const SpatialItem &item)
+            {
+                if ((item.categoryMask & categoryMask) == 0
+                    || !query_detail::intersectsFrustumValid(item.bounds, frustum))
+                    return false;
+                out.push_back(itemIndex);
+                return true;
+            });
     }
 
     // Ray query: appends exact item-bound hits in BVH traversal order.
@@ -382,36 +300,21 @@ public:
     QueryStatistics raycast(const Ray3 &ray, std::vector<StaticRayHit> &out,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        QueryStatistics stats{};
-        if (nodes_.empty() || categoryMask == 0)
-            return stats;
-        query_detail::TraversalStack stack(0u);
-        while (!stack.empty())
-        {
-            const std::uint32_t index = stack.pop();
-            const Node &node = nodes_[index];
-            ++stats.nodesVisited;
-            if ((node.categoryMask & categoryMask) == 0 || !intersectRay(node.bounds, ray))
-                continue;
-            if (node.count != 0u)
+        if (categoryMask == 0)
+            return {};
+        return traverse(
+            [&ray, categoryMask](const Node &node) noexcept
             {
-                for (std::uint32_t offset = 0; offset < node.count; ++offset)
-                {
-                    const std::uint32_t itemIndex = order_[node.first + offset];
-                    ++stats.leavesVisited;
-                    const SpatialItem &item = items_[itemIndex];
-                    float distance = 0.0f;
-                    if ((item.categoryMask & categoryMask) != 0 && intersectRay(item.bounds, ray, &distance))
-                    {
-                        out.push_back({itemIndex, item.userData, item.categoryMask, distance});
-                        ++stats.hits;
-                    }
-                }
-            }
-            else if (!stack.pushChildren(node.right, node.left))
-                return stats;
-        }
-        return stats;
+                return (node.categoryMask & categoryMask) != 0 && intersectRay(node.bounds, ray);
+            },
+            [&ray, categoryMask, &out](std::uint32_t itemIndex, const SpatialItem &item)
+            {
+                float distance = 0.0f;
+                if ((item.categoryMask & categoryMask) == 0 || !intersectRay(item.bounds, ray, &distance))
+                    return false;
+                out.push_back({itemIndex, item.userData, item.categoryMask, distance});
+                return true;
+            });
     }
 
     // Item accessor by original index; nullptr when out of range.
@@ -421,10 +324,49 @@ public:
     }
 
 private:
-    // Flat node array, child-before-parent; nodes_[0] is the root. count != 0
-    // marks a leaf covering items[order_[first, first+count)]; otherwise
-    // left/right are child indices. categoryMask is the OR over the subtree for
-    // cheap query rejection.
+    // Depth-first traversal shared by every query: prune(node) reports whether
+    // a node passes the query's category/bound test, and visitItem(itemIndex,
+    // item) confirms and records one item hit (true = hit appended). Owns the
+    // traversal statistics so the query wrappers only express their tests; a
+    // false pushChildren (heap migration failure) ends the walk with the
+    // results gathered so far. The visit callback may allocate into the output
+    // vector, so an allocation failure propagates to the caller instead of
+    // being swallowed or terminating.
+    template <typename PruneFn, typename ItemFn>
+    QueryStatistics traverse(PruneFn &&prune, ItemFn &&visitItem) const
+    {
+        QueryStatistics stats{};
+        if (nodes_.empty())
+            return stats;
+        query_detail::TraversalStack stack(0u);
+        while (!stack.empty())
+        {
+            const std::uint32_t index = stack.pop();
+            const Node         &node  = nodes_[index];
+            ++stats.nodesVisited;
+            if (!prune(node))
+                continue;
+            if (node.count != 0u)
+            {
+                for (std::uint32_t offset = 0; offset < node.count; ++offset)
+                {
+                    const std::uint32_t itemIndex = order_[node.first + offset];
+                    ++stats.leavesVisited;
+                    if (visitItem(itemIndex, items_[itemIndex]))
+                        ++stats.hits;
+                }
+            }
+            else if (!stack.pushChildren(node.right, node.left))
+                return stats;
+        }
+        return stats;
+    }
+
+    // Flat node array, parent-before-child (children carry higher indices);
+    // nodes_[0] is the root. count != 0 marks a leaf covering
+    // items[order_[first, first+count)]; otherwise left/right are child
+    // indices. categoryMask is the OR over the subtree for cheap query
+    // rejection.
     struct Node
     {
         Aabb          bounds{};
@@ -436,12 +378,51 @@ private:
         std::uint32_t count        = 0; // Leaf only: item count; 0 for internal nodes.
     };
 
+    // Recomputes one node's bound and category mask: leaves aggregate over
+    // their item range, internal nodes merge their children. Used by both
+    // refit paths.
+    void refitNode(Node &node) noexcept
+    {
+        if (node.count != 0u)
+        {
+            Aabb          combined = items_[order_[node.first]].bounds;
+            std::uint64_t mask     = 0;
+            for (std::uint32_t offset = 0; offset < node.count; ++offset)
+            {
+                const SpatialItem &item = items_[order_[node.first + offset]];
+                combined                = merge(combined, item.bounds);
+                mask |= item.categoryMask;
+            }
+            node.bounds       = combined;
+            node.categoryMask = mask;
+        }
+        else
+        {
+            node.bounds       = merge(nodes_[node.left].bounds, nodes_[node.right].bounds);
+            node.categoryMask = nodes_[node.left].categoryMask | nodes_[node.right].categoryMask;
+        }
+    }
+
     // Per-axis SAH bucket accumulator used by the BinnedSah strategy.
     struct Bin
     {
         Aabb          bounds{};
         std::uint32_t count       = 0;
         bool          initialized = false;
+    };
+
+    // Per-axis SAH evaluation scratch shared by every buildNode recursion
+    // level: the arrays are dead once a split is chosen (the partition
+    // recomputes bucket membership, the children recurse afterwards), so one
+    // instance replaces the ~3 KB of arrays each recursive frame used to
+    // carry - deep builds no longer scale stack usage with tree depth.
+    struct SahScratch
+    {
+        std::array<Bin, 32>           bins{};
+        std::array<Aabb, 32>          prefixBounds{};
+        std::array<Aabb, 32>          suffixBounds{};
+        std::array<std::uint32_t, 32> prefixCounts{};
+        std::array<std::uint32_t, 32> suffixCounts{};
     };
 
     // Clamps options, lays order_ out as identity, builds recursively, then
@@ -456,7 +437,8 @@ private:
         if (!order_.empty())
         {
             nodes_.reserve(order_.size() * 2u);
-            buildNode(0u, static_cast<std::uint32_t>(order_.size()));
+            SahScratch sah;
+            buildNode(0u, static_cast<std::uint32_t>(order_.size()), sah);
         }
         itemLeaf_.assign(items_.size(), invalidNode);
         for (std::uint32_t nodeIndex = 0; nodeIndex < nodes_.size(); ++nodeIndex)
@@ -476,7 +458,7 @@ private:
     // the split axis from the centroid extent; BinnedSah evaluates binned split
     // costs per axis and keeps the cheapest partition whose sides each hold at
     // least a quarter of the items, falling back to a median split otherwise.
-    std::uint32_t buildNode(std::uint32_t first, std::uint32_t count)
+    std::uint32_t buildNode(std::uint32_t first, std::uint32_t count, SahScratch &sah)
     {
         const std::uint32_t nodeIndex = static_cast<std::uint32_t>(nodes_.size());
         nodes_.push_back({});
@@ -527,7 +509,7 @@ private:
                     continue;
                 // Bin item bounds by centroid position, then accumulate
                 // prefix/suffix bounds and counts for every candidate split.
-                std::array<Bin, 32> bins{};
+                sah.bins = {};
                 for (std::uint32_t offset = 0; offset < count; ++offset)
                 {
                     const std::uint32_t itemIndex  = order_[first + offset];
@@ -535,7 +517,7 @@ private:
                     const double        normalized = (center - centroidMin[candidateAxis]) / extent;
                     const auto          bucket     = std::min(
                         bucketCount - 1u, static_cast<std::uint32_t>(std::max(0.0, normalized) * bucketCount));
-                    Bin &bin = bins[bucket];
+                    Bin &bin = sah.bins[bucket];
                     if (!bin.initialized)
                     {
                         bin.bounds      = items_[itemIndex].bounds;
@@ -545,45 +527,47 @@ private:
                         bin.bounds = merge(bin.bounds, items_[itemIndex].bounds);
                     ++bin.count;
                 }
-                std::array<Aabb, 32>          prefixBounds{}, suffixBounds{};
-                std::array<std::uint32_t, 32> prefixCounts{}, suffixCounts{};
+                sah.prefixBounds  = {};
+                sah.suffixBounds  = {};
+                sah.prefixCounts  = {};
+                sah.suffixCounts  = {};
                 bool                          prefixValid = false;
                 Aabb                          accumulated{};
                 std::uint32_t                 accumulatedCount = 0;
                 for (std::uint32_t bucket = 0; bucket < bucketCount; ++bucket)
                 {
-                    if (bins[bucket].count != 0)
+                    if (sah.bins[bucket].count != 0)
                     {
-                        accumulated = prefixValid ? merge(accumulated, bins[bucket].bounds) : bins[bucket].bounds;
+                        accumulated = prefixValid ? merge(accumulated, sah.bins[bucket].bounds) : sah.bins[bucket].bounds;
                         prefixValid = true;
                     }
-                    accumulatedCount += bins[bucket].count;
-                    prefixBounds[bucket] = accumulated;
-                    prefixCounts[bucket] = accumulatedCount;
+                    accumulatedCount += sah.bins[bucket].count;
+                    sah.prefixBounds[bucket] = accumulated;
+                    sah.prefixCounts[bucket] = accumulatedCount;
                 }
                 bool suffixValid = false;
                 accumulatedCount = 0;
                 for (std::uint32_t reverse = bucketCount; reverse != 0; --reverse)
                 {
                     const std::uint32_t bucket = reverse - 1u;
-                    if (bins[bucket].count != 0)
+                    if (sah.bins[bucket].count != 0)
                     {
-                        accumulated = suffixValid ? merge(accumulated, bins[bucket].bounds) : bins[bucket].bounds;
+                        accumulated = suffixValid ? merge(accumulated, sah.bins[bucket].bounds) : sah.bins[bucket].bounds;
                         suffixValid = true;
                     }
-                    accumulatedCount += bins[bucket].count;
-                    suffixBounds[bucket] = accumulated;
-                    suffixCounts[bucket] = accumulatedCount;
+                    accumulatedCount += sah.bins[bucket].count;
+                    sah.suffixBounds[bucket] = accumulated;
+                    sah.suffixCounts[bucket] = accumulatedCount;
                 }
                 // Cost = left area * left count + right area * right count.
                 for (std::uint32_t split = 0; split + 1u < bucketCount; ++split)
                 {
-                    const std::uint32_t leftCount  = prefixCounts[split];
-                    const std::uint32_t rightCount = suffixCounts[split + 1u];
+                    const std::uint32_t leftCount  = sah.prefixCounts[split];
+                    const std::uint32_t rightCount = sah.suffixCounts[split + 1u];
                     if (leftCount == 0 || rightCount == 0)
                         continue;
-                    const double cost = static_cast<double>(prefixBounds[split].surfaceArea()) * leftCount
-                                      + static_cast<double>(suffixBounds[split + 1u].surfaceArea()) * rightCount;
+                    const double cost = static_cast<double>(sah.prefixBounds[split].surfaceArea()) * leftCount
+                                      + static_cast<double>(sah.suffixBounds[split + 1u].surfaceArea()) * rightCount;
                     if (cost < bestCost)
                     {
                         bestCost  = cost;
@@ -631,8 +615,8 @@ private:
                     return a == b ? lhs < rhs : a < b;
                 });
         }
-        const std::uint32_t left  = buildNode(first, middle - first);
-        const std::uint32_t right = buildNode(middle, first + count - middle);
+        const std::uint32_t left  = buildNode(first, middle - first, sah);
+        const std::uint32_t right = buildNode(middle, first + count - middle, sah);
         nodes_[nodeIndex].left    = left;
         nodes_[nodeIndex].right   = right;
         nodes_[left].parent       = nodeIndex;
@@ -642,7 +626,8 @@ private:
 
     std::vector<SpatialItem>   items_;               // Stable storage; index == caller's item index.
     std::vector<std::uint32_t> order_;               // Item indices in leaf order; fixed after build.
-    std::vector<Node>          nodes_;               // Child-before-parent flat array; root at 0.
+    std::vector<Node>          nodes_;               // Flat array, parent-before-child (children carry
+                                                     // higher indices); nodes_[0] is the root.
     std::vector<std::uint32_t> itemLeaf_;            // Item index -> leaf node index.
     std::vector<std::uint32_t> refitMarks_;          // Per-node last-refit generation stamp.
     std::vector<std::uint32_t> refitScratch_;        // Reused node list for partial refits.

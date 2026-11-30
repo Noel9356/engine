@@ -50,8 +50,13 @@ void evaluateTriggers(World &world, std::vector<BodyHandle> &overlapScratch);
 // Refreshes a body's world-space AABB from its transform.
 void refreshBodyAabb(Body &body);
 
-// Pre-integration transforms of one pipeline pass, restored when the pass
-// diverges into non-finite state. Lives in the step scratch so the capture
+// Pre-integration state of one pipeline pass, restored when the pass
+// diverges into non-finite state. The capture spans everything a step
+// mutates ahead of the non-finite guard - transforms, velocities, pending
+// force accumulators, sleep state, fidelity bands, the trigger event
+// queue - plus the rollback repairs the solver-owned warm-start records
+// (manifold impulses and joint accumulators restart from zero, the
+// canonical fresh-solve guess). Lives in the step scratch so the capture
 // reuses warmed-up buffers instead of allocating per substep.
 struct StateSnapshot
 {
@@ -59,6 +64,14 @@ struct StateSnapshot
     std::vector<math::Quaternion> rotations;
     std::vector<math::Vec3>       linearVelocities;
     std::vector<math::Vec3>       angularVelocities;
+    std::vector<math::Vec3>       forceAccumulators;
+    std::vector<math::Vec3>       torqueAccumulators;
+    std::vector<std::uint8_t>     awakeFlags;
+    std::vector<double>           sleepTimers;
+    std::vector<engine::util::SimulationFidelity> lodBands;
+
+    std::size_t pendingTriggerEventCount = 0;
+    bool        triggerEventOverflow     = false;
 
     void capture(const World &world);
     void restore(World &world) const;

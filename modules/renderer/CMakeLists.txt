@@ -42,17 +42,6 @@ engine_fetch_dependency(
     HEADER_ONLY
 )
 
-engine_fetch_dependency(
-    meshopt
-    OWNER
-    renderer
-    GIT_REPOSITORY
-    https://github.com/zeux/meshoptimizer.git
-    GIT_TAG
-    v1.3
-    HEADER_ONLY
-)
-
 # libktx (Khronos KTX-Software): KTX 1/2 container parsing, zstd/BasisLZ
 # supercompression inflation and Basis (ETC1S/UASTC) transcoding for
 # createTextureFromFile's KTX path. Built static with the encoder and the
@@ -236,6 +225,7 @@ add_library(
     source/core/render_data.cpp
     source/core/renderer.cpp
     source/core/renderer_settings.cpp
+    source/core/texture_file.cpp
     source/backend/vulkan/vulkan_backend.cpp
     source/backend/vulkan/vulkan_device.cpp
     source/backend/vulkan/vulkan_frames.cpp
@@ -315,7 +305,6 @@ target_link_libraries(
             engine_dep_stb
             engine_dep_bcdec
             ktx
-            meshoptimizer
 )
 
 if(ENGINE_RENDERER_ENABLE_VULKAN

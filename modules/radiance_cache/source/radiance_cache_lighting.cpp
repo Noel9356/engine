@@ -127,7 +127,7 @@ namespace
 // silhouettes do not turn into black holes.
 template <bool WantAlbedo>
 bool sampleCardsPass(const GiSurface &surface, const glm::vec3 &localPosition, const glm::vec3 &localNormal,
-    bool includeIndirect, bool relaxed, glm::vec3 &outRadiance, glm::vec3 &outAlbedo)
+    bool includeIndirect, bool relaxed, float texelDepthTolerance, glm::vec3 &outRadiance, glm::vec3 &outAlbedo)
 {
     glm::vec3 radianceSum(0.0f);
     glm::vec3 albedoSum(0.0f);
@@ -195,7 +195,7 @@ bool sampleCardsPass(const GiSurface &surface, const glm::vec3 &localPosition, c
                     {
                         break; // layers are depth ordered: the rest are empty too
                     }
-                    const float worldTolerance = toleranceScale * (0.25f + 0.1f * stored * worldScale);
+                    const float worldTolerance = toleranceScale * (texelDepthTolerance + 0.1f * stored * worldScale);
                     if (std::fabs(stored - queryDepth) * worldScale > worldTolerance)
                     {
                         continue;
@@ -230,24 +230,28 @@ bool sampleCardsPass(const GiSurface &surface, const glm::vec3 &localPosition, c
 void sampleSurfaceCacheLocal(const GiPipelineState &state, const GiSurface &surface, const glm::vec3 &localPosition,
     const glm::vec3 &localNormal, bool includeIndirect, glm::vec3 &outRadiance)
 {
-    (void) state;
     outRadiance = glm::vec3(0.0f);
     glm::vec3 unused(0.0f);
-    if (!sampleCardsPass<false>(surface, localPosition, localNormal, includeIndirect, false, outRadiance, unused))
+    if (!sampleCardsPass<false>(
+            surface, localPosition, localNormal, includeIndirect, false, state.settings.texelDepthTolerance, outRadiance,
+            unused))
     {
-        sampleCardsPass<false>(surface, localPosition, localNormal, includeIndirect, true, outRadiance, unused);
+        sampleCardsPass<false>(
+            surface, localPosition, localNormal, includeIndirect, true, state.settings.texelDepthTolerance, outRadiance,
+            unused);
     }
 }
 
 void sampleSurfaceAlbedoLocal(const GiPipelineState &state, const GiSurface &surface, const glm::vec3 &localPosition,
     const glm::vec3 &localNormal, glm::vec3 &outAlbedo)
 {
-    (void) state;
     outAlbedo = glm::vec3(0.0f);
     glm::vec3 unused(0.0f);
-    if (!sampleCardsPass<true>(surface, localPosition, localNormal, false, false, unused, outAlbedo))
+    if (!sampleCardsPass<true>(
+            surface, localPosition, localNormal, false, false, state.settings.texelDepthTolerance, unused, outAlbedo))
     {
-        sampleCardsPass<true>(surface, localPosition, localNormal, false, true, unused, outAlbedo);
+        sampleCardsPass<true>(
+            surface, localPosition, localNormal, false, true, state.settings.texelDepthTolerance, unused, outAlbedo);
     }
 }
 

@@ -104,59 +104,179 @@ double ridgedFbm(const FbmStreamSeeds &seeds, const Vec3 &point, double waveleng
     return clamp01(sum / std::max(norm, 1.0e-9));
 }
 
-double bandLimitedReliefGradient(const PlanetGenerationParams &params, double lowPassCutoffMeters)
+namespace
 {
-    // Mirrors the relief composition of DensityField::reliefImpl: every
-    // radial term's metric gradient is bounded by amplitude/wavelength, and
-    // each term is weighted by ITS OWN fade at the cutoff (faded terms
-    // contribute nothing to the band-limited field, unfaded terms contribute
-    // their full gradient - so the bound is the per-term sum, never an
-    // average: averaging would both overstate the margin while any term
-    // survives and understate it once others fade). The factor covers the
-    // simplex gradient constant and the domain warp's position shear (the
-    // warp bends sample positions by roughly warp_amplitude * radius per unit
-    // of its own field, amplifying the composed gradient).
-    const auto term = [&](double amplitudeMeters, double wavelengthMeters)
-    { return amplitudeMeters / std::max(1.0, wavelengthMeters)
-         * lowPassFade(lowPassCutoffMeters, wavelengthMeters); };
-    // The abyssal deepening rides a smoothstep over the abyssal mask window;
-    // its metric gradient bound carries the smoothstep's worst slope
-    // (1.5 / window width), mirroring the field itself.
-    const double abyssalSlopeFactor = 1.5 / std::max(1.0e-3, params.abyssalMaskHigh - params.abyssalMaskLow);
-    // The classic mass-and-crest profile carries (1 - erosion weight) of the
-    // mountain amplitude; the eroded profile below carries the rest.
-    const double fbmMountainShare = 1.0 - params.mountainErosionWeight;
-    const double gradient = term(params.continentAmplitudeMeters, params.continentWavelengthMeters)
-        + term(params.abyssalDepthMeters * abyssalSlopeFactor, params.continentWavelengthMeters)
-        + fbmMountainShare * term(params.mountainAmplitudeMeters, params.mountainWavelengthMeters)
-        + fbmMountainShare * term(params.mountainAmplitudeMeters, params.derivedMountainMassWavelengthMeters)
-        + term(params.mountainAmplitudeMeters, params.rangeClusterWavelengthMeters)
-        + term(params.regionalAmplitudeMeters, params.regionalWavelengthMeters)
-        + term(params.hillAmplitudeMeters, params.hillWavelengthMeters)
-        + term(params.detailAmplitudeMeters, params.detailWavelengthMeters);
 
-    // Eroded-mountain slope bound, separate from the composed bound above:
-    // each gully octave contributes its stripe strength over its own stripe
-    // wavelength (the stripe gradient bound is exact: the normalized sine
-    // carries the full circle rate) and the massif term carries the terrain
-    // amplitude over the massif wavelength. The per-octave sum assumes every
-    // octave peaks in alignment AND every mask stage saturates; the filter's
-    // faded gullies cannot actually reach that (the combi mask opens with
-    // the stripe slope and therefore peaks exactly where the stripe height
-    // crosses zero - the anti-correlation bounds a single octave's realized
-    // slope well under the raw stripe rate - and the stacked mask product
-    // that gates octave i must have EVERY prior stage open with it, which
-    // slope scans of the recommended shaping put at a vanishing fraction of
-    // the terrain). The factor takes the provable single-octave
-    // anti-correlation and leaves the residual stacked-mask tail to the
-    // octree's own undecided-refine path (any probe disagreement refines
-    // regardless of the margin). The range-cluster term above stays
-    // unweighted: the mask gates the eroded profile exactly as it gates the
-    // classic one.
-    double erosionGradient = 0.0;
+// The fbm schedules the density field itself evaluates are the shared
+// constants from fbm.hpp (fixedShapeFbmSchedule / massFbmSchedule), so the
+// bound tracks the field it bounds by construction.
+
+// One normalized fbm stream's movement between two samples `distance` meters
+// apart. The stream's value is a fade-weighted average of its octaves, so the
+// movement is the weighted sum of the per-octave noise movements: an octave
+// moves at most `slopeBound` (the noise's Lipschitz constant in wavelength-
+// normalized coordinates, see probe_margin_slope_bound) times the distance,
+// capped by its full peak-to-peak swing, and the min of the two is what the
+// octave pays (fine octaves are amplitude-limited, coarse octaves are
+// slope-limited). `sampleShear` amplifies the effective sample distance for
+// streams evaluated at domain-warped positions (the warp shears the sample
+// positions).
+double fbmStreamMovement(const FbmParams &fbmParams, double wavelengthMeters, double cutoffMeters,
+    double distanceMeters, double sampleShear, double slopeBound)
+{
+    double norm = 0.0;
+    double amplitude = 1.0;
+    double octaveWavelength = std::max(1.0, wavelengthMeters);
+    for (std::uint32_t octave = 0; octave < fbmParams.octaves; ++octave)
+    {
+        norm += amplitude * lowPassFade(cutoffMeters, octaveWavelength);
+        amplitude *= fbmParams.gain;
+        octaveWavelength /= fbmParams.lacunarity;
+    }
+    if (norm <= 0.0)
+    {
+        return 0.0; // every octave is faded out at this cutoff
+    }
+    double movement = 0.0;
+    amplitude = 1.0;
+    octaveWavelength = std::max(1.0, wavelengthMeters);
+    for (std::uint32_t octave = 0; octave < fbmParams.octaves; ++octave)
+    {
+        const double fade = lowPassFade(cutoffMeters, octaveWavelength);
+        const double weight = amplitude * fade / norm;
+        const double octaveSwing = 2.0 * amplitude; // full peak-to-peak of this octave
+        const double slopeMovement
+            = slopeBound * amplitude * distanceMeters * sampleShear / std::max(1.0, octaveWavelength);
+        movement += weight * std::min(octaveSwing, slopeMovement);
+        amplitude *= fbmParams.gain;
+        octaveWavelength /= fbmParams.lacunarity;
+    }
+    return movement;
+}
+
+// One normalized fbm stream's value change when the band-limit cutoff moves
+// from `coarseCutoff` down to `fineCutoff`: the per-octave fade weights
+// (including their normalizers) change, and the two weighted averages of the
+// same noises differ by at most the sum of the weight differences (each
+// octave's noise value is bounded by one).
+double fbmStreamCutoffResidual(
+    const FbmParams &fbmParams, double wavelengthMeters, double coarseCutoff, double fineCutoff)
+{
+    double coarseNorm = 0.0;
+    double fineNorm = 0.0;
+    double amplitude = 1.0;
+    double octaveWavelength = std::max(1.0, wavelengthMeters);
+    for (std::uint32_t octave = 0; octave < fbmParams.octaves; ++octave)
+    {
+        coarseNorm += amplitude * lowPassFade(coarseCutoff, octaveWavelength);
+        fineNorm += amplitude * lowPassFade(fineCutoff, octaveWavelength);
+        amplitude *= fbmParams.gain;
+        octaveWavelength /= fbmParams.lacunarity;
+    }
+    if (coarseNorm <= 0.0 || fineNorm <= 0.0)
+    {
+        return 0.0; // at least one side faded every octave: value is zero there
+    }
+    double residual = 0.0;
+    amplitude = 1.0;
+    octaveWavelength = std::max(1.0, wavelengthMeters);
+    for (std::uint32_t octave = 0; octave < fbmParams.octaves; ++octave)
+    {
+        const double coarseWeight = amplitude * lowPassFade(coarseCutoff, octaveWavelength) / coarseNorm;
+        const double fineWeight = amplitude * lowPassFade(fineCutoff, octaveWavelength) / fineNorm;
+        residual += std::abs(fineWeight - coarseWeight);
+        amplitude *= fbmParams.gain;
+        octaveWavelength /= fbmParams.lacunarity;
+    }
+    return residual;
+}
+
+} // namespace
+
+double bandLimitedProbeMargin(const PlanetGenerationParams &params, double nodeCutoffMeters,
+    double finestCutoffMeters, double coveringRadiusMeters)
+{
+    // The margin mirrors the relief composition of DensityField::reliefImpl
+    // and DensityField::densityAt, decomposed the way the probe consumes it:
+    // a spatial part (the smooth field's movement between two samples one
+    // covering radius apart, evaluated at the node's own cutoff, which is
+    // what the probes read) plus amplitude-style residuals for everything the
+    // composition stacks on top of the smooth part (each bounded by a value
+    // range, so it covers both spatial variation and cutoff differences
+    // without a gradient bound):
+    //   * the terrace quantizer moves the height by at most one terrace step
+    //     under its blend weight (its spatial gradient is the terrace riser
+    //     slope - far steeper than any smooth term - but the value deviation
+    //     from the unquantized height is what the probe margin needs, and
+    //     that deviation is bounded, per endpoint, by the step);
+    //   * the eroded-mountain profile remap amplifies its input height band
+    //     by mountainAmplitude / profileSpan, so both its spatial movement
+    //     and its cutoff residual carry that amplification;
+    //   * the bounded 3D terms (overhang, strata, caves) ride their finest
+    //     cutoff fades, which dominate every coarser cutoff's.
+    // The cutoff residual exists because the probe verdict prunes the whole
+    // subtree: the meshes it governs are built at every cutoff between the
+    // node's own and the finest one, and each octave that fades out between
+    // those cutoffs shifts the field by up to its fade gap.
+    const double radius = coveringRadiusMeters;
+    const double cutoff = nodeCutoffMeters;
+    const double finest = std::min(nodeCutoffMeters, finestCutoffMeters);
+
+    // Domain-warp position shear for the streams sampled at warped
+    // positions: the warp direction carries the sample position by up to
+    // warpAmplitude * radius_meters of noise displacement per unit of arc,
+    // whose spatial rate is the warp noise's slope over its wavelength.
+    const double warpShear = params.domainWarpAmplitude > 0.0
+        ? 1.0 + params.domainWarpAmplitude * std::sqrt(3.0) * params.probeMarginSlopeBound
+                * params.radiusMeters / std::max(1.0, params.domainWarpWavelengthMeters)
+        : 1.0;
+
+    // ---- spatial part (at the node's own cutoff) --------------------------------
+    // Continent stream (warped) and the mask-window edges riding it.
+    const double continentValueMovement = fbmStreamMovement(
+        params.continentsFbm, params.continentWavelengthMeters, cutoff, radius, warpShear, params.probeMarginSlopeBound);
+    const double continentValueResidual = fbmStreamCutoffResidual(
+        params.continentsFbm, params.continentWavelengthMeters, cutoff, finest);
+    double spatial = params.continentAmplitudeMeters * continentValueMovement;
+    // Abyssal deepening rides a smoothstep window over the continent field.
+    spatial += params.abyssalDepthMeters
+        * (1.5 / std::max(1.0e-3, params.abyssalMaskHigh - params.abyssalMaskLow)) * continentValueMovement;
+    // The mountain mask (and the range-cluster gate inside it) ride the same
+    // continent stream plus the cluster stream; the mountain height they gate
+    // pays the window-edge slopes.
+    const double clusterValueMovement = fbmStreamMovement(
+        fixedShapeFbmSchedule, params.rangeClusterWavelengthMeters, cutoff, radius, warpShear, params.probeMarginSlopeBound);
+    const double mountainEdgeSlope = 1.5 / std::max(1.0e-3, params.mountainMaskHigh - params.mountainMaskLow);
+    const double clusterEdgeSlope = 1.5 / std::max(1.0e-3, params.rangeClusterGateHigh - params.rangeClusterGateLow);
+    spatial += params.mountainAmplitudeMeters * mountainEdgeSlope * continentValueMovement;
+    spatial += params.mountainAmplitudeMeters * params.rangeClusterStrength * clusterEdgeSlope * clusterValueMovement;
+
+    // Classic mass-and-crest profile (erosion weight below one). The crest is
+    // pow(ridges, sharpness), whose slope carries the sharpness exponent.
+    const double classicShare = std::max(0.0, 1.0 - params.mountainErosionWeight);
+    if (classicShare > 0.0)
+    {
+        const double massMovement = fbmStreamMovement(
+            massFbmSchedule, params.derivedMountainMassWavelengthMeters, cutoff, radius, warpShear, params.probeMarginSlopeBound);
+        const double crestMovement = fbmStreamMovement(
+            params.mountainsFbm, params.mountainWavelengthMeters, cutoff, radius, warpShear, params.probeMarginSlopeBound);
+        spatial += classicShare * params.mountainAmplitudeMeters
+            * (params.mountainMassFraction * massMovement
+                + (1.0 - params.mountainMassFraction) * (1.0 + params.mountainSharpness) * crestMovement);
+    }
+
+    // Eroded-mountain spatial movement: the filter's profile span remap
+    // (mountainAmplitude / span) amplifies the gully-stripe slopes and the
+    // terrain-octave slopes; the stripe gradient bound is exact for the sine
+    // stripes (full circle rate per wavelength), and the 1.25 factor covers
+    // the stacked-mask tail (the same documented allowance the previous
+    // gradient formula carried; the octree's undecided-refine path catches
+    // residual disagreements).
     if (params.mountainErosionWeight > 0.0)
     {
-        const double metersPerUnit = std::max(1.0, params.mountainWavelengthMeters);
+        const double metersPerUnit = params.mountainErosionUnitMeters > 0.0
+            ? params.mountainErosionUnitMeters
+            : std::max(1.0, params.mountainWavelengthMeters);
         const double span = std::max(0.01, params.mountainErosionProfileHigh - params.mountainErosionProfileLow);
         double stripeSlope = 0.0;
         double strength = params.mountainErosionStrength * params.mountainErosionScale;
@@ -164,29 +284,138 @@ double bandLimitedReliefGradient(const PlanetGenerationParams &params, double lo
         for (std::uint32_t octave = 0; octave < params.mountainErosionOctaves; ++octave)
         {
             stripeSlope += strength / std::max(1.0, stripeWavelength)
-                * lowPassFade(lowPassCutoffMeters, stripeWavelength);
+                * lowPassFade(cutoff, stripeWavelength);
             strength *= params.mountainErosionGain;
             stripeWavelength /= params.mountainErosionLacunarity;
         }
-        const double massifWavelength =
-            metersPerUnit / std::max(0.25, params.mountainErosionTerrainFrequency);
-        const double massifSlope = params.mountainErosionTerrainAmplitude / massifWavelength
-            * lowPassFade(lowPassCutoffMeters, massifWavelength);
-        erosionGradient = params.mountainErosionWeight * params.mountainAmplitudeMeters / span
-            * (6.283185307179586 * stripeSlope + 2.0 * massifSlope) * 1.25;
+        double massifSlope = 0.0;
+        {
+            double amplitude = params.mountainErosionTerrainAmplitude;
+            double frequency = std::max(0.25, params.mountainErosionTerrainFrequency);
+            double wavelength = metersPerUnit / frequency;
+            for (std::uint32_t octave = 0; octave < params.mountainErosionTerrainOctaves; ++octave)
+            {
+                massifSlope += amplitude / std::max(1.0, wavelength)
+                    * lowPassFade(cutoff, wavelength);
+                amplitude *= params.mountainErosionTerrainGain;
+                frequency *= params.mountainErosionTerrainLacunarity;
+                wavelength = metersPerUnit / frequency;
+            }
+        }
+        spatial += params.mountainErosionWeight * params.mountainAmplitudeMeters / span
+            * (6.283185307179586 * stripeSlope + 2.0 * massifSlope) * 1.25 * radius;
     }
 
-    return 3.0 * gradient + erosionGradient;
-}
+    // Close-range streams (unwarped).
+    spatial += params.regionalAmplitudeMeters
+        * fbmStreamMovement(params.regionalFbm, params.regionalWavelengthMeters, cutoff, radius, 1.0, params.probeMarginSlopeBound);
+    spatial += params.hillAmplitudeMeters
+        * fbmStreamMovement(params.hillsFbm, params.hillWavelengthMeters, cutoff, radius, 1.0, params.probeMarginSlopeBound);
+    // Fluvial incision: the ridged transform doubles the plain stream's
+    // slope bound (the crease profile's kink carries twice the simplex
+    // gradient), and the pow sharpening keeps the exponent's factor inside
+    // the same doubling.
+    spatial += 2.0 * params.fluvialAmplitudeMeters
+        * fbmStreamMovement(params.fluvialFbm, params.fluvialWavelengthMeters, cutoff, radius, 1.0, params.probeMarginSlopeBound);
+    spatial += params.detailAmplitudeMeters
+        * fbmStreamMovement(params.detailFbm, params.detailWavelengthMeters, cutoff, radius, 1.0, params.probeMarginSlopeBound);
 
-double bandLimitedBoundedTerms(const PlanetGenerationParams &params, double lowPassCutoffMeters)
-{
-    // Overhang and strata displace the iso-surface by at most twice their
-    // amplitude; caves carve at most their depth. Each is faded by the band
-    // limit like every other term.
-    return 2.0 * params.overhangAmplitudeMeters * lowPassFade(lowPassCutoffMeters, params.overhangWavelengthMeters)
-         + 2.0 * params.strataAmplitudeMeters * lowPassFade(lowPassCutoffMeters, params.strataBandMeters)
-         + params.caveCarveMeters * lowPassFade(lowPassCutoffMeters, params.caveWormWavelengthMeters);
+    // ---- residuals on top of the smooth part ------------------------------------
+    double residual = 0.0;
+    // Smooth-stream cutoff residuals (the fade-gap reweighting of each fbm).
+    residual += params.continentAmplitudeMeters * continentValueResidual;
+    residual += params.regionalAmplitudeMeters
+        * fbmStreamCutoffResidual(params.regionalFbm, params.regionalWavelengthMeters, cutoff, finest);
+    residual += params.hillAmplitudeMeters
+        * fbmStreamCutoffResidual(params.hillsFbm, params.hillWavelengthMeters, cutoff, finest);
+    // Fluvial incision residual: the slope-gate weighting and the sharpened
+    // crease profile ride on top of the stream's own cutoff residual, so
+    // the channel stack's full amplitude bounds the whole gated composition
+    // (the same value-range convention the terrace quantizer's step bound
+    // uses: each endpoint deviates from the smooth field by at most the
+    // term's amplitude, doubled across the two endpoints).
+    residual += 2.0 * params.fluvialAmplitudeMeters;
+    residual += params.detailAmplitudeMeters
+        * fbmStreamCutoffResidual(params.detailFbm, params.detailWavelengthMeters, cutoff, finest);
+    // Mask-window edges riding the continent residual (the windows shift the
+    // gated heights by their edge slope times the field's residual).
+    residual += params.abyssalDepthMeters
+        * (1.5 / std::max(1.0e-3, params.abyssalMaskHigh - params.abyssalMaskLow)) * continentValueResidual;
+    residual += params.mountainAmplitudeMeters * mountainEdgeSlope * continentValueResidual;
+    // Classic-profile streams at partial erosion weight also shift between
+    // cutoffs; their residual is bounded by the same movement formula with
+    // the fade-gap weights (the stream residual covers it: the crest/mass
+    // streams share the continent-style schedule, bound by their amplitude).
+    residual += classicShare * params.mountainAmplitudeMeters
+        * (fbmStreamCutoffResidual(massFbmSchedule, params.derivedMountainMassWavelengthMeters, cutoff, finest)
+            + fbmStreamCutoffResidual(params.mountainsFbm, params.mountainWavelengthMeters, cutoff, finest));
+
+    // Erosion cutoff residual: the gully stripes and terrain octaves fade out
+    // between the two cutoffs and the profile-span remap amplifies their fade
+    // gaps; the output term itself is bounded by the full mountain amplitude,
+    // which caps the whole contribution.
+    if (params.mountainErosionWeight > 0.0)
+    {
+        const double metersPerUnit = params.mountainErosionUnitMeters > 0.0
+            ? params.mountainErosionUnitMeters
+            : std::max(1.0, params.mountainWavelengthMeters);
+        const double span = std::max(0.01, params.mountainErosionProfileHigh - params.mountainErosionProfileLow);
+        double stripeGap = 0.0;
+        double strength = params.mountainErosionStrength * params.mountainErosionScale;
+        double stripeWavelength = params.mountainErosionScale * params.mountainErosionCellScale * metersPerUnit;
+        for (std::uint32_t octave = 0; octave < params.mountainErosionOctaves; ++octave)
+        {
+            stripeGap += strength * std::abs(lowPassFade(finest, stripeWavelength) - lowPassFade(cutoff, stripeWavelength));
+            strength *= params.mountainErosionGain;
+            stripeWavelength /= params.mountainErosionLacunarity;
+        }
+        double terrainGap = 0.0;
+        {
+            double amplitude = params.mountainErosionTerrainAmplitude;
+            double frequency = std::max(0.25, params.mountainErosionTerrainFrequency);
+            double wavelength = metersPerUnit / frequency;
+            for (std::uint32_t octave = 0; octave < params.mountainErosionTerrainOctaves; ++octave)
+            {
+                terrainGap += amplitude
+                    * std::abs(lowPassFade(finest, wavelength) - lowPassFade(cutoff, wavelength));
+                amplitude *= params.mountainErosionTerrainGain;
+                frequency *= params.mountainErosionTerrainLacunarity;
+                wavelength = metersPerUnit / frequency;
+            }
+        }
+        residual += std::min(params.mountainAmplitudeMeters * params.mountainErosionWeight,
+            params.mountainErosionWeight * params.mountainAmplitudeMeters / span * (stripeGap + 0.5 * terrainGap));
+    }
+
+    // Terrace quantization: the quantized height differs from the unquantized
+    // one by at most one terrace step under the blend weight (both values sit
+    // inside the same step interval), and the probe compares quantized values
+    // across the node, so both endpoints carry their own deviation.
+    {
+        // The step the density field quantizes with (density.cpp's
+        // terraceStepMeters_: the relief range over the configured steps).
+        const double reliefRange
+            = params.continentAmplitudeMeters + params.mountainAmplitudeMeters + params.hillAmplitudeMeters;
+        const double terraceStep = std::max(1.0, reliefRange / std::max(1.0, params.terraceSteps));
+        // Blend weight bound: terrace strength, the province chemistry bias,
+        // and the mask/fade factors each bounded by their maxima.
+        const double terraceWeight = std::min(2.0,
+            params.terraceStrength * (1.0 + params.provinceTerraceBias));
+        residual += 2.0 * terraceWeight * terraceStep;
+    }
+
+    // Bounded 3D terms at their finest-cutoff fades (the fades only grow as
+    // the cutoff shrinks, so the finest cutoff dominates every cutoff the
+    // subtree can build with): twice the amplitude for the noise-driven
+    // displacements, the carve depth for the caves.
+    residual += 2.0 * params.overhangAmplitudeMeters * lowPassFade(finest, params.overhangWavelengthMeters);
+    residual += 2.0 * params.strataAmplitudeMeters * lowPassFade(finest, params.strataBandMeters);
+    if (params.cavesEnabled)
+    {
+        residual += params.caveCarveMeters * lowPassFade(finest, params.caveWormWavelengthMeters);
+    }
+
+    return spatial + residual;
 }
 
 } // namespace planet

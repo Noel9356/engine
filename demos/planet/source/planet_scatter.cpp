@@ -30,6 +30,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -251,13 +252,13 @@ inline float clamp01(float value)
     return std::clamp(value, 0.0f, 1.0f);
 }
 
-// Species tint for one planting site. The sprites are photographic cutouts
-// that already carry their species' own hue, so the tint SHIFTS hue instead of
-// repainting it: the site's ground color (wet sites cool-green, arid sites
-// warm-straw) steers 30% of the multiply while neutral 1.0 carries the rest,
-// scaled by the per-site variation. A full-saturation tint would wash the
-// photo out into a painted billboard (and its minified mean into a neon chip).
-// Grass tint: the photographic cards are khaki-neutral, so the multiply must
+// Species tint for one planting site. The sprites are cutouts that already
+// carry their species' own hue, so the tint SHIFTS hue instead of repainting
+// it: the site's ground color (wet sites cool-green, arid sites warm-straw)
+// steers 30% of the multiply while neutral 1.0 carries the rest, scaled by
+// the per-site variation. A full-saturation tint would wash the sprite out
+// into a painted billboard (and its minified mean into a neon chip).
+// Grass tint: the cards are khaki-neutral, so the multiply must
 // carry the site's season - greenness keyed to the BIOME (a grassland sward
 // is green even at moderate moisture; a savanna reads straw at the same
 // moisture), then shifted by the site's moisture around that base. A neutral
@@ -711,7 +712,7 @@ double PlanetScatterSystem::hashUnit(std::uint64_t hash, std::uint64_t lane)
 void PlanetScatterSystem::loadVegetationAtlases(const std::filesystem::path &assetDirectory)
 {
     // The sea-state sprites (foam, mist, contact shadows) stay procedural in
-    // every configuration; the foliage groups come from the photographic
+    // every configuration; the foliage groups come from the committed
     // atlases when they load and from the seed-generated fallback otherwise.
     buildSeaStateSprites();
     if (!rendererBound_ || renderCapability_ == nullptr || renderCapability_->createTextureFromFile == nullptr)
@@ -725,14 +726,31 @@ void PlanetScatterSystem::loadVegetationAtlases(const std::filesystem::path &ass
     const std::filesystem::path vegetationDirectory = assetDirectory / "vegetation";
     renderer::TextureHandle handles[3] = {renderer::invalidTexture, renderer::invalidTexture, renderer::invalidTexture};
     renderer::TextureHandle *slots[3] = {&treeTexture_, &bushTexture_, &grassTexture_};
-    const char *files[3] = {"tree_atlas.ktx2", "bush_atlas.ktx2", "grass_atlas.ktx2"};
+    // Preferred and fallback encodings per group: the KTX2 files carry
+    // the full mip chain (the billboard minification needs it); the
+    // linear-space PNG beside each is the same atlas single-level, so an
+    // environment whose KTX tooling could not re-encode the package still
+    // photographs the atlases instead of dropping to the procedural
+    // fallback.
+    const char *files[3][2] = {
+        {"tree_atlas.ktx2", "tree_atlas.png"},
+        {"bush_atlas.ktx2", "bush_atlas.png"},
+        {"grass_atlas.ktx2", "grass_atlas.png"},
+    };
     bool allLoaded = true;
     for (std::size_t index = 0; index < 3; ++index)
     {
-        const std::filesystem::path path = vegetationDirectory / files[index];
         renderer::RenderError error = renderer::RenderError::None;
-        handles[index] = renderCapability_->createTextureFromFile(renderCapability_->self, rendererHandle_,
-            path.string().c_str(), &error);
+        for (std::size_t encoding = 0; encoding < 2; ++encoding)
+        {
+            const std::filesystem::path path = vegetationDirectory / files[index][encoding];
+            handles[index] = renderCapability_->createTextureFromFile(renderCapability_->self, rendererHandle_,
+                path.string().c_str(), &error);
+            if (handles[index] != renderer::invalidTexture)
+            {
+                break;
+            }
+        }
         if (handles[index] == renderer::invalidTexture)
         {
             allLoaded = false;
@@ -768,7 +786,7 @@ renderer::TextureHandle PlanetScatterSystem::createSpriteAtlas(const std::vector
     std::uint32_t spriteSize)
 {
     // Replicates one sprite into the 2x2 tile grid every vegetation group
-    // addresses (the photographic atlases ship that layout; the fallback
+    // addresses (the committed atlases ship that layout; the fallback
     // keeps the same UV contract so the scatter code has one code path).
     const std::uint32_t atlasSize = spriteSize * 2u;
     std::vector<std::uint8_t> atlas(static_cast<std::size_t>(atlasSize) * atlasSize * 4u, 0u);
@@ -1339,6 +1357,16 @@ void PlanetScatterSystem::emitFoliageCard(std::vector<PlanetVertex> &vertices, s
     const PlacedCard &card, const glm::dvec3 &anchor, const FoliageEmitStyle &style) const
 {
     const double cardDistance = glm::length(card.base - anchor);
+    // Ring edge fade: the card's GEOMETRY shrinks through the family's outer
+    // band (see FoliageEmitStyle) so the ring's population thins into the
+    // terrain instead of stopping at a hard radius.
+    const double edgeFade = style.edgeFadeEndMeters > style.edgeFadeStartMeters
+        ? std::max(0.0, 1.0 - smoothStepLocal(style.edgeFadeStartMeters, style.edgeFadeEndMeters, cardDistance))
+        : 1.0;
+    if (edgeFade <= 0.02)
+    {
+        return; // fully shrunk into the terrain: nothing left to draw
+    }
     std::array<float, 3> color = card.speciesColor;
     if (style.groundFadeWeight > 0.0)
     {
@@ -1363,8 +1391,8 @@ void PlanetScatterSystem::emitFoliageCard(std::vector<PlanetVertex> &vertices, s
         }
     }
     const glm::dvec3 toEye = card.fixedRight ? card.right : (anchor - card.base);
-    pushBillboard(vertices, indices, card.base, card.up, toEye, card.halfWidth, card.height, color, anchor,
-        speciesUv(card.uvTile), card.mirrorU, card.rootDarken);
+    pushBillboard(vertices, indices, card.base, card.up, toEye, card.halfWidth * edgeFade, card.height * edgeFade,
+        color, anchor, speciesUv(card.uvTile), card.mirrorU, card.rootDarken);
 }
 
 void PlanetScatterSystem::rebuildShadowMesh(const glm::dvec3 &eyePlanetLocal)
@@ -1568,16 +1596,22 @@ void PlanetScatterSystem::bakeShadowRibbon(const glm::dvec3 &groundPoint, const 
     {
         return; // sun at zenith: the element covers its own shadow footprint
     }
-    // Shadow length ~ height / tan(elevation), clamped to the reach even a
-    // sunset shadow keeps readable through the soft falloff. The clamp sits
-    // just past the low-sun band's own cotangent (cot 17 deg = 3.3), so a
-    // golden-hour shadow stretches to its true length instead of bunched
-    // under the element - the sun's direction is the cue the frame reads
-    // first, and a stunted shadow points nowhere. The ribbon spans from half
-    // a footprint BEHIND the trunk to the stretched toe, so the shaded patch
-    // always touches the element that casts it.
+    // Shadow length ~ height / tan(elevation), clamped to a reach a mid-
+    // distance billboard world keeps readable. The true sunset cotangent
+    // (3.3 at 17 degrees) drags a 10 m savanna tree's ribbon 33 m across
+    // open ground - at mid distance the caster itself photographs a dozen
+    // pixels tall while its streak reads tens of pixels long, and the eye
+    // (which never saw the caster's own scale cue) matches the streak to
+    // nothing and reads a painted smear instead of a shadow. The clamp
+    // keeps the ribbon within 1.8x the element's height: still clearly
+    // directional (it points away from the sun like every other cue in
+    // the frame), proportionate to the caster the eye can see, and short
+    // enough that the drape's own soft falloff carries it into the ground.
+    // The ribbon spans from half a footprint BEHIND the trunk to the
+    // stretched toe, so the shaded patch always touches the element that
+    // casts it.
     const double stretchMeters = std::clamp(heightMeters * horizontal / std::max(0.12, sunUp),
-        0.0, 3.4 * heightMeters);
+        0.0, 1.8 * heightMeters);
     const double baseExtent = std::max(sizeMeters * 0.45, 0.5);
     const glm::dvec3 shadowDir = -(sunHorizontal / horizontal);
     const double halfWidth = sizeMeters;
@@ -1734,6 +1768,11 @@ void PlanetScatterSystem::rebuildTrees(const glm::dvec3 &eyePlanetLocal, const g
     }
     style.hazeScaleMeters = std::max(1.0, params_.aerialPerspectiveScaleMeters);
     style.hazeAsymptote = std::clamp(params_.aerialPerspectiveAsymptote, 0.0, 1.0);
+    // Ring edge fade (see FoliageEmitStyle): the stand thins into the
+    // terrain over the last stretch of the tree ring instead of stopping at
+    // a hard radius.
+    style.edgeFadeStartMeters = treeRadius * 0.80;
+    style.edgeFadeEndMeters   = treeRadius;
 
     PlacementCache &cache = familyCache_[static_cast<std::size_t>(Family::Trees)];
     PlacementCache next;
@@ -2079,6 +2118,8 @@ void PlanetScatterSystem::rebuildBushes(const glm::dvec3 &eyePlanetLocal, const 
     }
     style.hazeScaleMeters = std::max(1.0, params_.aerialPerspectiveScaleMeters);
     style.hazeAsymptote = std::clamp(params_.aerialPerspectiveAsymptote, 0.0, 1.0);
+    style.edgeFadeStartMeters = bushRadius * 0.80;
+    style.edgeFadeEndMeters   = bushRadius;
 
     PlacementCache &cache = familyCache_[static_cast<std::size_t>(Family::Bushes)];
     PlacementCache next;
@@ -2249,7 +2290,11 @@ void PlanetScatterSystem::rebuildGrass(const glm::dvec3 &eyePlanetLocal)
 
     // Grass emit styling: no ground fade and no aerial haze - the sward is a
     // near-field system, and its color story is the site's own sward tint.
+    // The sward edge fades over the last stretch of its radius so the far
+    // ring thins into bare ground instead of stopping at a hard radius.
     FoliageEmitStyle style;
+    style.edgeFadeStartMeters = grassRadius * 0.85;
+    style.edgeFadeEndMeters   = grassRadius;
 
     PlacementCache &cache = familyCache_[static_cast<std::size_t>(Family::Grass)];
     PlacementCache next;
@@ -2388,7 +2433,6 @@ void PlanetScatterSystem::rebuildGrass(const glm::dvec3 &eyePlanetLocal)
                     params_.derivedVoxelMeters)));
             const std::array<float, 3> shadedColor{color[0] * grassCloudShade,
                 color[1] * grassCloudShade, color[2] * grassCloudShade};
-            const glm::dvec3 shadowGround = direction * (radius - 0.30 * height);
             PlacedCard cardA;
             PlacedCard cardB;
             for (PlacedCard *card : {&cardA, &cardB})
@@ -2692,8 +2736,8 @@ void PlanetScatterSystem::rebuildRocks(const glm::dvec3 &eyePlanetLocal)
     (void)eyeDirection;
     std::vector<PlanetVertex> vertices;
     std::vector<std::uint32_t> indices;
-    vertices.reserve(2048);
-    indices.reserve(2048);
+    vertices.reserve(16384);
+    indices.reserve(24576);
     rockShadowRibbons_.clear();
     std::uint32_t rockCount = 0;
     constexpr std::uint32_t kMaxRocks = 160;
@@ -2731,39 +2775,110 @@ void PlanetScatterSystem::rebuildRocks(const glm::dvec3 &eyePlanetLocal)
             {
                 return;
             }
-            // Low-poly displaced octahedron: eight faces with flat facets,
-            // radially displaced so no two rocks share a silhouette, sunk a
-            // third into the ground.
+            // Displaced icosphere boulder: a once-subdivided icosahedron
+            // (80 triangular facets) with hash-displaced vertices, an
+            // anisotropic bedding scale and per-facet tonal variation, sunk
+            // a third into the ground. Real boulders read as fractured,
+            // stratified rock with irregular silhouettes; a platonic solid
+            // with untouched facets reads as a cut gemstone.
             const double rockSize = 0.5 + hashUnit(hash, 4) * 2.6;
             const double sink = rockSize * 0.34;
             const glm::dvec3 center = direction * (radius - sink);
             glm::dvec3 up = direction;
             glm::dvec3 axis = east;
             glm::dvec3 bit = north;
-            // Octahedron corners in the local tangent frame.
-            const glm::dvec3 cornerDirs[6] = {up, -up, axis, -axis, bit, -bit};
-            glm::dvec3 corners[6];
-            for (std::uint32_t corner = 0; corner < 6; ++corner)
+            // Anisotropic scale: real clasts run longer along their bedding
+            // and flatter across it, so no two rocks share a silhouette or
+            // a facet alignment.
+            const double bedding = 0.78 + 0.85 * hashUnit(hash, 6);
+            const double flatten = 0.52 + 0.38 * hashUnit(hash, 7);
+            const glm::dvec3 scaleAxisA = glm::normalize(axis + bit * (hashUnit(hash, 8) - 0.5));
+            const glm::dvec3 scaleAxisB = glm::normalize(cross(up, scaleAxisA));
+            const auto scaleCorner = [&](glm::dvec3 local) -> glm::dvec3
+            {
+                return center
+                    + scaleAxisA * (local.x * rockSize * bedding)
+                    + up * (local.y * rockSize * flatten)
+                    + scaleAxisB * (local.z * rockSize);
+            };
+            // Icosahedron base (golden-ratio lattice), subdivided once.
+            constexpr double kGolden = 1.6180339887498948;
+            const glm::dvec3 icoBase[12] = {
+                glm::dvec3{-1.0, kGolden, 0.0}, glm::dvec3{1.0, kGolden, 0.0},
+                glm::dvec3{-1.0, -kGolden, 0.0}, glm::dvec3{1.0, -kGolden, 0.0},
+                glm::dvec3{0.0, -1.0, kGolden}, glm::dvec3{0.0, 1.0, kGolden},
+                glm::dvec3{0.0, -1.0, -kGolden}, glm::dvec3{0.0, 1.0, -kGolden},
+                glm::dvec3{kGolden, 0.0, -1.0}, glm::dvec3{kGolden, 0.0, 1.0},
+                glm::dvec3{-kGolden, 0.0, -1.0}, glm::dvec3{-kGolden, 0.0, 1.0},
+            };
+            const std::uint32_t icoFaces[20][3] = {
+                {0, 11, 5}, {0, 5, 1}, {0, 1, 7}, {0, 7, 10}, {0, 10, 11},
+                {1, 5, 9}, {5, 11, 4}, {11, 10, 2}, {10, 7, 6}, {7, 1, 8},
+                {3, 9, 4}, {3, 4, 2}, {3, 2, 6}, {3, 6, 8}, {3, 8, 9},
+                {4, 9, 5}, {2, 4, 11}, {6, 2, 10}, {8, 6, 7}, {9, 8, 1},
+            };
+            // Displaced vertex list: the 12 lattice corners and the 30 edge
+            // midpoints each carry their own radial displacement, so the
+            // facets tilt irregularly (an undisplaced subdivision still
+            // photographs as a sphere).
+            glm::dvec3 corners[42];
+            std::uint32_t cornerCount = 0;
+            std::map<std::uint64_t, std::uint32_t> midpointForEdge;
+            const auto cornerIndex = [&](std::uint32_t a, std::uint32_t b) -> std::uint32_t
+            {
+                const std::uint64_t key = static_cast<std::uint64_t>(std::min(a, b)) << 32
+                    | static_cast<std::uint64_t>(std::max(a, b));
+                const auto found = midpointForEdge.find(key);
+                if (found != midpointForEdge.end())
+                {
+                    return found->second;
+                }
+                const glm::dvec3 mid = glm::normalize(icoBase[a] + icoBase[b]);
+                const double displacement = 0.74 + 0.5 * hashUnit(hash, 10 + cornerCount);
+                corners[cornerCount] = mid * displacement;
+                midpointForEdge.emplace(key, cornerCount);
+                return cornerCount++;
+            };
+            for (std::uint32_t corner = 0; corner < 12; ++corner)
             {
                 const double displacement = 0.72 + 0.5 * hashUnit(hash, 10 + corner);
-                corners[corner] = center + cornerDirs[corner] * (rockSize * displacement);
+                corners[cornerCount++] = glm::normalize(icoBase[corner]) * displacement;
             }
-            // The eight faces of the octahedron (corner index triplets),
-            // wound double-sided-safe; rock material declares doubleSided.
-            const std::uint32_t faces[8][3] = {
-                {0, 2, 4}, {0, 4, 3}, {0, 3, 5}, {0, 5, 2},
-                {1, 4, 2}, {1, 3, 4}, {1, 5, 3}, {1, 2, 5},
+            // The 80 subdivided facets: each base face splits into four.
+            struct Facet
+            {
+                std::uint32_t a, b, c;
             };
+            std::vector<Facet> facets;
+            facets.reserve(80);
+            for (const auto &face : icoFaces)
+            {
+                const std::uint32_t v0 = face[0];
+                const std::uint32_t v1 = face[1];
+                const std::uint32_t v2 = face[2];
+                const std::uint32_t m01 = cornerIndex(v0, v1);
+                const std::uint32_t m12 = cornerIndex(v1, v2);
+                const std::uint32_t m20 = cornerIndex(v2, v0);
+                facets.push_back(Facet{v0, m01, m20});
+                facets.push_back(Facet{m01, v1, m12});
+                facets.push_back(Facet{m20, m12, v2});
+                facets.push_back(Facet{m01, m12, m20});
+            }
             const float grey = 0.52f + 0.28f * static_cast<float>(hashUnit(hash, 5));
             std::array<float, 3> color = {clamp01(static_cast<float>(sample.color[0]) * 0.55f + grey * 0.45f),
                 clamp01(static_cast<float>(sample.color[1]) * 0.55f + grey * 0.45f),
                 clamp01(static_cast<float>(sample.color[2]) * 0.55f + grey * 0.45f)};
-            for (const auto &face : faces)
+            for (std::size_t facet = 0; facet < facets.size(); ++facet)
             {
-                const glm::dvec3 a = corners[face[0]];
-                const glm::dvec3 b = corners[face[1]];
-                const glm::dvec3 c = corners[face[2]];
+                const glm::dvec3 a = scaleCorner(corners[facets[facet].a]);
+                const glm::dvec3 b = scaleCorner(corners[facets[facet].b]);
+                const glm::dvec3 c = scaleCorner(corners[facets[facet].c]);
                 const glm::dvec3 faceNormal = glm::normalize(glm::cross(b - a, c - a));
+                // Per-facet tonal variation: weathered faces alternate
+                // brighter and darker the way fractured lichen-spotted rock
+                // does, so a boulder reads as faceted instead of one flat
+                // painted shell.
+                const float facetTone = 1.0f + 0.18f * static_cast<float>(hashUnit(hash, 30 + facet) - 0.5);
                 const std::uint32_t base = static_cast<std::uint32_t>(vertices.size());
                 for (std::uint32_t corner = 0; corner < 3; ++corner)
                 {
@@ -2776,9 +2891,9 @@ void PlanetScatterSystem::rebuildRocks(const glm::dvec3 &eyePlanetLocal)
                     vertex.normal[0] = static_cast<float>(faceNormal.x);
                     vertex.normal[1] = static_cast<float>(faceNormal.y);
                     vertex.normal[2] = static_cast<float>(faceNormal.z);
-                    vertex.color[0] = color[0];
-                    vertex.color[1] = color[1];
-                    vertex.color[2] = color[2];
+                    vertex.color[0] = clamp01(color[0] * facetTone);
+                    vertex.color[1] = clamp01(color[1] * facetTone);
+                    vertex.color[2] = clamp01(color[2] * facetTone);
                     vertex.uv[0] = 0.0f;
                     vertex.uv[1] = 0.0f;
                     vertices.push_back(vertex);
@@ -3023,6 +3138,21 @@ void PlanetScatterSystem::scatterSurf(const glm::dvec3 &eyePlanetLocal, const gl
             }
         }
         const double crossing = 0.5 * (lo + hi);
+        // Breakers need a shore that pitches: surf forms where the beach
+        // climbs a few percent per meter, and a wading-depth flooded plain
+        // (land a hand's breadth above the sea over kilometers) crosses the
+        // waterline with no slope at all - a slope-free crossing gets no
+        // surf, or the strip quads tile the whole flat as white rectangles
+        // that read as broken geometry. The march already probes the surface
+        // radius; the gap readings a stride either side of the crossing
+        // measure the shore's own grade.
+        const double gradeStride = 12.0;
+        const double grade = std::abs(shoreGap(crossing + gradeStride) - shoreGap(crossing - gradeStride))
+            / (2.0 * gradeStride);
+        if (grade < 0.01)
+        {
+            continue; // flat waterline: calm sheet, no breaker, no swash
+        }
         const glm::dvec3 shoreDirection = glm::normalize(eyePlanetLocal + walk * crossing);
         // Shore tangent: horizontal and perpendicular to the radial walk.
         glm::dvec3 shoreTangent = glm::cross(shoreDirection, walk);
@@ -3041,7 +3171,10 @@ void PlanetScatterSystem::scatterSurf(const glm::dvec3 &eyePlanetLocal, const gl
             const glm::dvec3 center = shoreDirection * (seaRadius + radialOffset + lift);
             QuadPush quad;
             quad.normal = up;
-            const float bright = 0.92f;
+            // Breaker brightness: surf is spray catching light, a translucent
+            // bright streak over the water - a near-opaque flat white fill
+            // reads as a pasted rectangle of missing geometry, not foam.
+            const float bright = 0.78f;
             for (std::uint32_t corner = 0; corner < 4; ++corner)
             {
                 quad.color[corner][0] = bright;
@@ -3095,7 +3228,7 @@ void PlanetScatterSystem::scatterSurf(const glm::dvec3 &eyePlanetLocal, const gl
     }
 
     surfMesh_.anchorPlanetLocal = transientAnchor_;
-    uploadMesh(surfMesh_, vertices, indices, false, true, true, static_cast<float>(0.55 + 0.30 * strength));
+    uploadMesh(surfMesh_, vertices, indices, false, true, true, static_cast<float>(0.35 + 0.25 * strength));
     surfMesh_.material.baseColorTexture = foamTexture_;
 }
 

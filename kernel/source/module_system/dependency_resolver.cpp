@@ -67,6 +67,11 @@ DependencyResolver::ResolutionResult DependencyResolver::resolve() const
 
     // Exact name match first; otherwise any provided dotted capability whose
     // family satisfies the requirement ("renderer" <- "renderer.vulkan").
+    // Candidates are deduplicated keeping first-seen order: one participant may
+    // provide several capabilities of the same family (e.g. "renderer.vulkan"
+    // and "renderer.gl"), and the family scan would otherwise report that
+    // single participant twice, turning an unambiguous requirement into a
+    // spurious ambiguity.
     const auto candidateProviders = [&capabilityProviders](const std::string &requirement)
     {
         std::vector<ManifestIndex> candidates;
@@ -80,7 +85,13 @@ DependencyResolver::ResolutionResult DependencyResolver::resolve() const
         {
             if (capabilityRequirementSatisfiedBy(requirement, entry.first))
             {
-                candidates.insert(candidates.end(), entry.second.begin(), entry.second.end());
+                for (const ManifestIndex providerIndex : entry.second)
+                {
+                    if (std::find(candidates.begin(), candidates.end(), providerIndex) == candidates.end())
+                    {
+                        candidates.push_back(providerIndex);
+                    }
+                }
             }
         }
         return candidates;

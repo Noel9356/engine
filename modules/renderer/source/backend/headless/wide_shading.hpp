@@ -37,6 +37,8 @@
 #include "mottle_noise.hpp"
 #include "quad_shading.hpp"
 #include "sun_shadows.hpp"
+// shading_constants.hpp arrives through quad_shading.hpp / sun_shadows.hpp;
+// the named constants below reference it directly.
 
 #include <algorithm>
 #include <cmath>
@@ -109,10 +111,13 @@ ENGINE_RASTERIZER_INLINE __m512 sunShadowVisibilityWide(const sunshadows::SunSha
         _mm512_mul_ps(nrmZ, sunDirZ));
     const __mmask16 facing = _mm512_cmp_ps_mask(nDotLfull, _mm512_setzero_ps(), _CMP_GT_OQ);
 
-    // offsetScale = (1.5 * texelWorldSize) / max(nDotL, 0.35): the scalar
-    // denominator clamp keeps grazing normals from inflating the offset.
+    // offsetScale = min(1.5 / max(nDotL, 0.35), 2.5) * texelWorldSize: the
+    // scalar path's 2.5-texel cap keeps a grazing sun from sliding the
+    // lookup sideways whole texel-hops at a time (peter-panned contact
+    // shadows); the wide lanes compute the same capped value.
     const __m512 clampedNDotL = _mm512_max_ps(nDotLfull, _mm512_set1_ps(0.35f));
-    const __m512 offsetScale = _mm512_div_ps(_mm512_set1_ps(1.5f * map.texelWorldSize), clampedNDotL);
+    const __m512 rawScale = _mm512_div_ps(_mm512_set1_ps(1.5f * map.texelWorldSize), clampedNDotL);
+    const __m512 offsetScale = _mm512_min_ps(rawScale, _mm512_set1_ps(2.5f * map.texelWorldSize));
     const __m512 offX = _mm512_mul_ps(nrmX, offsetScale);
     const __m512 offY = _mm512_mul_ps(nrmY, offsetScale);
     const __m512 offZ = _mm512_mul_ps(nrmZ, offsetScale);
@@ -154,13 +159,14 @@ ENGINE_RASTERIZER_INLINE __m512 sunShadowVisibilityWide(const sunshadows::SunSha
     const __m512 depth = _mm512_mask_mov_ps(one, insideMap, depthFull);
     const __m512 nDotL = _mm512_mask_mov_ps(one, insideMap, nDotLfull);
 
-    // slope = sqrt(max(0, 1 - nDotL^2)); bias = ((2 + 3*slope) * texel) /
+    // slope = sqrt(max(0, 1 - nDotL^2)); bias = ((1 + 2*slope) * texel) /
     // extent (the scalar division order, kept so rounding matches); refDepth
-    // per lane.
+    // per lane. The scalar path's retuned pair - the small bias keeps the
+    // contact shadow's base lit where a big one erases it.
     const __m512 nDotLSquared = _mm512_mul_ps(nDotL, nDotL);
     const __m512 slope = _mm512_sqrt_ps(_mm512_max_ps(_mm512_sub_ps(one, nDotLSquared), _mm512_setzero_ps()));
     const __m512 bias = _mm512_div_ps(
-        _mm512_mul_ps(_mm512_add_ps(_mm512_set1_ps(2.0f), _mm512_mul_ps(_mm512_set1_ps(3.0f), slope)),
+        _mm512_mul_ps(_mm512_add_ps(_mm512_set1_ps(1.0f), _mm512_mul_ps(_mm512_set1_ps(2.0f), slope)),
             _mm512_set1_ps(map.texelWorldSize)),
         _mm512_set1_ps(map.depthExtent));
     const __m512 refDepth = _mm512_sub_ps(depth, bias);
@@ -209,7 +215,16 @@ ENGINE_RASTERIZER_INLINE __m512 sunShadowVisibilityWide(const sunshadows::SunSha
         // clamp((stored - refDepth) * invRamp + 0.5, 0, 1)
         const __m512 ramp = _mm512_add_ps(_mm512_mul_ps(_mm512_sub_ps(stored, refDepth), invRamp),
             _mm512_set1_ps(0.5f));
-        const __m512 lit = _mm512_min_ps(_mm512_max_ps(ramp, zero), one);
+        __m512 lit = _mm512_min_ps(_mm512_max_ps(ramp, zero), one);
+        if (map.hasAttenuation)
+        {
+            // An attenuating caster owning the cell passes its transmittance
+            // through instead of blocking (the scalar tapLit's twin): the
+            // gathered fraction rides the depth ramp's soft edge.
+            const __m512 attenuation = _mm512_i32gather_ps(safeIndex, map.attenuation.data(), 4);
+            lit = _mm512_add_ps(attenuation,
+                _mm512_mul_ps(_mm512_sub_ps(one, attenuation), lit));
+        }
         return _mm512_mask_mov_ps(one, tapInside, lit);
     };
     // Raw stored depth (the blocker search's gather; out-of-bounds taps read
@@ -239,12 +254,8 @@ ENGINE_RASTERIZER_INLINE __m512 sunShadowVisibilityWide(const sunshadows::SunSha
         // gathers they steer), the blocker pass averages the occluder
         // depth over four taps in shadow, and the disk radius grows with
         // the occluder distance before the twelve-tap filter runs.
-        static constexpr float kPoissonX[12] = {-0.326f, -0.406f, -0.794f, 0.212f, 0.713f, -0.078f,
-            0.484f, -0.156f, -0.601f, 0.970f, 0.532f, -0.473f};
-        static constexpr float kPoissonY[12] = {-0.588f, 0.234f, 0.187f, 0.740f, -0.366f, -0.646f,
-            0.344f, 0.916f, 0.425f, 0.006f, -0.711f, 0.047f};
-        static constexpr float kBlockerX[4] = {-0.408f, 0.408f, -0.245f, 0.573f};
-        static constexpr float kBlockerY[4] = {0.408f, -0.408f, 0.522f, -0.139f};
+        // The taps and blocker offsets come from shading_constants.hpp (the
+        // scalar sampler's own disk; see sun_shadows.hpp).
         alignas(64) float laneX[16];
         alignas(64) float laneY[16];
         alignas(64) float laneZ[16];
@@ -271,15 +282,19 @@ ENGINE_RASTERIZER_INLINE __m512 sunShadowVisibilityWide(const sunshadows::SunSha
         }
         const __m512 cosA = _mm512_load_ps(cosLane);
         const __m512 sinA = _mm512_load_ps(sinLane);
-        const __m512 tapPhase = _mm512_load_ps(tapPhaseLane);
         // Blocker pass: four taps at the base radius; lanes in shadow
         // accumulate their stored depth (in shadow = stored < refDepth).
-        const auto blockerOffset = [&](std::uint32_t tap) -> std::pair<__m512, __m512>
+        struct BlockerOffset
         {
-            const __m512 rx = _mm512_sub_ps(_mm512_mul_ps(cosA, _mm512_set1_ps(kBlockerX[tap])),
-                _mm512_mul_ps(sinA, _mm512_set1_ps(kBlockerY[tap])));
-            const __m512 ry = _mm512_add_ps(_mm512_mul_ps(sinA, _mm512_set1_ps(kBlockerX[tap])),
-                _mm512_mul_ps(cosA, _mm512_set1_ps(kBlockerY[tap])));
+            __m512 u;
+            __m512 v;
+        };
+        const auto blockerOffset = [&](std::uint32_t tap) -> BlockerOffset
+        {
+            const __m512 rx = _mm512_sub_ps(_mm512_mul_ps(cosA, _mm512_set1_ps(shading::blockerDiskX[tap])),
+                _mm512_mul_ps(sinA, _mm512_set1_ps(shading::blockerDiskY[tap])));
+            const __m512 ry = _mm512_add_ps(_mm512_mul_ps(sinA, _mm512_set1_ps(shading::blockerDiskX[tap])),
+                _mm512_mul_ps(cosA, _mm512_set1_ps(shading::blockerDiskY[tap])));
             return {_mm512_fmadd_ps(rx, baseRadius, sampleU), _mm512_fmadd_ps(ry, baseRadius, sampleV)};
         };
         __m512 blockerSum = _mm512_setzero_ps();
@@ -306,16 +321,16 @@ ENGINE_RASTERIZER_INLINE __m512 sunShadowVisibilityWide(const sunshadows::SunSha
         sum = _mm512_setzero_ps();
         for (std::uint32_t tap = 0; tap < 12; ++tap)
         {
-            const __m512 px = _mm512_sub_ps(_mm512_mul_ps(cosA, _mm512_set1_ps(kPoissonX[tap])),
-                _mm512_mul_ps(sinA, _mm512_set1_ps(kPoissonY[tap])));
-            const __m512 py = _mm512_add_ps(_mm512_mul_ps(sinA, _mm512_set1_ps(kPoissonX[tap])),
-                _mm512_mul_ps(cosA, _mm512_set1_ps(kPoissonY[tap])));
+            const __m512 px = _mm512_sub_ps(_mm512_mul_ps(cosA, _mm512_set1_ps(shading::poissonDiskX[tap])),
+                _mm512_mul_ps(sinA, _mm512_set1_ps(shading::poissonDiskY[tap])));
+            const __m512 py = _mm512_add_ps(_mm512_mul_ps(sinA, _mm512_set1_ps(shading::poissonDiskX[tap])),
+                _mm512_mul_ps(cosA, _mm512_set1_ps(shading::poissonDiskY[tap])));
             // Per-tap radius jitter (the scalar twin): fract-hash chain,
             // one multiply-add per lane per tap (a vector sin does not exist
             // here and sixteen scalar sins per tap would outcost the depth
             // gathers the jitter steers).
             alignas(64) float jitterLane[16];
-            const float        tapShift = static_cast<float>(tap) * 0.61803398875f;
+            const float        tapShift = static_cast<float>(tap) * shading::goldenRatio;
             for (std::uint32_t lane = 0; lane < 16; ++lane)
             {
                 const float tapHash = tapPhaseLane[lane] * 7.61f + tapShift;
@@ -326,6 +341,166 @@ ENGINE_RASTERIZER_INLINE __m512 sunShadowVisibilityWide(const sunshadows::SunSha
                 _mm512_fmadd_ps(py, jitteredRadius, sampleV)));
         }
         sum = _mm512_mul_ps(sum, _mm512_set1_ps(1.0f / 12.0f));
+    }
+    return _mm512_mask_mov_ps(one, insideMap, sum);
+}
+
+// Ports sunshadows::skyShadowVisibilityFiltered over sixteen (position,
+// normal) pairs at once: the sky map's deliberately cheaper six-tap rotated
+// hexagonal filter (no blocker search, no tap jitter, a fixed one-and-a-half
+// times radius) - the wide twin that keeps the AVX-512 path's sky-visibility
+// answer lane-for-lane the scalar/4-wide samplers' (the sun filter standing
+// in for it let the ambient's contact band silently change width with the
+// CPU's vector width).
+ENGINE_RASTERIZER_INLINE __m512 skyShadowVisibilityFilteredWide(const sunshadows::SunShadowMap &map, __m512 posX,
+    __m512 posY, __m512 posZ, __m512 nrmX, __m512 nrmY, __m512 nrmZ, float filterRadiusTexels)
+{
+    const __m512 one = _mm512_set1_ps(1.0f);
+    if (!map.valid || map.resolution < 8u)
+    {
+        return one;
+    }
+    const __m512 sunDirX = _mm512_set1_ps(map.sunDirection.x);
+    const __m512 sunDirY = _mm512_set1_ps(map.sunDirection.y);
+    const __m512 sunDirZ = _mm512_set1_ps(map.sunDirection.z);
+    const __m512 nDotLfull = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(nrmX, sunDirX), _mm512_mul_ps(nrmY, sunDirY)),
+        _mm512_mul_ps(nrmZ, sunDirZ));
+    const __mmask16 facing = _mm512_cmp_ps_mask(nDotLfull, _mm512_setzero_ps(), _CMP_GT_OQ);
+
+    const __m512 clampedNDotL = _mm512_max_ps(nDotLfull, _mm512_set1_ps(0.35f));
+    const __m512 rawScale = _mm512_div_ps(_mm512_set1_ps(1.5f * map.texelWorldSize), clampedNDotL);
+    const __m512 offsetScale = _mm512_min_ps(rawScale, _mm512_set1_ps(2.5f * map.texelWorldSize));
+    const __m512 deltaX = _mm512_sub_ps(_mm512_add_ps(posX, _mm512_mul_ps(nrmX, offsetScale)),
+        _mm512_set1_ps(map.origin.x));
+    const __m512 deltaY = _mm512_sub_ps(_mm512_add_ps(posY, _mm512_mul_ps(nrmY, offsetScale)),
+        _mm512_set1_ps(map.origin.y));
+    const __m512 deltaZ = _mm512_sub_ps(_mm512_add_ps(posZ, _mm512_mul_ps(nrmZ, offsetScale)),
+        _mm512_set1_ps(map.origin.z));
+    const __m512 dotRight = _mm512_add_ps(
+        _mm512_add_ps(_mm512_mul_ps(deltaX, _mm512_set1_ps(map.right.x)),
+            _mm512_mul_ps(deltaY, _mm512_set1_ps(map.right.y))),
+        _mm512_mul_ps(deltaZ, _mm512_set1_ps(map.right.z)));
+    const __m512 uFull = _mm512_mul_ps(
+        _mm512_add_ps(_mm512_div_ps(dotRight, _mm512_set1_ps(map.halfWidth)), one), _mm512_set1_ps(0.5f));
+    const __m512 dotUp = _mm512_add_ps(
+        _mm512_add_ps(_mm512_mul_ps(deltaX, _mm512_set1_ps(map.up.x)), _mm512_mul_ps(deltaY, _mm512_set1_ps(map.up.y))),
+        _mm512_mul_ps(deltaZ, _mm512_set1_ps(map.up.z)));
+    const __m512 vFull = _mm512_mul_ps(
+        _mm512_add_ps(_mm512_div_ps(dotUp, _mm512_set1_ps(map.halfHeight)), one), _mm512_set1_ps(0.5f));
+    const __m512 dotForward = _mm512_add_ps(
+        _mm512_add_ps(_mm512_mul_ps(deltaX, _mm512_set1_ps(map.forward.x)),
+            _mm512_mul_ps(deltaY, _mm512_set1_ps(map.forward.y))),
+        _mm512_mul_ps(deltaZ, _mm512_set1_ps(map.forward.z)));
+    const __m512 depthFull = _mm512_div_ps(
+        _mm512_sub_ps(dotForward, _mm512_set1_ps(map.minDepth)), _mm512_set1_ps(map.depthExtent));
+
+    const __mmask16 insideMap = facing & _mm512_cmp_ps_mask(uFull, _mm512_setzero_ps(), _CMP_GT_OQ)
+        & _mm512_cmp_ps_mask(vFull, _mm512_setzero_ps(), _CMP_GT_OQ) & _mm512_cmp_ps_mask(uFull, one, _CMP_LT_OQ)
+        & _mm512_cmp_ps_mask(vFull, one, _CMP_LT_OQ) & _mm512_cmp_ps_mask(depthFull, _mm512_setzero_ps(), _CMP_GT_OQ)
+        & _mm512_cmp_ps_mask(depthFull, one, _CMP_LT_OQ);
+    if (_mm512_kortestz(insideMap, insideMap))
+    {
+        return one;
+    }
+
+    const __m512 u = _mm512_mask_mov_ps(one, insideMap, uFull);
+    const __m512 v = _mm512_mask_mov_ps(one, insideMap, vFull);
+    const __m512 depth = _mm512_mask_mov_ps(one, insideMap, depthFull);
+    const __m512 nDotL = _mm512_mask_mov_ps(one, insideMap, nDotLfull);
+
+    const __m512 nDotLSquared = _mm512_mul_ps(nDotL, nDotL);
+    const __m512 slope = _mm512_sqrt_ps(_mm512_max_ps(_mm512_sub_ps(one, nDotLSquared), _mm512_setzero_ps()));
+    const __m512 bias = _mm512_div_ps(
+        _mm512_mul_ps(_mm512_add_ps(_mm512_set1_ps(1.0f), _mm512_mul_ps(_mm512_set1_ps(2.0f), slope)),
+            _mm512_set1_ps(map.texelWorldSize)),
+        _mm512_set1_ps(map.depthExtent));
+    const __m512 refDepth = _mm512_sub_ps(depth, bias);
+
+    const __m512 mapSize = _mm512_set1_ps(static_cast<float>(map.resolution));
+    const float compareRampScalar = 1.5f * map.texelWorldSize / map.depthExtent;
+    const __m512 invRamp = compareRampScalar > 1.0e-9f ? _mm512_set1_ps(1.0f / compareRampScalar)
+                                                       : _mm512_setzero_ps();
+    const __m512 sampleU = _mm512_sub_ps(_mm512_mul_ps(u, mapSize), _mm512_set1_ps(0.5f));
+    const __m512 sampleV = _mm512_sub_ps(_mm512_mul_ps(v, mapSize), _mm512_set1_ps(0.5f));
+
+    // tapLit(tapX, tapY): integer truncation, per-tap bounds, one gather,
+    // the ramp clamp - out-of-bounds taps read as lit, the scalar sampler's
+    // rule. The gather index stays clamped into the array (see the sun
+    // filter's twin for the int32-overflow guard this mirrors).
+    const auto tapLitWide = [&](__m512 tapX, __m512 tapY) -> __m512
+    {
+        const __m512 zero = _mm512_setzero_ps();
+        const __m512i columnI = _mm512_cvttps_epi32(tapX);
+        const __m512i rowI = _mm512_cvttps_epi32(tapY);
+        const __mmask16 tapInside = _mm512_cmp_ps_mask(_mm512_cvtepi32_ps(columnI), zero, _CMP_GE_OQ)
+            & _mm512_cmp_ps_mask(_mm512_cvtepi32_ps(rowI), zero, _CMP_GE_OQ)
+            & _mm512_mask_cmp_epi32_mask(insideMap, columnI, _mm512_set1_epi32(static_cast<std::int32_t>(map.resolution)),
+                _CMP_LT_OS)
+            & _mm512_mask_cmp_epi32_mask(insideMap, rowI, _mm512_set1_epi32(static_cast<std::int32_t>(map.resolution)),
+                _CMP_LT_OS);
+        const __m512i index = _mm512_add_epi32(
+            _mm512_mullo_epi32(rowI, _mm512_set1_epi32(static_cast<std::int32_t>(map.resolution))), columnI);
+        const std::uint64_t texelCount = static_cast<std::uint64_t>(map.resolution) * map.resolution;
+        const std::int32_t  maximumTexelIndex = static_cast<std::int32_t>(
+            std::min<std::uint64_t>(texelCount, static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) + 1u)
+            - 1u);
+        const __m512i safeIndex = _mm512_min_epi32(_mm512_max_epi32(index, _mm512_set1_epi32(0)),
+            _mm512_set1_epi32(maximumTexelIndex));
+        const __m512 stored = _mm512_i32gather_ps(safeIndex, map.depth.data(), 4);
+        const __m512 ramp = _mm512_add_ps(_mm512_mul_ps(_mm512_sub_ps(stored, refDepth), invRamp),
+            _mm512_set1_ps(0.5f));
+        __m512 lit = _mm512_min_ps(_mm512_max_ps(ramp, zero), one);
+        if (map.hasAttenuation)
+        {
+            const __m512 attenuation = _mm512_i32gather_ps(safeIndex, map.attenuation.data(), 4);
+            lit = _mm512_add_ps(attenuation,
+                _mm512_mul_ps(_mm512_sub_ps(one, attenuation), lit));
+        }
+        return _mm512_mask_mov_ps(one, tapInside, lit);
+    };
+
+    __m512 sum;
+    if (filterRadiusTexels < 0.25f)
+    {
+        sum = tapLitWide(sampleU, sampleV);
+    }
+    else
+    {
+        // Six-tap rotated hexagon: the per-lane rotation hash builds the
+        // lane's cos/sin through the same fmod/sin/floor sequence the scalar
+        // sampler runs (the scalar path's own disk constants come from
+        // shading_constants.hpp).
+        alignas(64) float laneX[16];
+        alignas(64) float laneY[16];
+        alignas(64) float laneZ[16];
+        _mm512_store_ps(laneX, posX);
+        _mm512_store_ps(laneY, posY);
+        _mm512_store_ps(laneZ, posZ);
+        alignas(64) float cosLane[16];
+        alignas(64) float sinLane[16];
+        for (std::uint32_t lane = 0; lane < 16; ++lane)
+        {
+            const float positionHash = std::fmod(
+                std::sin(laneX[lane] * 12.9898f + laneY[lane] * 78.233f + laneZ[lane] * 37.719f) * 43758.5453f, 1.0f);
+            const float hash01 = positionHash - std::floor(positionHash);
+            const float angle  = hash01 * 6.2831853f;
+            cosLane[lane] = std::cos(angle);
+            sinLane[lane] = std::sin(angle);
+        }
+        const __m512 cosA = _mm512_load_ps(cosLane);
+        const __m512 sinA = _mm512_load_ps(sinLane);
+        const __m512 radius = _mm512_set1_ps(filterRadiusTexels * 1.5f);
+        sum = _mm512_setzero_ps();
+        for (std::uint32_t tap = 0; tap < 6; ++tap)
+        {
+            const __m512 px = _mm512_sub_ps(_mm512_mul_ps(cosA, _mm512_set1_ps(shading::hexDiskX[tap])),
+                _mm512_mul_ps(sinA, _mm512_set1_ps(shading::hexDiskY[tap])));
+            const __m512 py = _mm512_add_ps(_mm512_mul_ps(sinA, _mm512_set1_ps(shading::hexDiskX[tap])),
+                _mm512_mul_ps(cosA, _mm512_set1_ps(shading::hexDiskY[tap])));
+            sum = _mm512_add_ps(sum, tapLitWide(_mm512_fmadd_ps(px, radius, sampleU),
+                _mm512_fmadd_ps(py, radius, sampleV)));
+        }
+        sum = _mm512_mul_ps(sum, _mm512_set1_ps(1.0f / 6.0f));
     }
     return _mm512_mask_mov_ps(one, insideMap, sum);
 }
@@ -381,9 +556,9 @@ ENGINE_RASTERIZER_INLINE void toneMapSoA16(__m512 &x, __m512 &y, __m512 &z, pbr:
         const auto aces = [zero, one](__m512 v)
         {
             const __m512 scaled = _mm512_div_ps(
-                _mm512_mul_ps(v, _mm512_add_ps(_mm512_mul_ps(v, _mm512_set1_ps(2.51f)), _mm512_set1_ps(0.03f))),
-                _mm512_add_ps(_mm512_mul_ps(v, _mm512_add_ps(_mm512_mul_ps(v, _mm512_set1_ps(2.43f)), _mm512_set1_ps(0.59f))),
-                    _mm512_set1_ps(0.14f)));
+                _mm512_mul_ps(v, _mm512_add_ps(_mm512_mul_ps(v, _mm512_set1_ps(shading::acesA)), _mm512_set1_ps(shading::acesB))),
+                _mm512_add_ps(_mm512_mul_ps(v, _mm512_add_ps(_mm512_mul_ps(v, _mm512_set1_ps(shading::acesC)), _mm512_set1_ps(shading::acesD))),
+                    _mm512_set1_ps(shading::acesE)));
             return _mm512_min_ps(_mm512_max_ps(scaled, zero), one);
         };
         x = aces(x);
@@ -466,13 +641,20 @@ ENGINE_RASTERIZER_INLINE void shadeRun16(const shadingrun::RunContext &context, 
     {
         return _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(x0, x1), _mm512_mul_ps(y0, y1)), _mm512_mul_ps(z0, z1));
     };
+    // Lane-wise safeNormalize (the 4-wide kernel's guard, widened): a
+    // degenerate vector must take the canonical (0, 0, 1) lane instead of
+    // dividing by zero - the ordered > 0 compare is false for NaN and for
+    // the denormal dots -ffast-math flushes to zero, so both degenerate
+    // cases take the fallback; healthy lanes keep the exact
+    // v * (1 / sqrt(dot)) the plain normalize computed.
     const auto normalize3 = [&dot3](__m512 &x, __m512 &y, __m512 &z)
     {
-        const __m512 dot = dot3(x, y, z, x, y, z);
-        const __m512 inv = _mm512_div_ps(_mm512_set1_ps(1.0f), _mm512_sqrt_ps(dot));
-        x = _mm512_mul_ps(x, inv);
-        y = _mm512_mul_ps(y, inv);
-        z = _mm512_mul_ps(z, inv);
+        const __m512   dot     = dot3(x, y, z, x, y, z);
+        const __mmask16 healthy = _mm512_cmp_ps_mask(dot, _mm512_setzero_ps(), _CMP_GT_OQ);
+        const __m512   inv     = _mm512_div_ps(_mm512_set1_ps(1.0f), _mm512_sqrt_ps(dot));
+        x = _mm512_mask_blend_ps(healthy, _mm512_setzero_ps(), _mm512_mul_ps(x, inv));
+        y = _mm512_mask_blend_ps(healthy, _mm512_setzero_ps(), _mm512_mul_ps(y, inv));
+        z = _mm512_mask_blend_ps(healthy, _mm512_set1_ps(1.0f), _mm512_mul_ps(z, inv));
     };
 
     // view = normalize(cameraPosition - worldPosition); the double-sided
@@ -605,9 +787,7 @@ ENGINE_RASTERIZER_INLINE void shadeRun16(const shadingrun::RunContext &context, 
     // field answers).
     {
         const __m512 twoNDotV = _mm512_mul_ps(nDotV, _mm512_set1_ps(2.0f));
-        const __m512 reflX = _mm512_sub_ps(_mm512_mul_ps(nrmX, twoNDotV), viewX);
         const __m512 reflY = _mm512_sub_ps(_mm512_mul_ps(nrmY, twoNDotV), viewY);
-        const __m512 reflZ = _mm512_sub_ps(_mm512_mul_ps(nrmZ, twoNDotV), viewZ);
         const __m512 blur = _mm512_mul_ps(roughness, roughness);
         const __m512 lobeRaw = _mm512_add_ps(_mm512_mul_ps(reflY, _mm512_set1_ps(0.5f)), _mm512_set1_ps(0.5f));
         const __m512 lobeUp = _mm512_add_ps(_mm512_mul_ps(lobeRaw, _mm512_sub_ps(one, blur)),
@@ -622,11 +802,11 @@ ENGINE_RASTERIZER_INLINE void shadeRun16(const shadingrun::RunContext &context, 
         const __m512 radianceZ = _mm512_add_ps(
             _mm512_mul_ps(_mm512_set1_ps(context.ambientGround.z), invLobeUp),
             _mm512_mul_ps(_mm512_set1_ps(context.ambientSky.z), lobeUp));
-        const __m512 rX = _mm512_add_ps(_mm512_mul_ps(roughness, _mm512_set1_ps(-1.0f)), one);
-        const __m512 rY = _mm512_add_ps(_mm512_mul_ps(roughness, _mm512_set1_ps(-0.0275f)), _mm512_set1_ps(0.0425f));
-        const __m512 rZ = _mm512_add_ps(_mm512_mul_ps(roughness, _mm512_set1_ps(-0.572f)), _mm512_set1_ps(1.04f));
-        const __m512 rW = _mm512_add_ps(_mm512_mul_ps(roughness, _mm512_set1_ps(0.022f)), _mm512_set1_ps(-0.04f));
-        // exp(-9.28 * nDotV) - no vector exp on AVX-512, so evaluate per
+        const __m512 rX = _mm512_add_ps(_mm512_mul_ps(roughness, _mm512_set1_ps(shading::splitSumFitX[0])), one);
+        const __m512 rY = _mm512_add_ps(_mm512_mul_ps(roughness, _mm512_set1_ps(shading::splitSumFitX[1])), _mm512_set1_ps(shading::splitSumFitY[1]));
+        const __m512 rZ = _mm512_add_ps(_mm512_mul_ps(roughness, _mm512_set1_ps(shading::splitSumFitX[2])), _mm512_set1_ps(shading::splitSumFitY[2]));
+        const __m512 rW = _mm512_add_ps(_mm512_mul_ps(roughness, _mm512_set1_ps(shading::splitSumFitX[3])), _mm512_set1_ps(shading::splitSumFitY[3]));
+        // exp(-splitSumExpTail * nDotV) - no vector exp on AVX-512, so evaluate per
         // lane (one scalar exp per lane, the same rate the 4-wide kernel
         // pays; the values match the scalar twin exactly).
         alignas(64) float nDotVLane[16];
@@ -638,12 +818,12 @@ ENGINE_RASTERIZER_INLINE void shadeRun16(const shadingrun::RunContext &context, 
         _mm512_store_ps(rYLane, rY);
         for (int lane = 0; lane < 16; ++lane)
         {
-            a004Lane[lane] = std::min(rXLane[lane] * rXLane[lane], std::exp(-9.28f * nDotVLane[lane])) * rXLane[lane]
-                + rYLane[lane];
+            a004Lane[lane] = std::min(rXLane[lane] * rXLane[lane], std::exp(-shading::splitSumExpTail * nDotVLane[lane]))
+                * rXLane[lane] + rYLane[lane];
         }
         const __m512 a004 = _mm512_load_ps(a004Lane);
-        const __m512 abX = _mm512_add_ps(_mm512_mul_ps(a004, _mm512_set1_ps(-1.04f)), rZ);
-        const __m512 abY = _mm512_add_ps(_mm512_mul_ps(a004, _mm512_set1_ps(1.04f)), rW);
+        const __m512 abX = _mm512_add_ps(_mm512_mul_ps(a004, _mm512_set1_ps(-shading::splitSumAbScale)), rZ);
+        const __m512 abY = _mm512_add_ps(_mm512_mul_ps(a004, _mm512_set1_ps(shading::splitSumAbScale)), rW);
         const __m512 envScale = _mm512_mul_ps(occlusion, _mm512_loadu_ps(inputs.skyVisibility));
         const __m512 envSpecX = _mm512_mul_ps(_mm512_mul_ps(radianceX,
                                                 _mm512_add_ps(_mm512_mul_ps(f0X, abX), abY)),
@@ -697,7 +877,7 @@ ENGINE_RASTERIZER_INLINE void shadeRun16(const shadingrun::RunContext &context, 
         const __m512 dTerm = _mm512_mul_ps(_mm512_mul_ps(a2, invPi), invD2);
 
         const __m512 rPlus1 = _mm512_add_ps(roughness, one);
-        const __m512 k = _mm512_mul_ps(_mm512_mul_ps(rPlus1, rPlus1), _mm512_set1_ps(0.125f));
+        const __m512 k = _mm512_mul_ps(_mm512_mul_ps(rPlus1, rPlus1), _mm512_set1_ps(shading::geometryKScale));
         const __m512 gView = _mm512_div_ps(nDotV, _mm512_add_ps(_mm512_mul_ps(nDotV, _mm512_sub_ps(one, k)), k));
         const __m512 gLight = _mm512_div_ps(sunNDotL, _mm512_add_ps(_mm512_mul_ps(sunNDotL, _mm512_sub_ps(one, k)), k));
         const __m512 gTerm = _mm512_mul_ps(gView, gLight);

@@ -45,6 +45,14 @@ struct FieldRecord
 
     std::uint64_t disturbanceTotal = 0;
 
+    // Count of this field's EXECUTED due steps (advances once per stepField
+    // call): the wind-sample stride staggers over this counter instead of
+    // the module's raw step counter, so the refresh phases stay aligned with
+    // the steps the field actually runs on. Striding over the raw counter
+    // interacts with a reduced LOD cadence through a greatest-common-divisor
+    // lock - only the instances in one residue class would ever refresh.
+    std::uint64_t dueStepCount = 0;
+
     // Simulation LOD: importance-driven fidelity band and staggered
     // cadence (the phase derives from the registration ordinal).
     double                           importance = 1.0;

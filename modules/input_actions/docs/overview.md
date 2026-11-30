@@ -1,6 +1,10 @@
 # input_actions module
 
-input_actions turns raw device events into virtual game actions. Consumers group actions into prioritized contexts, bind each action to one or more device controls (keys, mouse, gamepad, touch), feed the module raw events or forward window events, and read per-frame action state after `advanceFrame`. Priority ordering, per-frame control consumption, deadzones, response curves, and exponential smoothing make overlapping context stacks (UI over gameplay, etc.) behave predictably without any per-consumer plumbing.
+input_actions turns raw device events into virtual game actions.
+
+Consumers group actions into prioritized contexts, bind each action to one or more device controls (keys, mouse, gamepad, touch), feed the module raw events or forward window events, and read per-frame action state after `advanceFrame`.
+
+Priority ordering, per-frame control consumption, deadzones, response curves, and exponential smoothing make overlapping context stacks (UI over gameplay, and so on) behave predictably without any per-consumer plumbing.
 
 ## Capability
 
@@ -34,13 +38,15 @@ input.removeBinding(input.self, context, action, 0); // removes the first bindin
 
 ## Provided / required / optional capabilities
 
+The descriptor and the entry table agree; both are reproduced below.
+
 From `module.toml`:
 
 | Field | Value |
 | --- | --- |
 | provides | `input_actions` |
 | requires | (none) |
-| optional_capabilities | `script_runtime` |
+| optional_capabilities | `script_runtime`, `window` |
 
 From the entry table at the bottom of `source/input_actions.cpp` (`engineQueryModuleEntryTable`, kernel ABI `engineModuleAbiVersion = 8`):
 
@@ -49,10 +55,12 @@ From the entry table at the bottom of `source/input_actions.cpp` (`engineQueryMo
 | moduleName / version | `input_actions` / `0.1.0` |
 | providedCapabilities | `input_actions` (1) |
 | requiredCapabilities | none (0) |
-| optionalCapabilities | `script_runtime` (1) |
+| optionalCapabilities | `script_runtime`, `window` (2) |
 | declaredPermissions | none (0) |
 
 ## Architecture
+
+The table maps each file to its role in the pipeline.
 
 | File | Role |
 | --- | --- |
@@ -71,6 +79,8 @@ From the entry table at the bottom of `source/input_actions.cpp` (`engineQueryMo
 
 ## How it works
 
+This section follows one input event from device state through the per-frame pipeline out to action state.
+
 ### Data model
 
 - `DeviceState` (per device id, owned by `DeviceStateRegistry`): maps of pressed keys, mouse buttons, and gamepad buttons plus stored gamepad axis values, multitouch contact snapshots, accumulated pairs (mouse delta X/Y, wheel X/Y), and the most recently reported absolute cursor position. A cached `controlCount` sums the sizes of every control map and the touch map so the per-device control cap is checked without re-summing five containers per event.
@@ -78,7 +88,11 @@ From the entry table at the bottom of `source/input_actions.cpp` (`engineQueryMo
 
 ### Events to device state
 
-`feedEvent` validates the event (finite values, known kind) and stores it: button kinds store `down` per code, `GamepadAxis` stores stick axes in [-1, 1] and trigger axes in [0, 1], `MouseDelta`/`MouseWheel` accumulate X/Y, `MousePosition` records the latest absolute cursor X/Y, and touch events maintain each contact's normalized position, per-frame delta, pressure, and active state. A begin/end pair received within one frame still produces a one-frame active contact, so a tap is not lost. `FocusLost` wipes all stored state for that device. `feedWindowEvent` translates the window module's key, mouse, gamepad, touch, and focus events to these raw events; a `CursorMoved` window event emits both `MouseDelta` (for accumulated relative motion) and `MousePosition` (for absolute cursor coordinates) so consumers can bind either. Unrelated window events are ignored. Unknown devices are created on demand until `maximum_devices` is reached.
+`feedEvent` validates the event (finite values, known kind) and stores it. Button kinds store `down` per code, `GamepadAxis` stores stick axes in [-1, 1] and trigger axes in [0, 1], `MouseDelta`/`MouseWheel` accumulate X/Y, and `MousePosition` records the latest absolute cursor X/Y.
+
+Touch events maintain each contact's normalized position, per-frame delta, pressure, and active state. A begin/end pair received within one frame still produces a one-frame active contact, so a tap is not lost. `FocusLost` wipes all stored state for that device.
+
+`feedWindowEvent` translates the window module's key, mouse, gamepad, touch, and focus events to these raw events; a `CursorMoved` window event emits both `MouseDelta` (for accumulated relative motion) and `MousePosition` (for absolute cursor coordinates) so consumers can bind either. Unrelated window events are ignored. Unknown devices are created on demand until `maximum_devices` is reached.
 
 ### The per-frame pipeline
 
@@ -101,33 +115,63 @@ From the entry table at the bottom of `source/input_actions.cpp` (`engineQueryMo
 
 ### Binding rules
 
-`bindAction` validates the control enum, finite scalars, deadzone in [-1, 1), exponent in (0, 8], and the per-type component rules: Button actions accept only digital controls with component 0 (`TouchContact` is digital; touch position/delta/pressure, gamepad axes, and mouse position are analog), Axis1D requires component 0, and Axis2D accepts components 0 and 1. `createAction` additionally rejects duplicate action names within a context, thresholds outside [0, 1], and smoothing above the configured cap. `setContextEnabled(false)` clears the context's action states, so no stale pressed/released edges are observed while it is off.
+`bindAction` validates the control enum, finite scalars, deadzone in [-1, 1), exponent in (0, 8], and the per-type component rules.
+
+Button actions accept only digital controls with component 0 (`TouchContact` is digital; touch position/delta/pressure, gamepad axes, and mouse position are analog). Axis1D requires component 0, and Axis2D accepts components 0 and 1.
+
+`createAction` additionally rejects duplicate action names within a context, thresholds outside [0, 1], and smoothing above the configured cap. `setContextEnabled(false)` clears the context's action states, so no stale pressed/released edges are observed while it is off.
 
 ### Touch bindings
 
-Touch controls use the binding `device` to select a touch surface and `code` to select a contact id. Set `code = anyTouchContact` (`0xffffffff`; this contact id is reserved) to select the most recently updated active contact, or the latest contact when none remain active. `TouchContact` reads as down while the contact is active, including a begin/end tap wholly contained in one input frame. Position and pressure are normalized to [0, 1]; touch deltas are normalized coordinate differences accumulated until `advanceFrame` completes. `TouchContact` can drive Button actions; the position, delta, and pressure controls drive Axis1D/Axis2D actions.
+Touch controls use the binding `device` to select a touch surface and `code` to select a contact id.
+
+Set `code = anyTouchContact` (`0xffffffff`; this contact id is reserved) to select the most recently updated active contact, or the latest contact when none remain active. `TouchContact` reads as down while the contact is active, including a begin/end tap wholly contained in one input frame.
+
+Position and pressure are normalized to [0, 1]; touch deltas are normalized coordinate differences accumulated until `advanceFrame` completes. `TouchContact` can drive Button actions; the position, delta, and pressure controls drive Axis1D/Axis2D actions.
 
 ### Mouse position bindings
 
-`MousePositionX` and `MousePositionY` read the most recently reported absolute cursor position for the binding's `device` (typically `keyboardMouseDevice`). When the window adapter produces the event, coordinates are normalized to the drawable window area [0, 1]; raw `feedEvent` callers may use any unit they prefer. The position is retained across frames, so an Axis2D action bound to `(MousePositionX, MousePositionY)` exposes the cursor location even when no motion occurred this frame. These controls are analog and therefore cannot drive Button actions.
+`MousePositionX` and `MousePositionY` read the most recently reported absolute cursor position for the binding's `device` (typically `keyboardMouseDevice`). When the window adapter produces the event, coordinates are normalized to the drawable window area [0, 1]; raw `feedEvent` callers may use any unit they prefer.
+
+The position is retained across frames, so an Axis2D action bound to `(MousePositionX, MousePositionY)` exposes the cursor location even when no motion occurred this frame. These controls are analog and therefore cannot drive Button actions.
 
 ### Window event adapter
 
-After popping each `window::WindowEvent`, call `feedWindowEvent(self, windowHandle, &event)`. Feed events from one window queue only once per event; gamepad events are broadcast to all live window queues. It forwards key and mouse state, cursor deltas and absolute cursor position, wheel offsets, standardized gamepad controls, focus loss, and forwarded touch contacts. A `CursorMoved` window event emits two raw events (`MouseDelta` for accumulated relative motion and `MousePosition` for the absolute coordinate) so a binding can read either. Gamepad ids use `gamepadDeviceIdBase | joystickId`; touch ids use `touchDeviceIdBase | touchDevice`; touch device ids above `0x7fffffff` are rejected rather than aliased. The reserved high-bit ranges are reserved for the adapter; use other device ids for raw `feedEvent` producers. The adapter does not poll a window or native input source itself; call the window module's `pollEvents` first. See the window module overview for touch host integration requirements.
+After popping each `window::WindowEvent`, call `feedWindowEvent(self, windowHandle, &event)`.
+
+Feed events from one window queue only once per event; gamepad events are broadcast to all live window queues. It forwards key and mouse state, cursor deltas and absolute cursor position, wheel offsets, standardized gamepad controls, focus loss, and forwarded touch contacts.
+
+A `CursorMoved` window event emits two raw events (`MouseDelta` for accumulated relative motion and `MousePosition` for the absolute coordinate) so a binding can read either.
+
+Gamepad ids use `gamepadDeviceIdBase | joystickId`; touch ids use `touchDeviceIdBase | touchDevice`; touch device ids above `0x7fffffff` are rejected rather than aliased. The reserved high-bit ranges are reserved for the adapter; use other device ids for raw `feedEvent` producers.
+
+The adapter does not poll a window or native input source itself; call the window module's `pollEvents` first. See the window module overview for touch host integration requirements.
 
 ## Lua bridge
 
-When `script_runtime` is present, Lua runtimes receive `input_actions.*` functions for context/action management, binding, raw event submission, frame advancement, and state queries. String selectors are `"button"`, `"axis1d"`, `"axis2d"`; combine modes are `"sum"`, `"maximum"`, `"last"`; controls and event kinds use the names accepted by the bridge. The capability serializes calls internally, so script and native callers share one coherent state. The bridge is omitted when `script_runtime` is unavailable. The complete function reference lives in [lua_bridge.md](lua_bridge.md).
+When `script_runtime` is present, Lua runtimes receive `input_actions.*` functions for context/action management, binding, raw event submission, frame advancement, and state queries. String selectors are `"button"`, `"axis1d"`, `"axis2d"`; combine modes are `"sum"`, `"maximum"`, `"last"`; controls and event kinds use the names accepted by the bridge.
+
+The capability serializes calls internally, so script and native callers share one coherent state. The bridge is omitted when `script_runtime` is unavailable. The complete function reference lives in [lua_bridge.md](lua_bridge.md).
 
 ## Threading and lifetime
 
-The module serializes every capability entry point with one mutex. This permits calls from the input thread and Lua callbacks without concurrent mutation of device maps or action contexts; event producers should still batch events before `advanceFrame` to keep frame ordering deterministic. State persists across frames: device snapshots, bindings, and the last computed action states live until `destroyContext`, `removeAction`, `resetDeviceState`, or module `stop()` (which clears contexts and device state; the context order is rebuilt on the next frame). Action handles stay valid until their action or context is destroyed; action names can be fetched via `copyActionName` (buffer includes the terminating NUL). Bindings can be enumerated with `bindingCount` and `copyBindings`, and an individual binding can be removed by its current zero-based index with `removeBinding`. Binding copies are all-or-nothing: `outRequired` receives the number of bindings, and no partial copy occurs when capacity is insufficient. Removing a binding resets the action state until the next frame.
+One mutex serializes every entry point; state persists across frames until explicitly cleared.
+
+The module serializes every capability entry point with one mutex. This permits calls from the input thread and Lua callbacks without concurrent mutation of device maps or action contexts; event producers should still batch events before `advanceFrame` to keep frame ordering deterministic.
+
+State persists across frames: device snapshots, bindings, and the last computed action states live until `destroyContext`, `removeAction`, `resetDeviceState`, or module `stop()` (which clears contexts and device state; the context order is rebuilt on the next frame).
+
+Action handles stay valid until their action or context is destroyed; action names can be fetched via `copyActionName` (buffer includes the terminating NUL). Bindings can be enumerated with `bindingCount` and `copyBindings`, and an individual binding can be removed by its current zero-based index with `removeBinding`.
+
+Binding copies are all-or-nothing: `outRequired` receives the number of bindings, and no partial copy occurs when capacity is insufficient. Removing a binding resets the action state until the next frame.
 
 ## Configuration
 
 Defaults and validation ranges are in `config.toml`; every key is documented in [configuration.md](configuration.md). The module works with no configuration at all: the built-in defaults equal the `config.toml` values.
 
 ## Integration
+
+Events and permissions are absent; the example shows a context, an action, a binding, and one frame.
 
 - Events: none. The module does not publish to or subscribe on the kernel `EventBus`; input reaches it through `feedEvent` calls or `feedWindowEvent` forwarding from the window/input producer.
 - Permissions: none declared (`declaredPermissions` is empty in the entry table and `module.toml` declares no permissions).

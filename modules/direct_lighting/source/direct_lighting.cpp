@@ -136,14 +136,22 @@ public:
         configuredMaximumRegisteredLights_ = 256;
         // [direct_lighting.budgets] per-device automatic budgets resolveProfile
         // picks between when max_lights is 0. 0 disables the class (the
-        // uniform-buffer range still caps the result).
+        // uniform-buffer range still caps the result). The budgets table nests
+        // under [direct_lighting], so the reads go through the dotted-path
+        // lookup ("budgets.<key>") - a literal "direct_lighting.budgets"
+        // section name would never match the nested document.
         budgetBaseLights_               = 8;
         budgetDiscreteGpuLights_       = 32;
         budgetIntegratedGpuLights_     = 24;
         budgetVirtualGpuLights_        = 16;
+        // Budget a Vulkan device without compute shaders resolves to at most:
+        // the light loop falls back to per-draw uniform updates there, so an
+        // unbounded light array would exceed the per-frame update budget.
+        budgetNoComputeShaderLights_   = 16;
         const auto budgetKey = [&](const char *key, std::uint32_t fallback)
         {
-            const auto value = context.configurationIntegerInSection("direct_lighting.budgets", key);
+            const auto value = context.configurationIntegerInSection(
+                "direct_lighting", std::string("budgets.") + key);
             return value.has_value() && *value >= 0 && *value <= maxDirectLights
                 ? static_cast<std::uint32_t>(*value)
                 : fallback;
@@ -152,6 +160,7 @@ public:
         budgetDiscreteGpuLights_   = budgetKey("vulkan_discrete_gpu_lights", budgetDiscreteGpuLights_);
         budgetIntegratedGpuLights_ = budgetKey("vulkan_integrated_gpu_lights", budgetIntegratedGpuLights_);
         budgetVirtualGpuLights_    = budgetKey("vulkan_virtual_gpu_lights", budgetVirtualGpuLights_);
+        budgetNoComputeShaderLights_ = budgetKey("no_compute_shader_lights", budgetNoComputeShaderLights_);
         if (const auto value = context.configurationIntegerInSection("direct_lighting", "maximum_registered_lights");
             value.has_value() && *value >= 1 && *value <= 65536)
         {
@@ -453,7 +462,7 @@ private:
             }
             if (!device->computeShader)
             {
-                automatic = std::min(automatic, 16u);
+                automatic = std::min(automatic, budgetNoComputeShaderLights_);
             }
         }
         // Uniform-buffer budget for the light array: 176 bytes of fixed block
@@ -493,6 +502,7 @@ private:
     std::uint32_t                            budgetDiscreteGpuLights_   = 32;
     std::uint32_t                            budgetIntegratedGpuLights_ = 24;
     std::uint32_t                            budgetVirtualGpuLights_    = 16;
+    std::uint32_t                            budgetNoComputeShaderLights_ = 16;
 };
 
 } // namespace

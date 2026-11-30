@@ -140,6 +140,18 @@ private:
         return found != cameras_.end() ? &found->second : nullptr;
     }
 
+    // Runs `call` with the live record for `camera` when one exists; a no-op
+    // on an unknown handle (the capability's silent-failure contract for the
+    // void entries).
+    template <typename Call>
+    void withMutableRecord(CameraHandle camera, Call &&call)
+    {
+        if (CameraRecord *record = recordFor(camera))
+        {
+            call(*record);
+        }
+    }
+
     // Builds a record from the resolved defaults plus the caller parameters;
     // ids start at 1 and the sentinel 0 is never handed out.
     CameraHandle createCameraImpl(const CameraParameters *parameters, CameraError *error)
@@ -171,72 +183,49 @@ private:
 
     void setLookAtImpl(CameraHandle camera, const float *eye, const float *target, const float *up)
     {
-        CameraRecord *record = recordFor(camera);
-        if (record == nullptr || eye == nullptr || target == nullptr || up == nullptr)
+        if (eye == nullptr || target == nullptr || up == nullptr)
         {
             return;
         }
-        record->setLookAt(glm::make_vec3(eye), glm::make_vec3(target), glm::make_vec3(up));
+        withMutableRecord(camera,
+            [&eye, &target, &up](CameraRecord &record)
+            { record.setLookAt(glm::make_vec3(eye), glm::make_vec3(target), glm::make_vec3(up)); });
     }
 
     void setControlModeImpl(CameraHandle camera, CameraControlMode mode)
     {
-        CameraRecord *record = recordFor(camera);
-        if (record == nullptr)
-        {
-            return;
-        }
-        record->setControlMode(mode);
+        withMutableRecord(camera, [mode](CameraRecord &record) { record.setControlMode(mode); });
     }
 
     void setOrbitDistanceImpl(CameraHandle camera, float distance)
     {
-        CameraRecord *record = recordFor(camera);
-        if (record == nullptr)
-        {
-            return;
-        }
-        record->setOrbitDistance(distance);
+        withMutableRecord(camera, [distance](CameraRecord &record) { record.setOrbitDistance(distance); });
     }
 
     void setOrbitTargetImpl(CameraHandle camera, const float *target)
     {
-        CameraRecord *record = recordFor(camera);
-        if (record == nullptr || target == nullptr)
+        if (target == nullptr)
         {
             return;
         }
-        record->setOrbitTarget(glm::make_vec3(target));
+        withMutableRecord(camera,
+            [&target](CameraRecord &record) { record.setOrbitTarget(glm::make_vec3(target)); });
     }
 
     void setMovementSpeedImpl(CameraHandle camera, float unitsPerSecond)
     {
-        CameraRecord *record = recordFor(camera);
-        if (record == nullptr)
-        {
-            return;
-        }
-        record->setMovementSpeed(unitsPerSecond);
+        withMutableRecord(camera, [unitsPerSecond](CameraRecord &record) { record.setMovementSpeed(unitsPerSecond); });
     }
 
     void setLookSpeedImpl(CameraHandle camera, float degreesPerSecond)
     {
-        CameraRecord *record = recordFor(camera);
-        if (record == nullptr)
-        {
-            return;
-        }
-        record->setLookSpeed(degreesPerSecond);
+        withMutableRecord(camera, [degreesPerSecond](CameraRecord &record) { record.setLookSpeed(degreesPerSecond); });
     }
 
     void setMouseSensitivityImpl(CameraHandle camera, float degreesPerPixel)
     {
-        CameraRecord *record = recordFor(camera);
-        if (record == nullptr)
-        {
-            return;
-        }
-        record->setMouseSensitivity(degreesPerPixel);
+        withMutableRecord(camera,
+            [degreesPerPixel](CameraRecord &record) { record.setMouseSensitivity(degreesPerPixel); });
     }
 
     bool setControlSettingsImpl(CameraHandle camera, const CameraControlSettings *settings)
@@ -251,22 +240,15 @@ private:
 
     void setProjectionImpl(CameraHandle camera, ProjectionType type, float verticalScale, float nearZ, float farZ)
     {
-        CameraRecord *record = recordFor(camera);
-        if (record == nullptr)
-        {
-            return;
-        }
-        record->setProjection(type, verticalScale, nearZ, farZ);
+        withMutableRecord(camera,
+            [type, verticalScale, nearZ, farZ](CameraRecord &record)
+            { record.setProjection(type, verticalScale, nearZ, farZ); });
     }
 
     void updateImpl(CameraHandle camera, const CameraInputState *input, double deltaSeconds)
     {
-        CameraRecord *record = recordFor(camera);
-        if (record == nullptr)
-        {
-            return;
-        }
-        record->integrate(input, deltaSeconds);
+        withMutableRecord(camera,
+            [&input, deltaSeconds](CameraRecord &record) { record.integrate(input, deltaSeconds); });
     }
 
     void viewStateImpl(

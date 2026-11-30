@@ -258,11 +258,15 @@ public:
         const std::size_t separator = validated.find('.');
         if (separator == std::string::npos)
         {
-            if (!isValidKeySegment(dottedKeyPath))
+            // "section" and "section.*" both declare the whole section; the
+            // wildcard-stripped form is what gets validated (the original
+            // string carries the '.' and '*' that fail the bare-segment
+            // check).
+            if (!isValidKeySegment(validated))
             {
                 return false;
             }
-            knownKeys[dottedKeyPath].insert("");
+            knownKeys[validated].insert("");
             return true;
         }
         const std::string section = validated.substr(0, separator);

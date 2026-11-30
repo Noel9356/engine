@@ -101,8 +101,15 @@ std::string AssetCache::canonicalPath(const char *path) const
         }
         try
         {
-            canonicalPathCache_.emplace(input, result);
-            canonicalPathCacheOrder_.push_back(input);
+            // Only the insertion that actually lands enters the FIFO order:
+            // a duplicate key (another thread inserted the same input between
+            // the unlocked canonicalization and this lock) must not append a
+            // second order entry, or the queue grows past the map and the
+            // size cap drifts.
+            if (canonicalPathCache_.emplace(input, result).second)
+            {
+                canonicalPathCacheOrder_.push_back(input);
+            }
         }
         catch (...)
         {
@@ -126,7 +133,14 @@ AssetHandle AssetCache::findByIdentity(const std::string &identity, AssetError &
 {
     error = AssetError::None;
     std::lock_guard lock(mutex_);
-    const auto      existing = pathIndex_.find(identity);
+    return findIdentityLocked(identity, error);
+}
+
+// Identity lookup with the reference bump, shared by the public lookup and
+// createRecord's lost-race adoption path. Caller must hold mutex_.
+AssetHandle AssetCache::findIdentityLocked(const std::string &identity, AssetError &error)
+{
+    const auto existing = pathIndex_.find(identity);
     if (existing != pathIndex_.end())
     {
         const auto found = records_.find(existing->second);
@@ -156,24 +170,9 @@ AssetHandle AssetCache::createRecord(const std::filesystem::path &resolvedPath, 
         // Two threads can pass the findByIdentity miss window concurrently;
         // the loser of the race adopts the winner's record (with an extra
         // reference) instead of storing a second record for one identity.
-        const auto raced = pathIndex_.find(identity);
-        if (raced != pathIndex_.end())
-        {
-            const auto found = records_.find(raced->second);
-            if (found != records_.end())
-            {
-                const std::uint32_t references = found->second->references.load(std::memory_order_relaxed);
-                if (references != std::numeric_limits<std::uint32_t>::max())
-                {
-                    found->second->references.store(references + 1u, std::memory_order_relaxed);
-                    touch(found->second);
-                    error = AssetError::None;
-                    return raced->second;
-                }
-                error = AssetError::CapacityExceeded;
-                return invalidAsset;
-            }
-        }
+        const AssetHandle raced = findIdentityLocked(identity, error);
+        if (raced != invalidAsset || error != AssetError::None)
+            return raced;
         if (records_.size() >= config_->maximumAssets)
             evictLocked(0, 1);
         if (records_.size() >= config_->maximumAssets)
@@ -401,11 +400,6 @@ bool AssetCache::reserveForLoad(const std::shared_ptr<AssetRecord> &record, std:
 {
     std::lock_guard lock(mutex_);
     const bool tracked = records_.contains(record->handle);
-    // The in-flight budget guards the read itself, so it applies whether or
-    // not the cache still tracks the record; the reservation is always made
-    // so the matching commitLoad/releaseReservation release stays balanced
-    // (an unreserved "successful no-op" here would let the commit subtract
-    // bytes another load had reserved).
     const std::uint64_t inflightAvailable
         = config_->maximumInflightBytes - std::min(config_->maximumInflightBytes, reservedBytes_);
     if (newSize > inflightAvailable)
@@ -446,13 +440,14 @@ bool AssetCache::reserveForLoad(const std::shared_ptr<AssetRecord> &record, std:
     }
     else
     {
-        // The record was evicted while we were not holding the lock: the load
-        // proceeds against the caller's shared_ptr (the bytes will be swapped
-        // in, but the cache no longer tracks them until the next request
-        // re-creates the identity), so only the in-flight budget applies.
-        setAssetState(*record, AssetState::Ready, AssetError::None);
+        // The record was abandoned (its last reference was released while
+        // the asynchronous job was still queued, so the cache no longer
+        // tracks it): no handle can reach it, so the read is dropped here
+        // instead of spending a reservation and a full file read on bytes
+        // no caller will ever copy.
         if (error != nullptr)
             *error = AssetError::None;
+        return false;
     }
     reservedBytes_ += newSize;
     return true;
@@ -463,6 +458,9 @@ void AssetCache::commitLoad(
 {
     std::lock_guard recordsLock(mutex_);
     reservedBytes_ -= std::min(reservedBytes_, newSize);
+    // Only tracked records receive the bytes; abandoned records never get
+    // this far with a reservation (reserveForLoad refuses them), so the
+    // containment check is a defensive invariant, not a second policy.
     if (records_.contains(record->handle))
     {
         std::lock_guard dataLock(record->dataMutex);
@@ -472,6 +470,19 @@ void AssetCache::commitLoad(
         record->bytes.swap(loaded);
         ++record->version;
     }
+}
+
+void AssetCache::discardLoadedBytes(const std::shared_ptr<AssetRecord> &record)
+{
+    std::lock_guard recordsLock(mutex_);
+    // Abandoned records are no longer tracked (and no handle can reach
+    // them); erasing bytes from them changes no budget that matters.
+    if (!records_.contains(record->handle))
+        return;
+    std::lock_guard dataLock(record->dataMutex);
+    const std::uint64_t oldSize = record->bytes.size();
+    residentBytes_ -= std::min(residentBytes_, oldSize);
+    std::vector<std::uint8_t>().swap(record->bytes);
 }
 
 void AssetCache::clear()

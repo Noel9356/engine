@@ -78,9 +78,20 @@ bool readUint64(const char *name, std::uint64_t &outValue, std::uint64_t minimum
     const std::string value = trim(raw);
     std::size_t       parsed = 0;
     unsigned long long number = 0;
+    // stoull accepts a leading minus and wraps the magnitude (stoull("-1")
+    // yields 18446744073709551615), so a signed spelling of a valid count
+    // would pass the range check with a surprising value; only digits may
+    // open the text.
     try
     {
-        number = std::stoull(value, &parsed);
+        if (!value.empty() && (value.front() == '+' || value.front() == '-'))
+        {
+            parsed = 0;
+        }
+        else
+        {
+            number = std::stoull(value, &parsed);
+        }
     }
     catch (const std::exception &)
     {
@@ -97,14 +108,10 @@ bool readUint64(const char *name, std::uint64_t &outValue, std::uint64_t minimum
     return true;
 }
 
-bool readDouble(const char *name, double &outValue, double minimum, double maximum, std::string &outError)
+bool readDoubleValue(const char *name, const char *valueText, double &outValue, double minimum, double maximum,
+    std::string &outError)
 {
-    const char *raw = std::getenv(name);
-    if (raw == nullptr || *raw == '\0')
-    {
-        return true;
-    }
-    const std::string value = trim(raw);
+    const std::string value = trim(valueText);
     std::size_t       parsed = 0;
     double            number = 0.0;
     try
@@ -124,6 +131,18 @@ bool readDouble(const char *name, double &outValue, double minimum, double maxim
     }
     outValue = number;
     return true;
+}
+
+bool readDouble(const char *name, double &outValue, double minimum, double maximum, std::string &outError)
+{
+    const char *raw = std::getenv(name);
+    if (raw == nullptr || *raw == '\0')
+    {
+        return true;
+    }
+    // The unset case returns without touching outValue (the caller's
+    // default stands); a set-but-invalid value reports through outError.
+    return readDoubleValue(name, raw, outValue, minimum, maximum, outError);
 }
 
 bool readConfigurationOverrides(std::vector<std::string> &outOverrides, std::string &outError)

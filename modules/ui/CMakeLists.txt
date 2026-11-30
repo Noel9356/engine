@@ -49,6 +49,7 @@ add_library(
     engine_module_ui
     MODULE
     source/ui.cpp
+    source/ui_configuration.cpp
     source/ui_mappings.cpp
     source/ui_context.cpp
     source/ui_input.cpp

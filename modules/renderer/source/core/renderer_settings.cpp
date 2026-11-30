@@ -218,6 +218,22 @@ void overlayConfiguredSettings(ParticipantContext &context, RendererSettings &se
     settings.memoryBudgetUpdateIntervalFrames = static_cast<std::uint32_t>(readClampedInteger(
         context, "memory_budget_update_interval_frames", settings.memoryBudgetUpdateIntervalFrames, 0, 3600));
 
+    // Vulkan staging memory and presentation plumbing. The block ceiling
+    // stays within the pool's: a block larger than the whole pool would
+    // fail every canGrow and silently degenerate the fence-recycled pool
+    // into one-off buffers for every upload.
+    settings.stagingBlockMegabytes = static_cast<std::uint32_t>(
+        readClampedInteger(context, "staging_block_mb", settings.stagingBlockMegabytes, 1, 64));
+    settings.stagingPoolMegabytes = static_cast<std::uint32_t>(
+        readClampedInteger(context, "staging_pool_mb", settings.stagingPoolMegabytes, 4, 1024));
+    settings.stagingBlockMegabytes = std::min(settings.stagingBlockMegabytes, settings.stagingPoolMegabytes);
+    settings.swapchainExtraImages = static_cast<std::uint32_t>(
+        readClampedInteger(context, "swapchain_extra_images", settings.swapchainExtraImages, 0, 2));
+    settings.materialExtensionBlocks = static_cast<std::uint32_t>(
+        readClampedInteger(context, "material_extension_blocks", settings.materialExtensionBlocks, 16, 4096));
+    settings.acquireTimeoutMilliseconds = static_cast<std::uint32_t>(
+        readClampedInteger(context, "acquire_timeout_milliseconds", settings.acquireTimeoutMilliseconds, 1, 10000));
+
     readClearColor(context, settings.clearColor);
 
     settings.headlessTransformCacheBudgetBytes
@@ -343,6 +359,20 @@ void overlayConfiguredSettings(ParticipantContext &context, RendererSettings &se
     settings.headlessMaxBatchTileRecords = static_cast<std::size_t>(readClampedInteger(
         context, "headless_batch_tile_records", settings.headlessMaxBatchTileRecords, 1024, 4194304));
 
+    // Record cap of the per-draw tile path: draws whose fan records would
+    // exceed it take the band/triangle-range paths with identical output.
+    settings.headlessMaxTileRecords = static_cast<std::size_t>(readClampedInteger(
+        context, "headless_tile_records", settings.headlessMaxTileRecords, 1024, 16777216));
+
+    // Two-tier GI shading cache gates (GiTileCache): the same-plane and
+    // same-normal tolerances a reused probe-grid ambient sample must pass.
+    // Wider tolerances amortize the probe walk over more pixels (faster,
+    // smooth curvature only); narrower ones re-walk closer to per-pixel.
+    settings.headlessGiPlaneTolerance = static_cast<float>(readClampedFloating(
+        context, "headless_gi_plane_tolerance", settings.headlessGiPlaneTolerance, 0.01, 0.25));
+    settings.headlessGiNormalTolerance = static_cast<float>(readClampedFloating(
+        context, "headless_gi_normal_tolerance", settings.headlessGiNormalTolerance, 0.9, 1.0));
+
     // Angular-size LOD cutoffs (boundsRadius / distance): four strictly
     // ascending values in (0, 1]; coarser chains are picked as the
     // apparent size drops below each cutoff.
@@ -421,16 +451,11 @@ void overlayConfiguredSettings(ParticipantContext &context, RendererSettings &se
     // writes UNORM with its fixed encode.
     settings.srgbOutput = context.configurationBooleanInSection("renderer", "srgb_output").value_or(settings.srgbOutput);
 
-    if (const auto fraction
-        = context.configurationFloatingInSection("renderer", "headless_band_split_min_screen_fraction");
-        fraction.has_value())
-    {
-        settings.headlessBandSplitMinimumScreenFraction = static_cast<float>(readClampedFloating(context,
-            "headless_band_split_min_screen_fraction",
-            settings.headlessBandSplitMinimumScreenFraction,
-            0.0,
-            1.0));
-    }
+    settings.headlessBandSplitMinimumScreenFraction = static_cast<float>(readClampedFloating(context,
+        "headless_band_split_min_screen_fraction",
+        settings.headlessBandSplitMinimumScreenFraction,
+        0.0,
+        1.0));
 
     settings.drawSortMinimumCommands = static_cast<std::uint32_t>(
         readClampedInteger(context, "draw_sort_min_commands", settings.drawSortMinimumCommands, 2, 65536));

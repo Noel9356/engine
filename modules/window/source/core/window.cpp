@@ -239,11 +239,11 @@ private:
         return activeBackend_->surfaceApi(*record);
     }
 
-    // Resolves the effective description (configured values fill fields the
-    // caller left unset), clamps the size into the effective limits, then asks
-    // the backend to create the OS window. The half-built record is removed on
-    // any failure and CreationFailed is reported.
-    WindowHandle createWindow(const WindowDescription &description, WindowError *error)
+    // Creates an OS window through the active backend: resolves the
+    // effective description (configured values fill fields the caller left
+    // unset), clamps the size into the effective limits, and removes the
+    // half-built record on any failure, reporting CreationFailed.
+    WindowHandle createWindowImpl(const WindowDescription &description, WindowError *error)
     {
         if (!ensureBackend())
         {
@@ -350,6 +350,9 @@ private:
         record.minimumHeight = effectiveDescription.minimumHeight;
         record.maximumWidth  = effectiveDescription.maximumWidth;
         record.maximumHeight = effectiveDescription.maximumHeight;
+        // Resource limits snapshot: the window's own callbacks and backend
+        // allocations honor the configuration in force at creation.
+        record.limits = configuration_.limits;
 
         // Reject limits above INT_MAX or min > max, and sizes whose pixel
         // area (width * height * 4 bytes) would overflow.
@@ -750,10 +753,8 @@ private:
         const char *text = nullptr;
         if (!activeBackend_->copyClipboardText(*record, &text) || text == nullptr)
             return false;
-        std::size_t length = 0;
-        while (length <= maximumClipboardTextBytes && text[length] != '\0')
-            ++length;
-        if (length > maximumClipboardTextBytes || length + 1 > std::numeric_limits<std::uint32_t>::max())
+        const std::size_t length = boundedStringLength(text, record->limits.clipboardBytes);
+        if (length > record->limits.clipboardBytes || length + 1 > std::numeric_limits<std::uint32_t>::max())
             return false;
         const auto required = static_cast<std::uint32_t>(length + 1);
         if (outRequired != nullptr)
@@ -913,7 +914,7 @@ private:
 
         ENGINE_WINDOW_BIND(windowCapability_, activeBackendName, activeBackendNameImpl);
         ENGINE_WINDOW_BIND(windowCapability_, surfaceApi, surfaceApiImpl);
-        ENGINE_WINDOW_BIND(windowCapability_, createWindow, createWindow);
+        ENGINE_WINDOW_BIND(windowCapability_, createWindow, createWindowImpl);
         ENGINE_WINDOW_BIND(windowCapability_, destroyWindow, destroyWindowImpl);
         ENGINE_WINDOW_BIND(windowCapability_, shouldClose, shouldCloseImpl);
         ENGINE_WINDOW_BIND(windowCapability_, requestClose, requestCloseImpl);

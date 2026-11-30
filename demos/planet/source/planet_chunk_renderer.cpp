@@ -697,9 +697,15 @@ void PlanetChunkRenderer::rebuildDrawCommands(const glm::mat4 &viewProjection, c
     // coordinates (a zero shift reproduces the historical absolute frame
     // bit-for-bit - the compose is exact at small magnitudes).
     const glm::dmat4 shiftToEye = glm::translate(glm::dmat4(1.0), -renderShift);
-    const auto composeShifted = [&shiftToEye](const glm::mat4 &absolute)
+    // The compose takes the f64 placement directly: converting to f32 BEFORE
+    // the shift (a glm::mat4 round-trip) would quantize planet-radius
+    // translations onto a half-meter lattice that re-quantizes on every
+    // family re-anchor - foliage visibly pops against the exactly-composed
+    // terrain. The f64 subtract moves the anchor eye-relative first, exactly
+    // like the chunk placements.
+    const auto composeShifted = [&shiftToEye](const glm::dmat4 &absolute)
     {
-        return glm::mat4(shiftToEye * glm::dmat4(absolute));
+        return glm::mat4(shiftToEye * absolute);
     };
     frameBackdropMatrices_.clear();
     frameBackdropMatrices_.reserve(10);
@@ -1160,7 +1166,7 @@ void PlanetChunkRenderer::rebuildDrawCommands(const glm::mat4 &viewProjection, c
             }
             const glm::dmat4 placement = glm::translate(
                 glm::dmat4(1.0), planetCenter + scatterAnchors[index]);
-            frameScatterMatrices_.push_back(composeShifted(glm::mat4(placement)));
+            frameScatterMatrices_.push_back(composeShifted(placement));
             renderer::RenderDrawCommand command = scatterCommands[index];
             command.modelMatrix = glm::value_ptr(frameScatterMatrices_.back());
             drawCommands_.push_back(command);
@@ -1281,7 +1287,7 @@ void PlanetChunkRenderer::rebuildDrawCommands(const glm::mat4 &viewProjection, c
         {
             const glm::dmat4 placement = glm::translate(
                 glm::dmat4(1.0), planetCenter + scatterAnchors[draw.index]);
-            frameScatterMatrices_.push_back(composeShifted(glm::mat4(placement)));
+            frameScatterMatrices_.push_back(composeShifted(placement));
             renderer::RenderDrawCommand command = scatterCommands[draw.index];
             command.modelMatrix = glm::value_ptr(frameScatterMatrices_.back());
             drawCommands_.push_back(command);
@@ -2016,22 +2022,28 @@ void PlanetChunkRenderer::ensureWaterDetailTextures()
     // minified to sub-pixel waves aliases into sparkle noise.
     constexpr std::uint32_t kSize = 256;
     // Wave set: {cycles per tile along u, cycles per tile along v, amplitude,
-    // phase} - integer cycles keep the sum seamless across the wrap. The
-    // directions fan out around the dominant swell axis (veered sets at
-    // +-20-50 degrees plus cross swells) so no direction owns the sheet.
+    // phase} - integer cycles keep the sum seamless across the wrap. The set
+    // is a DOMINANT SWELL FAMILY: six trains within a ~8-degree veer of one
+    // travel direction (u+ : cu/cu ratios 4-8 : 2-3) so the sheet reads as
+    // one long-crested swell with natural crest breaks, plus two weaker cross
+    // swell trains at ~65 degrees - the crossing spectrum a real sea runs.
+    // An evenly-spread set of nine directions interferes into comma- and
+    // hook-shaped moire curls that photograph as flow-field marbling, not
+    // waves; a spread NEAR one axis keeps the crest alignment the eye needs
+    // to read "wave train" while the veer and the cross swell keep the sheet
+    // from the venetian-blind stripes a single train shows.
     const struct
     {
         double cu, cv, amplitude, phase;
     } waves[] = {
-        {3.0, 1.0, 0.034, 0.0},
-        {7.0, 3.0, 0.026, 2.1},
-        {13.0, 6.0, 0.018, 4.2},
-        {4.0, 3.0, 0.022, 1.3},
-        {9.0, 8.0, 0.016, 5.0},
-        {6.0, 5.0, 0.014, 0.9},
-        {2.0, 3.0, 0.018, 3.4},
-        {5.0, 6.0, 0.012, 5.8},
-        {11.0, 4.0, 0.010, 2.6},
+        {4.0, 1.0, 0.034, 0.0},
+        {6.0, 2.0, 0.028, 2.1},
+        {8.0, 3.0, 0.022, 4.2},
+        {5.0, 2.0, 0.024, 1.3},
+        {7.0, 3.0, 0.018, 5.0},
+        {9.0, 4.0, 0.014, 0.9},
+        {2.0, 4.0, 0.016, 3.4},
+        {3.0, 7.0, 0.010, 5.8},
     };
     std::vector<std::uint8_t> normalPixels(static_cast<std::size_t>(kSize) * kSize * 4u, 255u);
     std::vector<std::uint8_t> albedoPixels(static_cast<std::size_t>(kSize) * kSize * 4u, 255u);
@@ -2598,7 +2610,7 @@ void PlanetChunkRenderer::ensureAtmosphereShell()
     constexpr std::uint32_t kBands = 24;
     // Latitude span of the annulus (the fade band below starts at 50
     // degrees from the pole = 40 degrees of latitude).
-    constexpr double kAnnulusLatitudeRadians = 0.6981317007977318; // 40 deg
+    constexpr double kAnnulusLatitudeRadians = 0.9599310885968813; // 55 deg
     // Fade band in the angle from the pole. The shell is scaled per frame to
     // a visual radius a few percent above the surface (see
     // updateAtmosphereShell - the configured air column can span a large
@@ -2612,14 +2624,14 @@ void PlanetChunkRenderer::ensureAtmosphereShell()
     // atmosphere. The fade end sits exactly at the rim (90 degrees) so the
     // outer boundary reaches zero brightness at the mesh edge instead of
     // stopping a few degrees short with a visible step.
-    constexpr double kLimbFadeStartRadians = 0.8726646259971648; // 50 deg
+    constexpr double kLimbFadeStartRadians = 0.7330382858376184; // 42 deg
     constexpr double kLimbFadeEndRadians = 1.5707963267948966;  // 90 deg (the annulus rim)
     // Fade exponent: 1.6 concentrates the glow against the terrain
     // silhouette the way the limb's real exponential air column does - a
     // dense bright inner line falling off fast, instead of the flat wide
     // band a lower exponent paints (a fat uniform ring reads as a glass
     // marble coating; the thin bright one reads as air).
-    constexpr double kLimbFadeExponent = 1.6;
+    constexpr double kLimbFadeExponent = 1.25;
     // Day/night azimuth falloff: full glow toward the sun, a whisper of
     // faint airglow residue on the night side. The floor stays just above
     // zero so the night limb carries a breakable-thin ring (from space a
@@ -2627,7 +2639,7 @@ void PlanetChunkRenderer::ensureAtmosphereShell()
     // scattered starlight) while the night side of the disc itself falls to
     // black; a fat floor here photographs as a frosted rim that flattens the
     // terminator's day/night contrast the way a painted halo does.
-    constexpr double kLimbNightFloor = 0.05;
+    constexpr double kLimbNightFloor = 0.03;
     // Sunset warmth: the limb ring glows warm where the terminator crosses
     // it (the sun grazes the atmosphere there, so the light path reddens the
     // way sunrise/sunset light does). The warm band rides the azimuthal
@@ -2639,7 +2651,7 @@ void PlanetChunkRenderer::ensureAtmosphereShell()
     // meets the limb, while a subtle-only tint reads as a faint salmon
     // smear; the band stays NARROW so the day side keeps its blue.
     const planet::Vec3 warmTint{1.0, 0.42, 0.18};
-    constexpr double kWarmStrength = 0.45;
+    constexpr double kWarmStrength = 0.36;
     constexpr double kWarmBandWidth = 0.20;
     // Forward-scattering crescent: the air glows brightest around the sun's
     // limb - aerosols and air molecules scatter strongly forward, so the
@@ -2657,7 +2669,7 @@ void PlanetChunkRenderer::ensureAtmosphereShell()
     // above; the shallow ones desaturate toward white). A single flat hue
     // through the annulus reads as a painted ring; the two-tone ramp reads
     // as a stratified air column.
-    constexpr double kRimPaleFraction = 0.48;
+    constexpr double kRimPaleFraction = 0.55;
 
     std::vector<planet::PlanetVertex> vertices;
     std::vector<std::uint32_t> indices;
@@ -2672,8 +2684,8 @@ void PlanetChunkRenderer::ensureAtmosphereShell()
     // photographs as a hard painted band, while the slightly lifted tone
     // reads as dense air over the terrain edge.
     const planet::Vec3 midSky = planet::skyGradientColor(params_, 0.30);
-    const planet::Vec3 limbColor{planet::mix(midSky.x, 1.0, 0.16),
-        planet::mix(midSky.y, 1.0, 0.16), planet::mix(midSky.z, 1.0, 0.16)};
+    const planet::Vec3 limbColor{planet::mix(midSky.x, 1.0, 0.08),
+        planet::mix(midSky.y, 1.0, 0.08), planet::mix(midSky.z, 1.0, 0.08)};
     for (std::uint32_t band = 0; band <= kBands; ++band)
     {
         const double latitude = kAnnulusLatitudeRadians * (static_cast<double>(band) / static_cast<double>(kBands));
@@ -2715,7 +2727,7 @@ void PlanetChunkRenderer::ensureAtmosphereShell()
             // The limb's own brightness lift: the visible ring is a thin
             // sliver of the annulus, and a line-brightness glow there is what
             // orbital photography actually shows.
-            constexpr double kLimbBrightness = 1.5;
+            constexpr double kLimbBrightness = 2.0;
             vertex.color[0] = static_cast<float>(limbTint.x * fade * day * forward * kLimbBrightness);
             vertex.color[1] = static_cast<float>(limbTint.y * fade * day * forward * kLimbBrightness);
             vertex.color[2] = static_cast<float>(limbTint.z * fade * day * forward * kLimbBrightness);
@@ -2780,8 +2792,10 @@ void PlanetChunkRenderer::updateAtmosphereShell(const glm::dvec3 &eyePlanetLocal
     // column above the surface (the Kármán-line shell's dense-glow share -
     // real orbital photographs read the bright limb band at roughly 1% of
     // Earth's radius, a thin bright line, not a marble coating), clamped to
-    // 3.2-10% of the radius so small-planet showcases with proportionally
-    // fat air columns keep a readable ring. Translate to the planet's world
+    // 4.2-10% of the radius so small-planet showcases with proportionally
+    // fat air columns keep a readable ring (the clamp floor also gives an
+    // Earth-scale ring enough pixels for the outer fade to land as a
+    // gradient instead of a hard rim). Translate to the planet's world
     // center.
     // The shell's local +X lands on the SUNWARD tangent: the built-in
     // azimuthal day gradient (see ensureAtmosphereShell) then glows on the
@@ -2804,7 +2818,7 @@ void PlanetChunkRenderer::updateAtmosphereShell(const glm::dvec3 &eyePlanetLocal
     const glm::dvec3 third = glm::cross(tangent, eyeDirection);
     const glm::dmat3 rotation(tangent, eyeDirection, third);
     const double glowHeight = glm::clamp(0.75 * std::max(1.0, params_.atmosphereHeightMeters),
-        0.032 * params_.radiusMeters, 0.10 * params_.radiusMeters);
+        0.042 * params_.radiusMeters, 0.10 * params_.radiusMeters);
     const double shellRadius = params_.radiusMeters + glowHeight;
     atmosphereShellTransform_ = glm::translate(glm::mat4(1.0f),
             glm::vec3(static_cast<float>(params_.centerMeters[0]), static_cast<float>(params_.centerMeters[1]),

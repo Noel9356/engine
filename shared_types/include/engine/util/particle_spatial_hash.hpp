@@ -50,21 +50,24 @@ public:
     // Lattice coordinate of one scalar position: floor into signed cell
     // space. Non-finite coordinates clamp onto the extreme cell so a
     // diverged particle still hashes somewhere instead of invoking
-    // undefined behavior in the cast.
+    // undefined behavior in the cast. The clamp bound sits one inside the
+    // int64 range so the 3x3x3 neighborhood walk's +/-1 offsets stay
+    // representable at the extremes (INT64_MAX + 1 would overflow).
     static std::int64_t cellCoordinate(double latticeCoordinate)
     {
         if (std::isnan(latticeCoordinate))
         {
             return 0;
         }
+        constexpr double kCellCoordinateMaximum = 9.2233720368547750e18; // INT64_MAX - 1
         const double floored = std::floor(latticeCoordinate);
-        if (floored <= -9.2233720368547758e18)
+        if (floored <= -kCellCoordinateMaximum)
         {
-            return INT64_MIN;
+            return -9223372036854775806LL;
         }
-        if (floored >= 9.2233720368547758e18)
+        if (floored >= kCellCoordinateMaximum)
         {
-            return INT64_MAX;
+            return 9223372036854775806LL;
         }
         return static_cast<std::int64_t>(floored);
     }
@@ -194,6 +197,75 @@ public:
                             return collected;
                         }
                         outCandidates[collected++] = other;
+                    }
+                }
+            }
+        }
+        return collected;
+    }
+
+    // Distance-filtered variant for kernels that consume true neighbors
+    // (SPH density and force passes): only particles strictly within
+    // supportRadius of the query particle collect, so maxNeighbors bounds
+    // the ACTUAL neighbor list rather than the raw 27-cell occupancy - a
+    // normally packed block (spacing around half the radius) fits ~30 real
+    // neighbors into ~200 cell occupants, and a cap applied to the raw
+    // count would truncate in-support neighbors at the documented operating
+    // point. The walk order stays deterministic (same fixed cell and slot
+    // order as collectNeighborCandidates), and the self pair never collects.
+    std::uint32_t collectNeighborsInSupport(const double *positions, std::size_t particle, double supportRadius,
+        std::uint32_t *outNeighbors, std::uint32_t maxNeighbors) const
+    {
+        if (outNeighbors == nullptr || maxNeighbors == 0 || entries.empty() || !(supportRadius > 0.0))
+        {
+            return 0;
+        }
+        const std::size_t offset = particle * 3u;
+        const double inverseCellSize = cellSizeInverse_;
+        if (!(inverseCellSize > 0.0))
+        {
+            return 0;
+        }
+        const double x = positions[offset];
+        const double y = positions[offset + 1u];
+        const double z = positions[offset + 2u];
+        const std::int64_t cellX = cellCoordinate(x * inverseCellSize);
+        const std::int64_t cellY = cellCoordinate(y * inverseCellSize);
+        const std::int64_t cellZ = cellCoordinate(z * inverseCellSize);
+        const double supportSquared = supportRadius * supportRadius;
+        std::uint32_t collected = 0;
+        for (std::int64_t offsetX = -1; offsetX <= 1; ++offsetX)
+        {
+            for (std::int64_t offsetY = -1; offsetY <= 1; ++offsetY)
+            {
+                for (std::int64_t offsetZ = -1; offsetZ <= 1; ++offsetZ)
+                {
+                    std::uint32_t start = 0;
+                    std::uint32_t count = 0;
+                    if (!findCell(cellIdentifier(cellX + offsetX, cellY + offsetY, cellZ + offsetZ), start, count))
+                    {
+                        continue;
+                    }
+                    for (std::uint32_t slot = start; slot < start + count; ++slot)
+                    {
+                        const std::uint32_t other = entries[slot].particle;
+                        if (other == particle)
+                        {
+                            continue;
+                        }
+                        const std::size_t otherOffset = static_cast<std::size_t>(other) * 3u;
+                        const double deltaX = positions[otherOffset] - x;
+                        const double deltaY = positions[otherOffset + 1u] - y;
+                        const double deltaZ = positions[otherOffset + 2u] - z;
+                        if (deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ >= supportSquared)
+                        {
+                            continue;
+                        }
+                        if (collected >= maxNeighbors)
+                        {
+                            return collected;
+                        }
+                        outNeighbors[collected++] = other;
                     }
                 }
             }

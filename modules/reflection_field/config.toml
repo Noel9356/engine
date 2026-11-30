@@ -89,16 +89,6 @@ transmission_lobe_alpha_floor = 0.03
 # (entering and exiting the medium).
 max_transmission_segments   = 3
 
-[reflection_field.sky]
-# Angular radius of the analytic sun disc the reflection module's sky answer
-# carries: the sun disc geometry a scene draws for the eye is excluded from
-# tracing by the environment contract (rays that reach it answer the
-# environment's skylight instead), so mirror surfaces catch the sun only
-# through this disc. The GI probes deliberately do not see it (their skylight
-# excludes the direct sun term the pbr sun adds). Match the visible sun disc's
-# angular size for glints that agree with the sky's rendering.
-sun_disc_angular_radius_deg = 2.3
-
 [reflection_field.temporal]
 # Wall-clock budget for the whole evaluate, in milliseconds. 0 traces every
 # field texel every frame (the fixed pipeline); a positive value engages the
@@ -122,11 +112,36 @@ strength                    = 0.99
 # structure (an emissive edge's mirror image) survives the clamp, before
 # blending so a changed scene cannot ghost through.
 neighborhood_clamp_sigma    = 1.0
+# Disocclusion gate of the temporal reprojection: a history texel whose
+# depth differs from the current texel by more than this fraction of the
+# larger depth is a different surface and its history is rejected.
+reprojection_depth_tolerance = 0.1
+# History-restart bound: a whole-neighborhood mean that moved more than this
+# many standard errors of the mean (with a small absolute floor for
+# near-uniform neighborhoods) marks the texel relit and restarts its
+# accumulation, trading relight responsiveness against surviving
+# single-draw fireflies.
+change_sigma                 = 2.5
+# History weight cap for texels on dynamic surfaces: dynamic content cannot
+# reproject, so its history caps near a two-frame mean - fresh enough to
+# follow motion, long enough to average the lobe jitter.
+dynamic_strength_cap         = 0.55
 
 [reflection_field.filter]
 # Physically based spatial reuse radius in pixels (BRDF-weighted averaging
 # over screen-space neighbors, Lumen's spatial reuse pass).
 spatial_reuse_radius       = 1
+# Same-surface plane distance gate (meters) of the spatial reuse and the
+# mirror-band footprint walks: a neighbor whose position deviates from the
+# texel's plane by more than this tolerance times the neighbor distance
+# belongs to a different surface and does not join the average. The
+# radiance_cache gather's plane_depth_tolerance is the same rule for the
+# indirect field.
+plane_tolerance_m          = 0.1
+# Normal-similarity dot gate of the spatial reuse: neighbors facing away
+# from the texel's normal by more than this cosine are curved-away geometry
+# whose reflection answer differs, and are excluded.
+normal_similarity           = 0.75
 # Luminance variance threshold above which the variance-driven bilateral
 # filter smooths a texel (the spatial reuse pass estimates the true
 # neighborhood variance).

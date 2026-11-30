@@ -77,7 +77,7 @@ public:
             value && *value > 0 && *value <= 1000)
             settings_.maximumStepsPerSimulate = static_cast<std::uint32_t>(*value);
         if (const auto value = context.configurationFloatingInSection("physics_rope", "fixed_rate_hz");
-            value && *value >= 1.0 && *value <= 1000.0 && std::isfinite(*value))
+            value && *value >= 10.0 && *value <= 1000.0 && std::isfinite(*value))
             settings_.fixedRateHz = *value;
         if (const auto value = context.configurationFloatingInSection("physics_rope", "maximum_velocity");
             value && *value > 0.0 && *value <= 1000.0 && std::isfinite(*value))
@@ -364,11 +364,17 @@ private:
         const double        frictionRetention = frictionRetentionFor(rope, substepDelta);
         // Pre-step copies for the rollback path: a diverged step restores
         // this state and reports failure, so the caller sees an untouched
-        // rope.
+        // rope. The segment break flags ride along: breaking mutates the
+        // rope's topology mid-step, and a step that officially never happened
+        // must not leave breaks behind (the broken count is a published
+        // statistic).
         rope.preStepPositions.resize(rope.positions.size());
         rope.preStepVelocities.resize(rope.velocities.size());
         std::copy(rope.positions.begin(), rope.positions.end(), rope.preStepPositions.begin());
         std::copy(rope.velocities.begin(), rope.velocities.end(), rope.preStepVelocities.begin());
+        rope.preStepBroken.assign(rope.brokenSegments.size(), 0u);
+        rope.preStepBrokenCount = rope.brokenSegmentCount;
+        std::copy(rope.brokenSegments.begin(), rope.brokenSegments.end(), rope.preStepBroken.begin());
         for (std::uint32_t substep = 0; substep < substeps; ++substep)
         {
             refreshAttachmentTargets(rope);
@@ -377,8 +383,6 @@ private:
             resolveCollisions(rope);
             finalizeSubstepVelocities(rope, substepDelta, frictionRetention);
         }
-        rope.lastContactCount = static_cast<std::uint32_t>(
-            std::count(rope.contactFlags.begin(), rope.contactFlags.end(), std::uint8_t{1}));
         bool finite = true;
         for (const double value : rope.positions)
         {
@@ -400,8 +404,15 @@ private:
         {
             std::copy(rope.preStepPositions.begin(), rope.preStepPositions.end(), rope.positions.begin());
             std::copy(rope.preStepVelocities.begin(), rope.preStepVelocities.end(), rope.velocities.begin());
+            std::copy(rope.preStepBroken.begin(), rope.preStepBroken.end(), rope.brokenSegments.begin());
+            rope.brokenSegmentCount = rope.preStepBrokenCount;
             return false;
         }
+        // The per-step contact readout publishes only executed steps, like
+        // the tension readout below: the contact scratch of a rolled-back
+        // step belongs to a step that officially never happened.
+        rope.lastContactCount = static_cast<std::uint32_t>(
+            std::count(rope.contactFlags.begin(), rope.contactFlags.end(), std::uint8_t{1}));
         rope.stepsSimulated += 1;
         rope.substepsExecuted += substeps;
         // Publish the tension readout: each segment's peak per-substep
@@ -430,7 +441,10 @@ private:
         setError(error, RopeError::None);
         if (rigid_ == nullptr)
         {
-            setError(error, RopeError::InvalidHandle);
+            // The cloth module reports the same condition the same way: a
+            // missing rigid capability is a simulation failure, not a
+            // handle problem (no handle or node index is involved).
+            setError(error, RopeError::SimulationFailure);
             return invalidRope;
         }
         if (description == nullptr)

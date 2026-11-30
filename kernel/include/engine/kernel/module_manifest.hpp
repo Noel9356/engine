@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace engine
 {
@@ -26,6 +27,12 @@ struct ModuleManifest
     std::string library;
 
     std::uint32_t abi = engineModuleAbiVersion;
+
+    // The configuration keys the module recognizes ('<section>.<dotted path>'
+    // of bare key segments, optionally 'section.*' for a whole section). The
+    // kernel feeds them into the unknown-key validation so the configuration
+    // the host hands the module can be checked against what it declares.
+    std::vector<std::string> configKeys;
 };
 
 class ModuleManifestLoader final

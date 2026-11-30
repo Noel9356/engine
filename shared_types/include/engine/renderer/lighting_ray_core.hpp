@@ -144,6 +144,169 @@ bool rayTriangle(const Ray &ray, const PackedTriangle &triangle, float &outT, gl
     return true;
 }
 
+// The analytic clear-sky radiance model every lighting system shares: the
+// visible sky dome, traced reflection rays that miss the scene, gather rays
+// that leave the geometry, and the aerial-perspective fog all sample this one
+// function, so what the eye sees and what the light transport integrates are
+// the same sky by construction (a painted backdrop decoupled from the pair
+// shows in every chrome ball as a mismatched horizon).
+//
+// Shape (all constants named below, linear HDR radiance out):
+//   - A vertical gradient between a bright, hazy horizon and a dimmer zenith.
+//     The gradient exponent kHorizonElevationExponent concentrates the
+//     transition in the first degrees of elevation the way a real atmosphere's
+//     optical depth does; the horizon/zenith brightness pair is solved so the
+//     cosine-weighted integral over the upper hemisphere matches the flat
+//     mix(ambientGround, ambientSky, 0.5 + 0.5 * y) model's own integral
+//     (2 / (exponent + 2) of the elevation term against 1/6 of the ground
+//     share), which keeps every existing ambient/GI calibration anchored to
+//     the configured pair while the sky gains direction.
+//   - A warm horizon sector toward the sun: the sun's color reddened by an
+//     elevation-dependent extinction factor (a low sun's light crosses more
+//     aerosol, which attenuates blue roughly three times harder than red -
+//     the 1.6 / 0.8 / 0.45 per-channel ratios below), blended INTO the
+//     horizon band over the sun's azimuth. The sector replaces the horizon
+//     color rather than adding to it, so the warm look does not inflate the
+//     hemisphere's energy.
+//   - A tight aureole around the sun (forward-scattered sunlight) plus a faint
+//     broad forward-scatter brightening, both scaling with the sun's own
+//     radiance: a dim or disabled sun shrinks its sky to the plain gradient.
+//   - The sun disc itself: a smoothstepped spot over the physical 0.53-degree
+//     solar angular diameter, at a radiance scale that saturates the tone
+//     mapper's shoulder the way a photographed disc does. The disc is part of
+//     the radiance field, so traced reflections and the fog pick it up
+//     exactly where the dome shows it.
+//   - Below the horizon the gradient settles into a ground haze: mostly the
+//     ground color with a share of the sky's, warm toward the sun's azimuth
+//     (the afterglow that follows the sun under the horizon line).
+//
+// Cost is a handful of elementary functions per evaluation (one pow with a
+// compile-time constant exponent, one smoothstep, repeated-square powers) -
+// negligible against the ray transport that calls it, and cheap enough for
+// the per-pixel fog blend the renderer applies.
+namespace sky
+{
+// Vertical gradient: elevation^exponent rises off the horizon; 0.8 keeps the
+// warm band within the first ~15 degrees of elevation.
+inline constexpr float kHorizonElevationExponent = 0.8f;
+// Horizon brightness as a multiple of the sky color, and the zenith share
+// solved from the exponent for hemisphere-integral parity:
+// zenith = (1/6 - (1 - 2/(e+2)) * horizon) / (2/(e+2)) with e the exponent
+// and 1/6 the flat model's ground share of the upper-hemisphere integral.
+inline constexpr float kHorizonBrightness = 1.5f;
+inline constexpr float kZenithBrightness  = 0.5667f;
+// Warm horizon sector: replacement strength at the sun's azimuth, azimuth
+// falloff toward^2, elevation band between the two sines below.
+inline constexpr float kWarmSectorStrength      = 1.0f;
+inline constexpr float kWarmSectorAzimuthPower  = 2.0f;
+inline constexpr float kWarmSectorElevationLow = 0.10f;
+inline constexpr float kWarmSectorElevationHigh = 0.42f;
+// Low-sun extinction redden factors (red / green / blue multipliers of the
+// sun's color at full airmass; blue attenuates ~3.5x harder than red).
+inline constexpr float kExtinctionRedden[3] = {1.6f, 0.8f, 0.45f};
+// Forward scatter: tight aureole share of the sun radiance + falloff power,
+// and the broad brightening share + power.
+inline constexpr float kAureoleStrength = 0.35f;
+inline constexpr float kAureolePower    = 128.0f;
+inline constexpr float kBroadScatterStrength = 0.012f;
+inline constexpr float kBroadScatterPower    = 2.0f;
+// The sun disc: physical angular diameter, radiance scale relative to the
+// sun's own radiance, and the soft limb's width relative to the radius.
+inline constexpr float kSunDiscDegrees      = 0.53f;
+inline constexpr float kSunDiscRadianceScale = 64.0f;
+// Below-horizon haze blend rate (sines of elevation per unit) and the haze's
+// sky share (the rest is the ground color).
+inline constexpr float kBelowHorizonFade = 6.0f;
+inline constexpr float kHazeSkyShare     = 0.15f;
+} // namespace sky
+
+// The shared sky evaluation. ambientSky / ambientGround arrive pre-multiplied
+// by the ambient intensity and sunRadiance by the sun's (color * intensity),
+// matching the EnvironmentCore accessors; a zero sun radiance collapses the
+// disc, aureole and warm sector, leaving the plain gradient. direction needs
+// not be unit (the elevation and the sun dot are used in ratios the caller's
+// unit vectors keep well-conditioned).
+inline glm::vec3 analyticSkyRadiance(const glm::vec3 &direction, const glm::vec3 &ambientSky,
+    const glm::vec3 &ambientGround, const glm::vec3 &sunDirection, const glm::vec3 &sunRadiance)
+{
+    const float elevation = glm::clamp(direction.y, 0.0f, 1.0f);
+    const float gradient  = std::pow(elevation, sky::kHorizonElevationExponent);
+    const float below     = glm::clamp(-direction.y * sky::kBelowHorizonFade, 0.0f, 1.0f);
+    const float toward    = glm::clamp(glm::dot(direction, sunDirection), 0.0f, 1.0f);
+
+    // Warm horizon color: the sun's tint reddened with its airmass. The
+    // reddening ramps in over the last ~0.83 of elevation (the factor's 1.2
+    // slope), so a high sun keeps a near-neutral horizon.
+    const float airmass = glm::clamp((1.0f - glm::clamp(sunDirection.y, -1.0f, 1.0f)) * 1.2f, 0.0f, 1.0f);
+    glm::vec3  warmColor(sunRadiance);
+    const float sunLuminance = 0.2126f * sunRadiance.x + 0.7152f * sunRadiance.y + 0.0722f * sunRadiance.z;
+    if (sunLuminance > 1.0e-6f)
+    {
+        const glm::vec3 tint = sunRadiance / sunLuminance;
+        const glm::vec3 redden(1.0f + airmass * (sky::kExtinctionRedden[0] - 1.0f),
+            1.0f + airmass * (sky::kExtinctionRedden[1] - 1.0f), 1.0f + airmass * (sky::kExtinctionRedden[2] - 1.0f));
+        // The warm sector carries the sun's tint at a horizon brightness that
+        // eases with the airmass (a high sun's haze stays near-neutral, a low
+        // sun's settles amber); the sun's intensity cancels in the tint, so a
+        // dim sun keeps a warm sky but a faint one, the way a haze-lit dusk
+        // reads.
+        warmColor = tint * redden * glm::mix(1.1f, 0.4f, airmass);
+    }
+
+    // Vertical structure: the horizon band carries the warm sector toward
+    // the sun's azimuth (an elevation-band-limited azimuth falloff), the
+    // zenith the dim blue share solved for hemisphere parity.
+    glm::vec3 horizon(ambientSky * sky::kHorizonBrightness);
+    {
+        const float bandT = glm::clamp((elevation - sky::kWarmSectorElevationLow)
+                / (sky::kWarmSectorElevationHigh - sky::kWarmSectorElevationLow),
+            0.0f, 1.0f);
+        const float band = 1.0f - bandT * bandT * (3.0f - 2.0f * bandT); // smoothstep band
+        const float warmWeight = sky::kWarmSectorStrength
+            * std::pow(toward, sky::kWarmSectorAzimuthPower) * band * (1.0f - below);
+        horizon = glm::mix(horizon, warmColor, warmWeight);
+    }
+    glm::vec3 radiance = glm::mix(horizon, ambientSky * sky::kZenithBrightness, gradient);
+
+    // Below the horizon: the ground haze, warm toward the sun's azimuth.
+    if (below > 0.0f)
+    {
+        const float belowWarm = 0.25f * toward * toward * below;
+        const glm::vec3 haze = glm::mix(ambientGround, ambientSky, sky::kHazeSkyShare);
+        radiance = glm::mix(radiance, glm::mix(haze, warmColor * 0.7f, belowWarm), below);
+    }
+
+    // Sun's forward scatter: the tight aureole plus the faint broad term.
+    {
+        // toward^kAureolePower by repeated squaring (the power is a power of
+        // two), toward^2 shared with the broad term.
+        const float toward2 = toward * toward;
+        float       aureole  = toward2;
+        for (std::uint32_t square = 0; square < 6; ++square)
+        {
+            aureole *= aureole;
+        } // toward^8 -> toward^64
+        aureole *= aureole; // toward^128
+        radiance += sunRadiance * (sky::kAureoleStrength * aureole + sky::kBroadScatterStrength * toward2);
+    }
+
+    // The sun disc: a smoothstepped spot over the physical angular diameter
+    // with a soft limb, at a radiance that saturates the tone mapper. The
+    // disc's radiance carries the same extinction reddening the horizon
+    // wears: a low sun's disc reads amber in a photograph because the
+    // aerosol that paints the horizon attenuated its blue on the way in.
+    if (glm::dot(sunRadiance, sunRadiance) > 0.0f)
+    {
+        const float angleDegrees = std::acos(glm::clamp(toward, -1.0f, 1.0f)) * (180.0f / 3.141592654f);
+        const float limb = sky::kSunDiscDegrees * 0.5f;
+        const float disc = glm::clamp(1.0f - (angleDegrees - limb * 0.8f) / (limb * 1.12f), 0.0f, 1.0f);
+        const glm::vec3 redden(1.0f + airmass * (sky::kExtinctionRedden[0] - 1.0f),
+            1.0f + airmass * (sky::kExtinctionRedden[1] - 1.0f), 1.0f + airmass * (sky::kExtinctionRedden[2] - 1.0f));
+        radiance += (sunRadiance * redden) * (sky::kSunDiscRadianceScale * disc * std::sqrt(disc));
+    }
+    return radiance;
+}
+
 // ---- shared environment core -------------------------------------------------
 
 // The pbr environment fields both lumen modules snapshot into their frame
@@ -165,17 +328,19 @@ struct EnvironmentCore
     pbr::ToneMapping toneMapping = pbr::ToneMapping::AcesFilmic;
 
     // Hemisphere skylight standing in for Lumen's Skylight (the environment is
-    // the engine's only "infinitely far" lighting source).
+    // the engine's only "infinitely far" lighting source). The directional
+    // clear-sky model below (see analyticSkyRadiance).
     glm::vec3 skyRadiance(const glm::vec3 &direction) const
     {
-        const float up = direction.y * 0.5f + 0.5f;
-        return glm::mix(ambientGround, ambientSky, up) * ambientIntensity;
+        return analyticSkyRadiance(direction, ambientSky * ambientIntensity, ambientGround * ambientIntensity,
+            sunDirection, sunRadiance());
     }
     glm::vec3 sunRadiance() const
     {
         return (hasSun && sunEnabled) ? sunColor * sunIntensity : glm::vec3(0.0f);
     }
 };
+
 
 // Copies the pbr provider's environment over `out` and reports its version;
 // returns false (leaving `out` untouched) when the provider is absent or its
@@ -433,5 +598,22 @@ inline glm::vec3 evaluateSh2IrradianceVec3(const float sh2[27], const Sh2BasisTe
         + k2 * (band2XY * terms.xy + band2YZ * terms.yz + band2ZZ * terms.zz3m1 + band2XZ * terms.xz
                  + band2XXYY * terms.xxmyy);
 }
+
+
+// ---- surface geometry constraints ------------------------------------------
+//
+// Both registries validate surface descriptions against the same bounds: an
+// attribute stride must hold its three floats and stay sane (an interleaved
+// vertex layout has no reason to jump pages between attributes; a smaller
+// stride would read past the attribute the index addresses).
+
+inline constexpr std::uint32_t minimumAttributeStrideBytes = 3u * sizeof(float);
+inline constexpr std::uint32_t maximumAttributeStrideBytes = 4096u;
+
+// Depth of the explicit traversal stack the two CPU BVH walkers share
+// (radiance_cache_scene / reflection_field_scene): large enough for the
+// deepest tree the builders emit for the registry's triangle caps, with the
+// pushes guarded by the same bound.
+inline constexpr std::uint32_t rayBvhTraversalStackSize = 96u;
 
 } // namespace engine::lighting

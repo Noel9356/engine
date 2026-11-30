@@ -23,7 +23,7 @@ namespace engine::skeletal_animation
 // module-wide pending-event counter.
 inline std::uint64_t clearPlayerEvents(PlayerRecord &player) noexcept
 {
-    const std::uint64_t dropped = std::min<std::uint64_t>(player.events.size(), std::numeric_limits<std::uint64_t>::max());
+    const std::uint64_t dropped = static_cast<std::uint64_t>(player.events.size());
     player.events.clear();
     player.eventQueueOverflowed = false;
     return dropped;

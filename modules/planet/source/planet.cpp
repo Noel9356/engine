@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <engine/util/hardware_info.hpp>
 #include <engine/planet/density.hpp>
 #include <engine/planet/meshing.hpp>
 #include <engine/planet/octree.hpp>
@@ -71,7 +72,7 @@ Planet::Planet(const PlanetGenerationParams &params)
     // least one (see requestBuild - the pool fully replaces the scheduler
     // path for chunk builds).
     const std::uint32_t threadCount = std::max(1u, std::min(params_.maxConcurrentBuilds,
-        static_cast<std::uint32_t>(std::thread::hardware_concurrency())));
+        util::logicalProcessorCount()));
     for (std::uint32_t index = 0; index < threadCount; ++index)
     {
         buildThreads_.emplace_back([this]() { buildWorkerLoop(); });
@@ -134,9 +135,16 @@ void Planet::update(const Vec3 &eyeLocal, const PlanetCullingVolume *culling)
     //    The culling volume joins the comparison: a camera that only ROTATES
     //    still changes which chunks the frustum can touch, so a changed
     //    volume reselects even at a pinned eye (the newly revealed ground
-    //    streams lazily as it appears - nothing is generated upfront).
+    //    streams lazily as it appears - nothing is generated upfront). The
+    //    plane count itself is part of the comparison: a volume that dropped
+    //    planes keeps a matching prefix, but the chunks those planes removed
+    //    from the old list stay wrongly culled until the eye moves again.
     const bool cullingPresent = culling != nullptr && culling->planeCount > 0;
     bool cullingChanged = cullingPresent != hasSelectionCulling_;
+    if (!cullingChanged && cullingPresent && culling->planeCount != selectionCulling_.planeCount)
+    {
+        cullingChanged = true;
+    }
     if (!cullingChanged && cullingPresent)
     {
         for (std::uint32_t plane = 0; plane < culling->planeCount && plane < 8u && !cullingChanged; ++plane)
@@ -358,9 +366,19 @@ void Planet::update(const Vec3 &eyeLocal, const PlanetCullingVolume *culling)
             const bool scaffoldFirst = coverageDeficitCount_ > 0;
             std::uint32_t fineRequests     = 0;
             std::uint32_t scaffoldRequests = 0;
+            // Candidates are marked `requested` as they are handed to
+            // requestBuild: the scaffold-first loop visits every scaffold
+            // entry first and the main loop then re-visits it; requestBuild
+            // dedupes the queue insert, but a second visit must not also
+            // count toward the request budgets (the counts feed both the
+            // budget gates and statistics_.chunksBuilding).
             const auto tryRequest = [this, &visible, &inflightBuilds, &fineRequests, &scaffoldRequests](
-                const BuildCandidate &candidate) -> bool
+                BuildCandidate &candidate) -> bool
             {
+                if (candidate.requested)
+                {
+                    return true; // already requested this pass; keep scanning
+                }
                 if (fineRequests >= params_.maxNewBuildsPerUpdate
                     && scaffoldRequests >= params_.lodScaffoldBuildsPerUpdate)
                 {
@@ -381,6 +399,7 @@ void Planet::update(const Vec3 &eyeLocal, const PlanetCullingVolume *culling)
                     // current selection has, and if the node itself is ever
                     // selected as a leaf the masked rebuild replaces it.
                     requestBuild(candidate.scaffold, ConformMask{});
+                    candidate.requested = true;
                     ++scaffoldRequests;
                 }
                 else
@@ -391,13 +410,14 @@ void Planet::update(const Vec3 &eyeLocal, const PlanetCullingVolume *culling)
                     }
                     const std::uint32_t visibleIndex = candidate.visibleIndex;
                     requestBuild(visible[visibleIndex], visibleMasks_[visibleIndex]);
+                    candidate.requested = true;
                     ++fineRequests;
                 }
                 return true;
             };
             if (scaffoldFirst)
             {
-                for (const BuildCandidate &candidate : candidates)
+                for (BuildCandidate &candidate : candidates)
                 {
                     if (!candidate.isScaffold)
                     {
@@ -409,7 +429,7 @@ void Planet::update(const Vec3 &eyeLocal, const PlanetCullingVolume *culling)
                     }
                 }
             }
-            for (const BuildCandidate &candidate : candidates)
+            for (BuildCandidate &candidate : candidates)
             {
                 if (!tryRequest(candidate))
                 {
@@ -648,8 +668,18 @@ Planet::AncestorCoverage Planet::sweepAncestorCoverage(const ChunkCoord &hole, c
             {
                 // The nearest finished ancestor is settled; record whether
                 // it may stand in (a too-wide stand-in closes the search -
-                // coarser ones are wider still).
-                coverage.nearestReady = fitsDistance ? ancestorKey : kNoCoverageStandIn;
+                // coarser ones are wider still). A stand-in that will be
+                // drawn also closes the scaffold purity: everything coarser
+                // overlaps its region, so no coarser node is pure.
+                if (fitsDistance)
+                {
+                    coverage.nearestReady = ancestorKey;
+                    pureClosed            = true;
+                }
+                else
+                {
+                    coverage.nearestReady = kNoCoverageStandIn;
+                }
             }
             else
             {
@@ -657,6 +687,12 @@ Planet::AncestorCoverage Planet::sweepAncestorCoverage(const ChunkCoord &hole, c
                 if (memoIt != ancestorFallbackMemo_.end() && memoIt->second.stamp == updateCount_)
                 {
                     coverage.nearestReady = memoIt->second.nearestReady;
+                    // A memoized drawable stand-in closes purity for exactly
+                    // the same reason the direct hit above does.
+                    if (coverage.nearestReady != 0 && coverage.nearestReady != kNoCoverageStandIn)
+                    {
+                        pureClosed = true;
+                    }
                 }
             }
         }
@@ -714,6 +750,14 @@ void Planet::planChunkCoverage(const ChunkCoord &coord, const Vec3 &eyeLocal)
     // the pass), the coverage-deficit count (per hole - it drives the
     // request loop's scaffold-first rule) and the scaffold build candidate
     // (deduplicated by the needed-scaffold set).
+    // A depth-0 hole (the root chunk itself) has no parent to sweep: it is
+    // its own hole, so it counts straight into the deficit and skips the
+    // parent-coverage machinery entirely.
+    if (coord.depth == 0)
+    {
+        ++coverageDeficitCount_;
+        return;
+    }
     const ChunkCoord parent       = ancestorOf(coord, coord.depth - 1u);
     const ChunkKey   parentKey    = makeChunkKey(parent.depth, parent.x, parent.y, parent.z);
     const auto       coverageSlot = parentCoverage_.find(parentKey);
@@ -1019,6 +1063,43 @@ void Planet::evictStaleMeshes()
         else
         {
             ++it;
+        }
+    }
+
+    // The coverage bookkeeping carries update stamps instead of being cleared
+    // (a streaming pass never reallocates), so entries nobody visited lately
+    // would otherwise accumulate for the planet's whole lifetime. A walking
+    // camera touches a new ancestor chain per region it crosses, so the two
+    // maps are pruned on the same cadence the cache scans run: entries whose
+    // stamp is older than the configured record lifetime are dead state (a
+    // later pass only ever matches stamps against ITS OWN update count), and
+    // dropping them keeps long sessions at the working-set size instead of
+    // the visited-history size. This mirrors the octree's own record pruning
+    // (nodeRecordLifetimeUpdates).
+    {
+        const std::uint64_t staleThreshold = updateCount_ > params_.nodeRecordLifetimeUpdates
+            ? updateCount_ - params_.nodeRecordLifetimeUpdates : 1;
+        for (auto it = readyLeafAncestorStamps_.begin(); it != readyLeafAncestorStamps_.end();)
+        {
+            if (it->second < staleThreshold)
+            {
+                it = readyLeafAncestorStamps_.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        for (auto it = ancestorFallbackMemo_.begin(); it != ancestorFallbackMemo_.end();)
+        {
+            if (it->second.stamp < staleThreshold)
+            {
+                it = ancestorFallbackMemo_.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
         }
     }
 

@@ -10,6 +10,8 @@ config_keys = [
     "file_asset_store.drop_after_read",
     "file_asset_store.eviction_policy",
     "file_asset_store.maximum_cached_assets",
+    "file_asset_store.maximum_catalog_bytes",
+    "file_asset_store.maximum_catalog_entries",
     "file_asset_store.maximum_file_size_mb",
     "file_asset_store.maximum_inflight_memory_mb",
     "file_asset_store.maximum_path_bytes",

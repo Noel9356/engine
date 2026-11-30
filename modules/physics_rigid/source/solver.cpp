@@ -324,6 +324,19 @@ void prepareJointConstraints(World &world, const StepContext &context, std::vect
         constraint.rB = anchorWorldB - bodyB.transform.position;
 
         const math::Quaternion relativeRotation = math::conjugate(bodyA.transform.rotation) * bodyB.transform.rotation;
+        // Assembly-relative deviation: the rotation from the creation frame
+        // to the current relative frame, expressed in body A's local frame
+        // (the frame axisLocalA lives in). Because a rotation of B about the
+        // joint axis lands on the LEFT of the relative rotation (and a
+        // rotation of A about the same axis cancels the same way), the
+        // deviation is relativeRotation * conjugate(reference) - the
+        // twist/swing of THAT quaternion measures the joint's motion away
+        // from the assembly pose, which is the frame the hinge fold limits,
+        // the ball-socket cone/twist limits, and the prismatic anti-swing
+        // rows are documented against. The prismatic slider displacement
+        // rebases the same way through sliderRestDistance.
+        const math::Quaternion assemblyDeviation
+            = math::normalize(relativeRotation * math::conjugate(joint.referenceRelativeRotation));
 
         if (constraint.kind == JointKind::Distance)
         {
@@ -383,11 +396,11 @@ void prepareJointConstraints(World &world, const StepContext &context, std::vect
             constraint.anchorMass[2] = 0.0;
             constraint.sliderDisplacement
                 = math::dot(anchorWorldB - anchorWorldA, constraint.sliderAxisWorld) - joint.sliderRestDistance;
-            constraint.twistAngle = math::twistAngleRadians(relativeRotation, joint.axisLocalA);
-            constraint.swingAngle = math::swingAngleRadians(relativeRotation, joint.axisLocalA);
+            constraint.twistAngle = math::twistAngleRadians(assemblyDeviation, joint.axisLocalA);
+            constraint.swingAngle = math::swingAngleRadians(assemblyDeviation, joint.axisLocalA);
             {
-                const math::Quaternion twist = math::twistComponent(relativeRotation, joint.axisLocalA);
-                const math::Quaternion swing = math::conjugate(twist) * relativeRotation;
+                const math::Quaternion twist = math::twistComponent(assemblyDeviation, joint.axisLocalA);
+                const math::Quaternion swing = math::conjugate(twist) * assemblyDeviation;
                 const math::Vec3       swingLocal{swing.x, swing.y, swing.z};
                 constraint.swingAxisWorld = math::lengthSquared(swingLocal) > 1.0e-12
                                               ? math::rotate(bodyA.transform.rotation, math::normalized(swingLocal))
@@ -426,9 +439,14 @@ void prepareJointConstraints(World &world, const StepContext &context, std::vect
                 constraint.weldMass[axisIndex] = effectiveAngularMass(
                     constraint.inverseInertiaA, constraint.inverseInertiaB, constraint.weldBasis[axisIndex]);
             }
-            const math::Quaternion frameDelta
-                = math::conjugate(joint.referenceRelativeRotation) * relativeRotation;
-            constraint.weldError = math::rotate(bodyA.transform.rotation, math::rotationVectorRadians(frameDelta));
+            // The weld error is the same assembly-relative deviation the
+            // other joints measure (relativeRotation * conjugate(reference),
+            // expressed in body A's local frame): composing the deviation in
+            // the opposite order conjugates the error axis by the reference
+            // rotation, which misdirects the per-row bias of the world-space
+            // weld rows below for any non-identity reference frame.
+            constraint.weldError
+                = math::rotate(bodyA.transform.rotation, math::rotationVectorRadians(assemblyDeviation));
         }
         else
         {
@@ -444,8 +462,8 @@ void prepareJointConstraints(World &world, const StepContext &context, std::vect
                     constraint.anchorBasis[axisIndex]);
             }
             constraint.hingeAxisWorld = math::rotate(bodyA.transform.rotation, joint.axisLocalA);
-            constraint.twistAngle     = math::twistAngleRadians(relativeRotation, joint.axisLocalA);
-            constraint.swingAngle     = math::swingAngleRadians(relativeRotation, joint.axisLocalA);
+            constraint.twistAngle     = math::twistAngleRadians(assemblyDeviation, joint.axisLocalA);
+            constraint.swingAngle     = math::swingAngleRadians(assemblyDeviation, joint.axisLocalA);
 
             // Anti-swing basis: two axes orthogonal to the hinge axis.
             {
@@ -459,11 +477,11 @@ void prepareJointConstraints(World &world, const StepContext &context, std::vect
             constraint.antiSwingMass[1] = effectiveAngularMass(
                 constraint.inverseInertiaA, constraint.inverseInertiaB, constraint.antiSwingBasis[1]);
 
-            // Swing direction: the local swing tilt of body B relative to the
-            // hinge axis, expressed in world space.
+            // Swing direction: the local swing tilt of body B relative to
+            // the hinge axis, expressed in world space.
             {
-                const math::Quaternion twist = math::twistComponent(relativeRotation, joint.axisLocalA);
-                const math::Quaternion swing = math::conjugate(twist) * relativeRotation;
+                const math::Quaternion twist = math::twistComponent(assemblyDeviation, joint.axisLocalA);
+                const math::Quaternion swing = math::conjugate(twist) * assemblyDeviation;
                 const math::Vec3       swingLocal{swing.x, swing.y, swing.z};
                 constraint.swingAxisWorld = math::lengthSquared(swingLocal) > 1.0e-12
                                               ? math::rotate(bodyA.transform.rotation, math::normalized(swingLocal))
@@ -472,6 +490,12 @@ void prepareJointConstraints(World &world, const StepContext &context, std::vect
 
             constraint.limitMass = effectiveAngularMass(
                 constraint.inverseInertiaA, constraint.inverseInertiaB, constraint.hingeAxisWorld);
+            // The cone row acts about the swing axis, so its effective mass
+            // must be computed about that axis (an angular row's mass depends
+            // on its own axis); the twist row keeps limitMass about the
+            // hinge/twist axis.
+            constraint.swingLimitMass = effectiveAngularMass(
+                constraint.inverseInertiaA, constraint.inverseInertiaB, constraint.swingAxisWorld);
             constraint.motorMass = constraint.limitMass;
         }
 
@@ -1096,7 +1120,7 @@ void solveJointVelocityIteration(
         else if (joint.description.limitsEnabled)
         {
             // Ball-socket cone/twist limits.
-            if (constraint.limitMass > 0.0)
+            if (constraint.limitMass > 0.0 || constraint.swingLimitMass > 0.0)
             {
                 const double coneViolation = constraint.swingAngle - joint.description.coneHalfAngleRadians;
                 if (coneViolation > 0.0)
@@ -1105,7 +1129,7 @@ void solveJointVelocityIteration(
                         = math::dot(bodyB.angularVelocity - bodyA.angularVelocity, constraint.swingAxisWorld);
                     const double bias
                         = (settings.jointBaumgarteFactor * inverseDeltaTime) * std::clamp(coneViolation, 0.0, 0.2);
-                    double impulseLambda    = -(relativeSpeed + bias) * constraint.limitMass;
+                    double impulseLambda    = -(relativeSpeed + bias) * constraint.swingLimitMass;
                     impulseLambda           = std::min(impulseLambda, 0.0);
                     const double oldImpulse = joint.swingLimitImpulse;
                     joint.swingLimitImpulse = oldImpulse + impulseLambda;
@@ -1234,6 +1258,24 @@ void solveContactPositionIteration(
             applyAngularDisplacement(bodyB, angularB * -1.0);
         }
     }
+}
+
+void resetJointWarmStart(Joint &joint)
+{
+    joint.ballSocketImpulse         = math::Vec3{};
+    joint.antiSwingImpulse1         = 0.0;
+    joint.antiSwingImpulse2         = 0.0;
+    joint.limitImpulse              = 0.0;
+    joint.swingLimitImpulse         = 0.0;
+    joint.motorImpulse              = 0.0;
+    joint.distanceImpulse           = 0.0;
+    joint.sliderLimitImpulse        = 0.0;
+    joint.sliderTranslationImpulse[0] = 0.0;
+    joint.sliderTranslationImpulse[1] = 0.0;
+    joint.prismaticTwistImpulse     = 0.0;
+    joint.weldImpulses[0]           = 0.0;
+    joint.weldImpulses[1]           = 0.0;
+    joint.weldImpulses[2]           = 0.0;
 }
 
 } // namespace engine::physics_rigid

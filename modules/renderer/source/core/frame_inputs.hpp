@@ -48,19 +48,24 @@ public:
 
     // The radiance_cache probe grid: pushed when its version changes and clamped
     // to maxGiProbes (the bound the Vulkan storage buffer is sized for). A
-    // disabled hook or missing capability pushes an empty grid once, which
-    // keeps the legacy hemispheric ambient.
+    // disabled hook or missing capability holds the empty grid (the backends'
+    // constructed state; a feed that goes quiet after it was live pushes the
+    // empty grid once), which keeps the legacy hemispheric ambient.
     void pushProbeGrid(RenderBackend &backend, const radiance_cache::RadianceCacheCapability *radianceCache, bool enabled);
 
     // The reflection_field screen-space field: pushed when its version or
-    // dimensions change. A disabled hook or missing capability pushes an
-    // empty field once, which keeps the pre-hook specular.
+    // dimensions change. A disabled hook or missing capability holds the
+    // empty field (the backends' constructed state; a feed that goes quiet
+    // after it was live pushes the empty field once), which keeps the
+    // pre-hook specular.
     void pushReflectionField(RenderBackend &backend, const reflection_field::ReflectionFieldCapability *reflectionField,
         bool enabled);
 
     // The radiance_cache screen-space gather field: pushed when its version or
-    // dimensions change. A disabled hook or missing capability pushes an
-    // empty field once, which keeps the probe-walk ambient.
+    // dimensions change. A disabled hook or missing capability holds the
+    // empty field (the backends' constructed state; a feed that goes quiet
+    // after it was live pushes the empty field once), which keeps the
+    // probe-walk ambient.
     void pushGatherField(RenderBackend &backend, const radiance_cache::RadianceGatherCapability *gather, bool enabled);
 
 private:

@@ -77,7 +77,16 @@ bool sampleClipInternal(const ClipRecord &clipRecord, const SkeletonRecord &skel
 
     const auto       &bindPose   = skeleton.bindPose;
     const std::uint32_t jointCount = static_cast<std::uint32_t>(bindPose.size());
-    if (output == nullptr || capacity < jointCount)
+    // Capacity is the only BufferTooSmall condition; a null output pointer is
+    // an invalid description, matching the taxonomy every sibling operation
+    // in this module reports (blendPoses, buildInverseBindPose, root motion).
+    if (output == nullptr)
+    {
+        if (error != nullptr)
+            *error = AnimationError::InvalidDescription;
+        return false;
+    }
+    if (capacity < jointCount)
     {
         if (error != nullptr)
             *error = AnimationError::BufferTooSmall;
@@ -208,8 +217,8 @@ bool extractRootMotionInternal(const ClipRecord &clip, const SkeletonRecord &ske
             return false;
         }
 
-        float inverseStart[4] = {-start.rotation[0], -start.rotation[1],
-            -start.rotation[2], start.rotation[3]};
+        float inverseStart[4];
+        conjugateQuaternion(start.rotation, inverseStart);
         normalizeQuaternion(inverseStart);
         const float delta[3] = {end.translation[0] - start.translation[0],
             end.translation[1] - start.translation[1], end.translation[2] - start.translation[2]};

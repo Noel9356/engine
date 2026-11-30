@@ -36,14 +36,12 @@ namespace radiance_cache
 namespace
 {
 
-constexpr std::uint32_t traversalStackSize = 96;
+constexpr std::uint32_t traversalStackSize = engine::lighting::rayBvhTraversalStackSize;
 
-// Traversal of one surface's local-space BVH. AnyHit stops at the first
-// accepted hit (shadows); otherwise ray.tMax shrinks to the closest hit.
-// The caller passes the ray's precomputed inverse direction: rays against an
-// identity-transform surface reuse the top-level inverse, so only
-// transformed surfaces pay the three divisions again.
-template <bool AnyHit>
+// Traversal of one surface's local-space BVH; ray.tMax shrinks to the
+// closest hit. The caller passes the ray's precomputed inverse direction:
+// rays against an identity-transform surface reuse the top-level inverse, so
+// only transformed surfaces pay the three divisions again.
 bool traverseSurface(const GiSurfaceGeometry &geometry, GiRay &ray, const glm::vec3 &inverseDirection,
     std::uint32_t &outTriangle, glm::vec3 &outBarycentric)
 {
@@ -72,10 +70,6 @@ bool traverseSurface(const GiSurfaceGeometry &geometry, GiRay &ray, const glm::v
                 glm::vec3 barycentric{};
                 if (rayTriangle(ray, triangles[local], t, barycentric))
                 {
-                    if constexpr (AnyHit)
-                    {
-                        return true;
-                    }
                     ray.tMax        = t;
                     outTriangle     = triangles[local].triangle;
                     outBarycentric  = barycentric;
@@ -179,7 +173,6 @@ LocalShading localShadingAt(const GiSurfaceGeometry &geometry, std::uint32_t tri
 }
 
 // Traces one world ray through the top-level BVH and the surface BVHs.
-template <bool AnyHit>
 SurfaceHit traceSurfaces(const GiPipelineState &state, const GiRay &worldRay, std::uint32_t excludedSurface)
 {
     SurfaceHit result;
@@ -251,16 +244,12 @@ SurfaceHit traceSurfaces(const GiPipelineState &state, const GiRay &worldRay, st
                     bestT * directionLength};
                 std::uint32_t triangle = 0;
                 glm::vec3     barycentric{};
-                if (traverseSurface<AnyHit>(surface.geometry, localRay,
+                if (traverseSurface(surface.geometry, localRay,
                         surface.localIsWorld ? inverseDirection : safeInverseDirection(localRay.direction), triangle,
                         barycentric))
                 {
                     result.hit          = true;
                     result.surfaceIndex = surfaceIndex;
-                    if constexpr (AnyHit)
-                    {
-                        return result;
-                    }
                     bestT                = localRay.tMax / directionLength;
                     result.t             = bestT;
                     result.triangleIndex = triangle;
@@ -326,7 +315,7 @@ SurfaceHit traceSurfaces(const GiPipelineState &state, const GiRay &worldRay, st
 
 GiHit traceScene(const GiPipelineState &state, const GiRay &ray)
 {
-    const SurfaceHit surfaceHit = traceSurfaces<false>(state, ray, noSurface);
+    const SurfaceHit surfaceHit = traceSurfaces(state, ray, noSurface);
     GiHit            result;
     result.hit           = surfaceHit.hit;
     result.t             = surfaceHit.t;
@@ -373,7 +362,7 @@ GiHit traceScene(const GiPipelineState &state, const GiRay &ray)
 // and card capture applies the same local-space rule.
 GiShadingHit traceSceneShading(const GiPipelineState &state, const GiRay &ray)
 {
-    const SurfaceHit surfaceHit = traceSurfaces<false>(state, ray, noSurface);
+    const SurfaceHit surfaceHit = traceSurfaces(state, ray, noSurface);
     GiShadingHit     result;
     result.hit          = surfaceHit.hit;
     result.surfaceIndex = surfaceHit.surfaceIndex;
@@ -409,7 +398,7 @@ float traceSceneTransmittance(const GiPipelineState &state, const GiRay &ray)
     const std::uint32_t budget = state.settings.maxTransmissionSegments + 1u;
     for (std::uint32_t segment = 0; segment < budget; ++segment)
     {
-        const SurfaceHit surfaceHit = traceSurfaces<false>(state, remaining, noSurface);
+        const SurfaceHit surfaceHit = traceSurfaces(state, remaining, noSurface);
         if (!surfaceHit.hit)
         {
             return transmittance;
@@ -474,8 +463,10 @@ void buildSurfaceGeometry(GiSurfaceGeometry &geometry, const GiSurfaceDescriptio
         fail(GiError::InvalidDescription);
         return;
     }
-    constexpr std::uint32_t minimumAttributeStrideBytes = 3 * sizeof(float);
-    constexpr std::uint32_t maximumAttributeStrideBytes = 4096;
+    // Stride bounds come from the shared ray core (identical in
+    // reflection_field's registry).
+    constexpr std::uint32_t minimumAttributeStrideBytes = engine::lighting::minimumAttributeStrideBytes;
+    constexpr std::uint32_t maximumAttributeStrideBytes = engine::lighting::maximumAttributeStrideBytes;
     if (description.positionStrideBytes % sizeof(float) != 0
         || (description.positionStrideBytes != 0
             && (description.positionStrideBytes < minimumAttributeStrideBytes
@@ -1002,10 +993,19 @@ struct CardCandidate
 };
 
 // Six face cards at the given texel density, with faces longer than the axis
-// limit subdivided so every piece stays within it.
+// limit subdivided so every piece stays within it. A face whose full
+// subdivision would materialize more pieces than the per-face bound is
+// instead clamped to the axis limit unsplit: the clamped face keeps every
+// texel inside the documented budget shape (the density the per-surface
+// budget lowering would have picked anyway) without ever materializing the
+// millions of candidates the unclamped split count implies.
 std::vector<CardCandidate> buildCardCandidates(const glm::vec3 &boundsMin, const glm::vec3 &boundsMax,
     const glm::vec3 &extent, const glm::vec3 &axisScale, float density, std::uint32_t maxAxisTexels)
 {
+    // Bound on one face's split product: enough that a surface at the
+    // default per_surface_max (12) still subdivides normally, while an
+    // extreme density/extent combination cannot explode the candidate set.
+    constexpr std::uint32_t maxFacePieces = 64;
     std::vector<CardCandidate> pieces;
     pieces.reserve(12);
     for (std::uint32_t axis = 0; axis < 3; ++axis)
@@ -1045,6 +1045,20 @@ std::vector<CardCandidate> buildCardCandidates(const glm::vec3 &boundsMin, const
             while (face.texelHeight / splitV > maxAxisTexels)
             {
                 ++splitV;
+            }
+            if (splitU > maxFacePieces || splitV > maxFacePieces
+                || static_cast<std::uint64_t>(splitU) * splitV > maxFacePieces)
+            {
+                // The subdivision would materialize more pieces than the
+                // bound: resolve the face unsplit at the axis cap instead
+                // (the same coverage the documented density lowering buys -
+                // the per-surface texel budget loop then lowers further as
+                // needed), so one registration can never allocate a
+                // multi-million-candidate transient set.
+                face.texelWidth  = std::min(face.texelWidth, maxAxisTexels);
+                face.texelHeight = std::min(face.texelHeight, maxAxisTexels);
+                pieces.push_back(face);
+                continue;
             }
             if (splitU * splitV == 1)
             {
@@ -1563,7 +1577,7 @@ void captureCardTexels(const GiSurface &surface, GiCard &card, std::uint32_t tex
             }
             std::uint32_t triangle = 0;
             glm::vec3     barycentric{};
-            if (!traverseSurface<false>(geometry, ray, inverseInward, triangle, barycentric))
+            if (!traverseSurface(geometry, ray, inverseInward, triangle, barycentric))
             {
                 break;
             }

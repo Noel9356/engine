@@ -1,10 +1,11 @@
 // Context lifetime, frame lifecycle, draw-data extraction.
 //
 // Implements the create/destroy/beginFrame/endFrame/drawData/captureState
-// surface and the internal helpers (findContext, makeCurrent, clearDrawData,
-// copyDrawData) the other ui_* TUs rely on. Validates the public
-// UiContextDescription and UiFrameDescription and resolves defaults through
-// the module state so contexts stay self-contained once published.
+// surface and the internal helpers (findContext, resolveContext, frameContext,
+// makeCurrent, clearDrawData, copyDrawData) the other ui_* TUs rely on.
+// Validates the public UiContextDescription and UiFrameDescription and
+// resolves defaults through the module state so contexts stay self-contained
+// once published.
 
 #include "ui_backend.hpp"
 
@@ -36,6 +37,32 @@ UiContextRecord *findContext(UiModuleState &state, UiContextHandle handle) noexc
     }
     return iterator->second.get();
 }
+
+// Resolves a context owned by the calling thread and makes it the current
+// ImGui context; the shared prefix of every backend entry that talks to
+// ImGui. Dropping the call after a failed argument check leaves the context
+// current, which is harmless: no ImGui call follows.
+UiContextRecord *resolveContext(UiModuleState &state, UiContextHandle handle)
+{
+    UiContextRecord *record = findContext(state, handle);
+    if (record != nullptr)
+    {
+        makeCurrent(*record);
+    }
+    return record;
+}
+
+// resolveContext plus an active frame: the shared guard of every widget
+// helper. ImGui calls are only legal between NewFrame and Render.
+UiContextRecord *frameContext(UiModuleState &state, UiContextHandle handle)
+{
+    UiContextRecord *record = resolveContext(state, handle);
+    return inFrame(record) ? record : nullptr;
+}
+
+// The context table lives in the module state but owns UiContextRecord
+// objects; the destructor is defined here, where the record is complete.
+UiModuleState::~UiModuleState() = default;
 
 bool inFrame(const UiContextRecord *context) noexcept
 {
@@ -168,38 +195,51 @@ bool copyDrawData(UiContextRecord &context)
     return true;
 }
 
+// Resolves the creation defaults: a null description takes the module
+// configuration wholesale; a non-null description keeps every caller-set
+// field while zero-valued draw-data capacities fall back to the configured
+// defaults. The result is validated after the fallbacks, so an invalid
+// caller value (a non-positive scale, a reserve above its maximum) still
+// fails the context creation.
 bool resolveContextDescription(const UiContextDescription *description, UiContextDescription &resolved,
     const UiModuleState &state) noexcept
 {
     if (description != nullptr)
     {
         resolved = *description;
+        if (resolved.reserveVertices == 0)
+            resolved.reserveVertices = state.configuration.reserveVertices;
+        if (resolved.reserveIndices == 0)
+            resolved.reserveIndices = state.configuration.reserveIndices;
+        if (resolved.reserveCommands == 0)
+            resolved.reserveCommands = state.configuration.reserveCommands;
+        if (resolved.maximumVertices == 0)
+            resolved.maximumVertices = state.configuration.maximumVertices;
+        if (resolved.maximumIndices == 0)
+            resolved.maximumIndices = state.configuration.maximumIndices;
+        if (resolved.maximumCommands == 0)
+            resolved.maximumCommands = state.configuration.maximumCommands;
     }
     else
     {
-        resolved = UiContextDescription{};
-        resolved.initialStyle    = state.defaultStyle;
-        resolved.defaultFontSize = state.defaultFontSize;
+        resolved                     = UiContextDescription{};
+        resolved.initialStyle        = state.configuration.defaultStyle;
+        resolved.defaultFontSize     = state.configuration.defaultFontSize;
+        resolved.globalScale         = state.configuration.globalScale;
+        resolved.keyboardNavigation  = state.configuration.keyboardNavigation;
+        resolved.gamepadNavigation   = state.configuration.gamepadNavigation;
+        resolved.reserveVertices     = state.configuration.reserveVertices;
+        resolved.reserveIndices      = state.configuration.reserveIndices;
+        resolved.reserveCommands     = state.configuration.reserveCommands;
+        resolved.maximumVertices     = state.configuration.maximumVertices;
+        resolved.maximumIndices      = state.configuration.maximumIndices;
+        resolved.maximumCommands     = state.configuration.maximumCommands;
     }
 
     if (!std::isfinite(resolved.globalScale) || resolved.globalScale <= 0.0f)
         return false;
     if (!std::isfinite(resolved.defaultFontSize) || resolved.defaultFontSize < 0.0f)
         return false;
-
-    if (resolved.reserveVertices == 0)
-        resolved.reserveVertices = 4096;
-    if (resolved.reserveIndices == 0)
-        resolved.reserveIndices = 8192;
-    if (resolved.reserveCommands == 0)
-        resolved.reserveCommands = 256;
-    if (resolved.maximumVertices == 0)
-        resolved.maximumVertices = 1'048'576;
-    if (resolved.maximumIndices == 0)
-        resolved.maximumIndices = 2'097'152;
-    if (resolved.maximumCommands == 0)
-        resolved.maximumCommands = 65'536;
-
     if (resolved.reserveVertices > resolved.maximumVertices || resolved.reserveIndices > resolved.maximumIndices
         || resolved.reserveCommands > resolved.maximumCommands)
     {
@@ -224,8 +264,9 @@ bool validFrameDescription(const UiFrameDescription &description) noexcept
 // system in its frame path.
 static bool resolveIniPolicy(UiContextRecord &record, const UiModuleState &state) noexcept
 {
-    ImGuiIO &io = ImGui::GetIO();
-    if (!state.saveWindowLayout)
+    const UiModuleConfiguration &configuration = state.configuration;
+    ImGuiIO                     &io            = ImGui::GetIO();
+    if (!configuration.saveWindowLayout)
     {
         io.IniFilename = nullptr;
         return false;
@@ -244,18 +285,15 @@ static bool resolveIniPolicy(UiContextRecord &record, const UiModuleState &state
     {
         record.iniFilenameStorage = contextPath;
     }
-    else if (!state.iniFilename.empty())
+    else if (!configuration.iniFilename.empty())
     {
-        record.iniFilenameStorage = state.iniFilename;
+        record.iniFilenameStorage = configuration.iniFilename;
     }
     else
     {
-        // save_window_layout=true and no explicit path: let ImGui pick its
-        // default ("imgui.ini" next to the executable).
-        io.IniFilename = nullptr;
-        // Override after the fact: ImGui's default uses a static buffer that
-        // we cannot safely capture, so we fall back to a fixed name stored
-        // in the record to keep ownership clear.
+        // save_window_layout=true and no explicit path: pin ImGui's default
+        // name ("imgui.ini") in the record, where it stays owned and alive
+        // for the context's lifetime.
         record.iniFilenameStorage = "imgui.ini";
     }
 
@@ -263,9 +301,10 @@ static bool resolveIniPolicy(UiContextRecord &record, const UiModuleState &state
     return true;
 }
 
-// Creates a context. A null description uses the defaults; zero-valued
-// reserve/maximum fields fall back to the same defaults; reserve above
-// maximum is rejected. The first context fixes the owner thread for all.
+// Creates a context. A null description uses the configured defaults; zero-
+// valued reserve/maximum fields fall back to the configured defaults;
+// reserve above maximum is rejected. The first context fixes the owner
+// thread for all.
 UiContextHandle createContext(UiModuleState &state, const UiContextDescription *description, UiError *error)
 {
     setError(error, UiError::None);
@@ -297,13 +336,24 @@ UiContextHandle createContext(UiModuleState &state, const UiContextDescription *
         return invalidUiContext;
     }
 
-    auto record         = std::make_unique<UiContextRecord>();
-    record->ownerThread = currentThread;
-    record->description = resolved;
-    record->vertices.reserve(resolved.reserveVertices);
-    record->indices.reserve(resolved.reserveIndices);
-    record->commands.reserve(resolved.reserveCommands);
-    record->native = ImGui::CreateContext();
+    auto record = std::make_unique<UiContextRecord>();
+    try
+    {
+        record->ownerThread = currentThread;
+        record->description = resolved;
+        record->vertices.reserve(resolved.reserveVertices);
+        record->indices.reserve(resolved.reserveIndices);
+        record->commands.reserve(resolved.reserveCommands);
+        record->native = ImGui::CreateContext();
+    }
+    catch (...)
+    {
+        // Allocation failures (an oversized reserve trips length_error, OOM
+        // trips bad_alloc) must not escape the capability boundary; the
+        // unique_ptr unwinds the half-built record.
+        setError(error, UiError::CreationFailed);
+        return invalidUiContext;
+    }
     if (record->native == nullptr)
     {
         setError(error, UiError::CreationFailed);
@@ -326,15 +376,25 @@ UiContextHandle createContext(UiModuleState &state, const UiContextDescription *
     io.BackendRendererName = "engine_ui_draw_data";
     io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
     resolveIniPolicy(*record, state);
-    if (resolved.defaultFontSize > 0.0f)
+    try
     {
-        ImFontConfig fontConfig{};
-        fontConfig.SizePixels = resolved.defaultFontSize;
-        record->fonts.emplace(defaultUiFont, io.Fonts->AddFontDefault(&fontConfig));
+        if (resolved.defaultFontSize > 0.0f)
+        {
+            ImFontConfig fontConfig{};
+            fontConfig.SizePixels = resolved.defaultFontSize;
+            record->fonts.emplace(defaultUiFont, io.Fonts->AddFontDefault(&fontConfig));
+        }
+        else
+        {
+            record->fonts.emplace(defaultUiFont, io.Fonts->AddFontDefault());
+        }
     }
-    else
+    catch (...)
     {
-        record->fonts.emplace(defaultUiFont, io.Fonts->AddFontDefault());
+        // The map insert can throw; report it as a creation failure instead
+        // of letting the exception cross the capability boundary.
+        setError(error, UiError::CreationFailed);
+        return invalidUiContext;
     }
 
     try
@@ -371,8 +431,8 @@ void destroyContext(UiModuleState &state, UiContextHandle handle)
 }
 
 // Starts a frame: validates the description, clamps deltaSeconds to
-// [1 ms, 0.25 s] for ImGui's timers, clears the previous frame's draw data,
-// and calls ImGui::NewFrame().
+// [1 ms, 0.25 s] for ImGui's timers, makes sure the font atlas is built,
+// clears the previous frame's draw data, and calls ImGui::NewFrame().
 bool beginFrame(UiModuleState &state, UiContextHandle handle, const UiFrameDescription *description, UiError *error)
 {
     setError(error, UiError::None);
@@ -397,6 +457,17 @@ bool beginFrame(UiModuleState &state, UiContextHandle handle, const UiFrameDescr
     io.DisplaySize             = ImVec2(description->displayWidth, description->displayHeight);
     io.DisplayFramebufferScale = ImVec2(description->framebufferScaleX, description->framebufferScaleY);
     io.DeltaTime               = std::clamp(description->deltaSeconds, 1.0f / 1000.0f, 0.25f);
+    // ImGui's NewFrame asserts a built font atlas; a build the asserts-off
+    // backend never sees leaves the first frame crashing inside the renderer
+    // instead. The default font at creation and every addFont* path keep the
+    // atlas built; rebuild defensively here (a frame is never active at this
+    // point, so ImGui's build lock cannot apply) and fail the frame cleanly
+    // when the atlas cannot be built.
+    if (!io.Fonts->IsBuilt() && !io.Fonts->Build())
+    {
+        setError(error, UiError::CreationFailed);
+        return false;
+    }
     clearDrawData(*record);
     ImGui::NewFrame();
     record->frameActive = true;

@@ -17,6 +17,11 @@ namespace engine
 namespace manifest_readers
 {
 
+// Sanity bound on one string-array field. The largest legitimate list today
+// is the planet module's config_keys (one entry per recognized key); the
+// 1 MiB manifest cap bounds the real size, this just rejects runaway arrays.
+inline constexpr std::size_t maximumArrayEntries = 512u;
+
 inline std::string describeLocation(const char *manifestLabel, const std::filesystem::path &manifestPath)
 {
     return std::string(manifestLabel) + " '" + manifestPath.string() + "'";
@@ -86,9 +91,10 @@ inline bool readStringArray(const toml::table &table, const std::string &key, st
         errorMessage = describeLocation(manifestLabel, manifestPath) + " key '" + key + "' must be an array of strings";
         return false;
     }
-    if (arrayValue->size() > 256u)
+    if (arrayValue->size() > maximumArrayEntries)
     {
-        errorMessage = describeLocation(manifestLabel, manifestPath) + " key '" + key + "' exceeds 256 entries";
+        errorMessage = describeLocation(manifestLabel, manifestPath) + " key '" + key + "' exceeds "
+                     + std::to_string(maximumArrayEntries) + " entries";
         return false;
     }
     for (const toml::node &element : *arrayValue)

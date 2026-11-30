@@ -75,13 +75,9 @@ struct StlTriangle
 bool importStlFile(const std::filesystem::path &path, ModelRecord &record, const ModelLoadOptions &options,
     const ModelTransform &transform, ModelLoadError *error)
 {
-    std::error_code     fileError;
-    const std::uint64_t fileSize = std::filesystem::file_size(path, fileError);
-    if (fileError)
-    {
-        reportError(error, ModelLoadError::ParseFailed);
+    std::uint64_t       fileSize = 0;
+    if (!statSourceFile(path, fileSize, error))
         return false;
-    }
 
     ModelPart part;
     part.name = path.stem().string();
@@ -427,23 +423,15 @@ bool importStlFile(const std::filesystem::path &path, ModelRecord &record, const
     {
         reverseTriangleWinding(part.indices);
     }
-    if (options.importMaterials)
-    {
-        part.triangleMaterials.assign(static_cast<std::size_t>(triangleCount), invalidMaterial);
-    }
+    // STL carries no materials; triangle slots follow the importer convention.
+    fillInvalidTriangleMaterials(part, options.importMaterials);
     // Smooth mode replaces every per-face normal with the accumulated smooth one.
     if (smooth)
     {
-        std::vector<float> smoothNormals;
-        if (!accumulateIndexedSmoothNormals(part.vertices, part.indices, smoothNormals))
+        if (!applySmoothNormals(part.vertices, part.indices))
         {
             reportError(error, ModelLoadError::ParseFailed);
             return false;
-        }
-        for (std::size_t vertex = 0; vertex < part.vertices.size() / renderer::meshVertexFloatCount; ++vertex)
-        {
-            std::copy_n(
-                smoothNormals.data() + vertex * 3, 3, part.vertices.data() + vertex * renderer::meshVertexFloatCount + 3);
         }
     }
     record.parts.push_back(std::move(part));

@@ -31,6 +31,7 @@ engine_add_application(
     direct_lighting
     radiance_cache
     reflection_field
+    render_graph
     LIBRARIES
     engine_dep_glm
     CONFIG_DIRECTORY

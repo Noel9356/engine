@@ -1,8 +1,13 @@
 // File-reading helper: stat, read, and optional SHA-256 verification.
 //
-// On Linux, reads through an opened descriptor with O_NOFOLLOW (defensive
-// against symlink replacement between canonicalization and read) and
-// optional posix_fadvise hints. On other platforms, uses std::ifstream.
+// On Linux, reads through an opened descriptor: the open walks the path
+// component by component refusing symbolic links everywhere (every
+// intermediate directory with O_NOFOLLOW|O_DIRECTORY, the final component
+// with O_NOFOLLOW), so a component swapped for a symlink between
+// canonicalization and read is rejected instead of followed, and optional
+// posix_fadvise hints ride the descriptor. Permission failures are
+// reported as read failures rather than missing files. On other platforms,
+// uses std::ifstream.
 // The loader never touches the cache's budget counters; the module
 // orchestrates reserve → load → commit through the cache's budget hooks.
 

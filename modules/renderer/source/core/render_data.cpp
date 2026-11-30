@@ -343,6 +343,15 @@ bool prepareMeshData(const MeshDescription &source, PreparedMeshData &prepared, 
             reportError(error, RenderError::InvalidMesh);
             return false;
         }
+        // The float count is the vertex count times the canonical layout's
+        // stride; guarding the multiply before it runs keeps a hostile count
+        // from wrapping size_t into a small value that passes the max_size()
+        // check below (the strided branch above guards its own multiply).
+        if (source.vertexCount > std::numeric_limits<std::size_t>::max() / meshVertexFloatCount)
+        {
+            reportError(error, RenderError::InvalidMesh);
+            return false;
+        }
         const std::size_t floatCount = static_cast<std::size_t>(source.vertexCount) * meshVertexFloatCount;
         if (floatCount > prepared.vertices.max_size())
         {
@@ -412,6 +421,13 @@ bool prepareMeshData(const MeshDescription &source, PreparedMeshData &prepared, 
             return false;
         }
 
+        // Same multiply belt as the canonical branch above (a 32-bit size_t
+        // could wrap vertexCount * stride into a passing small value).
+        if (source.vertexCount > std::numeric_limits<std::size_t>::max() / meshVertexFloatCount)
+        {
+            reportError(error, RenderError::InvalidMesh);
+            return false;
+        }
         const std::size_t vertexFloatCount = static_cast<std::size_t>(source.vertexCount) * meshVertexFloatCount;
         if (vertexFloatCount > prepared.vertices.max_size())
         {

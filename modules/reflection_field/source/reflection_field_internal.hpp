@@ -183,6 +183,24 @@ struct ReflectionSettings
     // structure survives the clamp).
     float         temporalStrength       = 0.99f;
 
+    // Disocclusion gate of the temporal reprojection (see
+    // temporal.reprojection_depth_tolerance): a history texel whose depth
+    // differs from the current texel by more than this fraction of the
+    // larger depth is a different surface and its history is rejected.
+    float         reprojectionDepthTolerance = 0.1f;
+    // History-restart bound of the temporal accumulation (see
+    // temporal.change_sigma): a whole-neighborhood mean that moved more
+    // than this many standard errors of the mean (with a small absolute
+    // floor for near-uniform neighborhoods) marks the texel relit and
+    // restarts its accumulation, trading relight responsiveness against
+    // surviving single-draw fireflies.
+    float         temporalChangeSigma    = 2.5f;
+    // History weight cap for texels on dynamic surfaces (see
+    // temporal.dynamic_strength_cap): dynamic content cannot reproject, so
+    // its history is capped near a two-frame mean - fresh enough to follow
+    // motion, long enough to average the lobe jitter.
+    float         temporalDynamicStrengthCap = 0.55f;
+
     // Wall-clock budget for the whole evaluate (update_budget_milliseconds).
     // 0 traces every texel every frame (the fixed pipeline); a positive
     // value engages the adaptive stride governor: the measured evaluate cost
@@ -192,12 +210,6 @@ struct ReflectionSettings
     double        updateBudgetMilliseconds = 0.0;
     float         neighborhoodClampSigma = 1.0f;
 
-    // Angular radius of the sun disc the reflection module's sky answer
-    // carries (the scene's visible sun geometry is excluded from tracing by
-    // the environment contract, so a mirror surface catches the sun only
-    // through this analytic disc).
-    float         skySunDiscDegrees      = 2.3f;
-
     // Luminance variance threshold above which the bilateral filter smooths.
     float         varianceThreshold      = 0.02f;
 
@@ -206,6 +218,19 @@ struct ReflectionSettings
     std::uint32_t spatialReuseRadius     = 1;
     bool          bilateralEnabled       = true;
     std::uint32_t bilateralRadius        = 2;
+
+    // Same-surface plane distance gate (meters) of the spatial reuse and
+    // the mirror-band footprint walks (see filter.plane_tolerance_m): a
+    // neighbor whose position deviates from the texel's plane by more than
+    // this tolerance times the neighbor distance belongs to a different
+    // surface and does not join the average. The radiance_cache gather's
+    // plane_depth_tolerance is the same rule for the indirect field.
+    float         filterPlaneTolerance   = 0.1f;
+    // Normal-similarity dot gate of the spatial reuse (see
+    // filter.normal_similarity): neighbors facing away from the texel's
+    // normal by more than this cosine are curved-away geometry whose
+    // reflection answer differs, and are excluded.
+    float         filterNormalSimilarity = 0.75f;
 
     std::uint32_t referenceSamples       = 16;
 };
@@ -750,7 +775,14 @@ struct RfChainDeferredHit
     std::uint32_t hitTexel = 0;
     glm::vec3     tint{1.0f};
 };
-inline constexpr std::uint32_t rfChainDeferredCapacity = 8u;
+// One deferred entry per screen-trace terminal of a chain, and every
+// interface split doubles the leaves, so the array must hold 2^S entries
+// for a budget of S segments. The configuration clamps the budget to 4
+// (see trace.max_transmission_segments), and the array carries the
+// matching 16 leaf slots; a chain that exhausts the array falls back to
+// the all-off block exactly as a capacity-exhausted frame does.
+inline constexpr std::uint32_t rfChainDeferredCapacity = 16u;
+inline constexpr std::uint32_t rfMaxTransmissionSegments = 4u;
 struct RfChainResolve
 {
     glm::vec3           radiance{0.0f};

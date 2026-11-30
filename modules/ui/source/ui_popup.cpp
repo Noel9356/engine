@@ -20,174 +20,155 @@ namespace backend
 
 void openPopup(UiModuleState &state, UiContextHandle handle, const char *name, UiPopupFlags flags)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || name == nullptr)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || name == nullptr)
         return;
-    makeCurrent(*record);
     ImGui::OpenPopup(name, nativePopupFlags(flags));
 }
 
 void openPopupId(UiModuleState &state, UiContextHandle handle, std::uint32_t identifier, UiPopupFlags flags)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return;
-    makeCurrent(*record);
     ImGui::OpenPopup(static_cast<ImGuiID>(identifier), nativePopupFlags(flags));
 }
 
 bool beginPopup(UiModuleState &state, UiContextHandle handle, const char *name, UiPopupFlags flags)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || name == nullptr)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || name == nullptr)
         return false;
-    makeCurrent(*record);
-    return ImGui::BeginPopup(name, nativePopupFlags(flags));
+    return ImGui::BeginPopup(name, nativePopupWindowFlags(flags));
 }
 
 bool beginPopupModal(UiModuleState &state, UiContextHandle handle, const char *name, bool *open, UiPopupFlags flags)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || name == nullptr)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || name == nullptr)
         return false;
-    makeCurrent(*record);
-    return ImGui::BeginPopupModal(name, open, nativePopupFlags(flags));
+    return ImGui::BeginPopupModal(name, open, nativePopupWindowFlags(flags));
 }
 
 bool beginPopupContextItem(UiModuleState &state, UiContextHandle handle, const char *name, UiPopupFlags flags)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return false;
-    makeCurrent(*record);
-    return ImGui::BeginPopupContextItem(name, nativePopupFlags(flags));
+    return ImGui::BeginPopupContextItem(name, nativeContextMenuFlags(flags));
 }
 
 bool beginPopupContextWindow(UiModuleState &state, UiContextHandle handle, const char *name, UiPopupFlags flags)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return false;
-    makeCurrent(*record);
-    return ImGui::BeginPopupContextWindow(name, nativePopupFlags(flags));
+    return ImGui::BeginPopupContextWindow(name, nativeContextMenuFlags(flags));
 }
 
 bool beginPopupContextVoid(UiModuleState &state, UiContextHandle handle, const char *name, UiPopupFlags flags)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return false;
-    makeCurrent(*record);
-    return ImGui::BeginPopupContextVoid(name, nativePopupFlags(flags));
+    return ImGui::BeginPopupContextVoid(name, nativeContextMenuFlags(flags));
 }
 
 void endPopup(UiModuleState &state, UiContextHandle handle)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return;
-    makeCurrent(*record);
     ImGui::EndPopup();
 }
 
 void closeCurrentPopup(UiModuleState &state, UiContextHandle handle)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return;
-    makeCurrent(*record);
     ImGui::CloseCurrentPopup();
 }
 
 bool isPopupOpen(UiModuleState &state, UiContextHandle handle, const char *name, UiPopupFlags flags)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || name == nullptr)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || name == nullptr)
         return false;
-    makeCurrent(*record);
     return ImGui::IsPopupOpen(name, nativePopupFlags(flags));
 }
 
 bool beginMenuBar(UiModuleState &state, UiContextHandle handle)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return false;
-    makeCurrent(*record);
     return ImGui::BeginMenuBar();
 }
 
 void endMenuBar(UiModuleState &state, UiContextHandle handle)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return;
-    makeCurrent(*record);
     ImGui::EndMenuBar();
 }
 
 bool beginMenu(UiModuleState &state, UiContextHandle handle, const char *label, bool enabled)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || label == nullptr)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || label == nullptr)
         return false;
-    makeCurrent(*record);
     return ImGui::BeginMenu(label, enabled);
 }
 
 void endMenu(UiModuleState &state, UiContextHandle handle)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return;
-    makeCurrent(*record);
     ImGui::EndMenu();
 }
 
 bool menuItem(UiModuleState &state, UiContextHandle handle, const char *label, const char *shortcut,
     bool *selected, bool enabled)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || label == nullptr)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || label == nullptr)
         return false;
-    makeCurrent(*record);
     return ImGui::MenuItem(label, shortcut, selected, enabled);
 }
 
 bool menuItemActivated(UiModuleState &state, UiContextHandle handle, const char *label, const char *shortcut,
     bool enabled)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || label == nullptr)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || label == nullptr)
         return false;
-    makeCurrent(*record);
     return ImGui::MenuItem(label, shortcut, false, enabled);
 }
 
 void setTooltip(UiModuleState &state, UiContextHandle handle, const char *value)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record) || value == nullptr)
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr || value == nullptr)
         return;
-    makeCurrent(*record);
     ImGui::SetTooltip("%s", value);
 }
 
 void beginTooltip(UiModuleState &state, UiContextHandle handle)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return;
-    makeCurrent(*record);
     ImGui::BeginTooltip();
 }
 
 void endTooltip(UiModuleState &state, UiContextHandle handle)
 {
-    UiContextRecord *record = findContext(state, handle);
-    if (!inFrame(record))
+    UiContextRecord *record = frameContext(state, handle);
+    if (record == nullptr)
         return;
-    makeCurrent(*record);
     ImGui::EndTooltip();
 }
 

@@ -177,9 +177,9 @@ struct ReflectionStatistics
 // configured values, everything in between takes one step down).
 struct ReflectionProfile
 {
-    std::uint32_t screenScale       = 4;
+    std::uint32_t screenScale       = 2;
     std::uint32_t raysPerPixel      = 1;
-    float         temporalStrength  = 0.9f;
+    float         temporalStrength  = 0.99f;
 };
 
 // Debug views written by debugExport as binary P6 PPM files at the configured
@@ -227,9 +227,14 @@ struct ReflectionFieldCapability
     bool (*setView)(void *self, const float *viewProjectionColumnMajor16, const float *cameraPosition3,
         std::uint32_t viewportWidth, std::uint32_t viewportHeight);
 
-    // Runs one Lumen-style reflection frame on the kernel task scheduler and
-    // blocks until finished (the render_graph::execute pattern). Requires
-    // setView.
+    // Runs one Lumen-style reflection frame on the kernel task scheduler
+    // and blocks until finished (the render_graph::execute pattern). Requires
+    // setView. deltaSeconds is the host frame step; the field's temporal
+    // accumulation is frame quantized (history age, the neighborhood clamp,
+    // and the governor stride all advance one frame per evaluate), so the
+    // module's temporal behavior does not scale with the reported step - the
+    // parameter stays in the signature so a future time-quantized mode needs
+    // no ABI change.
     bool (*evaluate)(void *self, double deltaSeconds, ReflectionError *error);
 
     // Snapshot read of the reflection field. With a null/zero-capacity

@@ -17,3 +17,4 @@ maximum_total_pending_events         = 1000000
 maximum_total_sampling_cache_entries = 1000000
 maximum_tracks_per_clip              = 4096
 sampling_cache_enabled               = true
+slerp_parallel_threshold             = 0.9995

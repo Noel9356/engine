@@ -31,7 +31,7 @@ The renderer module additionally mirrors the fur path in its headless (software)
 | 3    | >= 0.03      | 3      | 0.8          |
 | 4    | < 0.03       | 1      | 0.7          |
 
-The OUTERMOST layer's alpha dissolves across the lower `lod_fade_fraction` of each band, so the reduced layer count of the next band takes over without a visible pop (the tips are already gone when the layer disappears). Once the fade reaches zero the layer is folded away entirely and stops costing draw calls. Strand height scales down with distance as well: long stray strands rendered from a 3-layer stack read as sparse spikes.
+The OUTERMOST layer's alpha dissolves across the lower `lod_fade_fraction` of each band, so the reduced layer count of the next band takes over without a visible pop (the tips are already gone when the layer disappears); bands whose clamped counts equal the next band's keep the full stack at full alpha through the window, and the farthest band dims its single surviving layer toward a minimum presence at extreme distance. Once the fade reaches zero the layer is folded away entirely and stops costing draw calls. Strand height scales down with distance as well: long stray strands rendered from a 3-layer stack read as sparse spikes.
 
 All five bands' layer counts, thresholds, height scales, the fade fraction and a hard `max_layers` ceiling are configuration keys (see configuration.md); the renderer applies a second hard clamp (`[renderer] fur_max_layers`) as a safety net behind the policy.
 

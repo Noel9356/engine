@@ -41,12 +41,13 @@ struct AssetStoreConfig
     std::uint64_t cacheEvictionBatchBytes = 64ull * 1024ull * 1024ull;
     // Canonical path length cap.
     std::size_t maximumPathBytes = 4096;
+    // Catalog size and entry-count caps applied when the cooked catalog loads.
+    std::uint64_t maximumCatalogBytes = 256ull * 1024ull * 1024ull;
+    std::uint32_t maximumCatalogEntries = 4'000'000u;
     // Re-hash loaded bytes against the catalog SHA-256 (cooked assets).
     bool verifyCookedAssetHashes = false;
-    // Re-hash loaded bytes for loose-file requests too (no catalog digest;
-    // when set, a request whose path resolves but whose content cannot be
-    // read is still reported as ReadFailed - the hash itself is informational
-    // until the caller inspects it via a future debug hook).
+    // Reserved for future loose-file integrity hooks: loose files carry no
+    // expected digest today, so this switch changes nothing until one does.
     bool verifyLooseAssetHashes = false;
     // Issue posix_fadvise(POSIX_FADV_WILLNEED) before reading (Linux only).
     bool readaheadHint = false;

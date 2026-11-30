@@ -17,7 +17,8 @@
 namespace engine::skeletal_animation
 {
 
-// Per-joint sampling cursor metadata, shared across translation units.
+// A loaded skeleton: its bind pose, the joint evaluation order that places
+// every parent before its children, and the cached inverse bind pose.
 struct SkeletonRecord
 {
     std::vector<JointDescription> bindPose;
@@ -46,7 +47,8 @@ struct ClipRecord
     std::vector<ClipTrack>         tracks;
     std::vector<AnimationKeyframe> keyframes;
     // Entry i stores 1 / (time[i] - time[i - 1]); the first entry of each
-    // track is zero. An unrepresentable reciprocal uses division at sample time.
+    // track is zero. An unrepresentable reciprocal splits the keyframe pair
+    // evenly at sample time (0.5 interpolation fraction).
     std::vector<float> inverseIntervals;
     // Slerp-only intervals are packed independently; angle and reciprocal sine
     // are precomputed at clip creation to remove acos/sin(angle) from sampling.

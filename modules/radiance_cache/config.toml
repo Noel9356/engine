@@ -33,6 +33,12 @@ max_texels_per_surface      = 524288
 # front-facing hits, so a concave mesh (a room modelled as one mesh) keeps the
 # faces that sit behind a nearer one. 1 = the old single-layer capture.
 depth_layers                = 2
+# Card-texel depth acceptance base of the surface-cache reads (Lumen's
+# |texelDepth - hit| rule): a stored texel whose depth disagrees with the
+# query by more than the tolerance plus a slope term is rejected, so too
+# loose a value leaks radiance through thin geometry and too tight a value
+# starves grazing hits (black holes at silhouettes).
+texel_depth_tolerance       = 0.25
 
 [radiance_cache.capture]
 # Lumen captures a fixed 512x512 texel budget per frame.
@@ -124,6 +130,21 @@ temporal_blend              = 0.85
 probe_temporal_blend        = 0.9
 spatial_filter              = 3
 plane_depth_tolerance       = 0.35
+# Contact-occlusion band of the exported gather field: the radius around a
+# shaded point within which a surface meeting the probe rays closes the
+# hemisphere (the tight dark seams at surface meet lines). Room-scale
+# geometry beyond it is the irradiance's job, not the occlusion channel.
+contact_radius_m           = 0.6
+# Disocclusion gate of the gather's temporal reprojection: a reprojected
+# history texel whose relative depth changed by more than this fraction is
+# a different surface and its history is rejected. Smaller catches
+# disocclusions faster (more ghosting suppressed); larger keeps history
+# longer on curved motion.
+temporal_depth_tolerance   = 0.2
+# Depth falloff of the bilateral spatial filter: the exponential weight's
+# relative scale and absolute floor per neighbor, so the filter smears
+# within a surface but stops at depth edges.
+bilateral_depth_falloff    = 0.05
 # Probe-interpolation footprint radius in probe cells: the pixel loop blends
 # the (2r+1)x(2r+1) neighborhood's SH2 under the depth-plane and
 # normal-alignment gates, so neighboring probes' accumulated traces average
@@ -159,6 +180,11 @@ footprint_max_m            = 0.75
 # by emissive panels get their caustics this way; the sun covers outdoor
 # scenes).
 emissive_sources           = true
+# Frames the decay pass keeps fading the deposited caustic irradiance after
+# the last photon deposit: the fade-out time of a caustic whose source moved
+# away, and the idle cost the pass pays while nothing deposits. 0 commits
+# the last deposit without a fade.
+decay_frames               = 256
 
 [radiance_cache.debug]
 internal_width              = 320

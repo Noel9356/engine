@@ -177,6 +177,11 @@ private:
         std::uint32_t visibleIndex = 0;       // fine entries: index into lastVisible_ / visibleMasks_
         ChunkCoord    scaffold{};            // scaffold entries: the ancestor to build
         bool          isScaffold   = false;
+        // Per-pass marker: the entry has already been handed to requestBuild
+        // during this update (a scaffold entry can be visited by both the
+        // scaffold-first loop and the main loop; the second visit must not
+        // count toward the request budgets again).
+        bool          requested    = false;
     };
     std::vector<BuildCandidate> candidateScratch_;
 

@@ -9,6 +9,7 @@
 // new library, no installed headers.
 #pragma once
 
+#include <engine/application/command_line.hpp>
 #include <engine/kernel/participant_interface.hpp>
 #include <engine/renderer/capabilities.hpp>
 #include <engine/window/capabilities.hpp>
@@ -104,6 +105,14 @@ public:
     // never inflates the update, upload, or draw times of the frame itself.
     void setAutoFlushPath(const std::string &path);
 
+    // True when an auto-flush write already failed and the path was dropped
+    // for the rest of the run (the final writeCsv still reports the failure;
+    // the run's per-frame throttle must not retry a doomed path).
+    [[nodiscard]] bool autoFlushFailed() const noexcept
+    {
+        return autoFlushFailed_;
+    }
+
 private:
     using Clock = std::chrono::steady_clock;
 
@@ -115,6 +124,7 @@ private:
     Clock::time_point lastAutoFlush_{};
     FrameTimingSample current_{};
     std::string autoFlushPath_;
+    bool autoFlushFailed_ = false;
 };
 
 // Resolves the effective software frame-rate cap for a demo's frame pacer
@@ -197,6 +207,35 @@ double applyFramePaceTarget(FramePacer &pacer, bool windowed, std::int64_t maxFp
             demoPrefix);
     }
     return targetHz;
+}
+
+// Layers the engine's shared command line over an assembled
+// ApplicationHostOptions: explicit --config wins over the demo's default
+// configuration discovery, and profiles/scene/plugin dirs/overrides compose
+// after the DEMO_* environment entries (later entries win in the kernel's
+// configuration pipeline). The active plugin set passes through verbatim
+// (nullopt keeps the configuration's own [engine] set).
+inline void applyCommandLineToHostOptions(const engine::ApplicationCommandLineOptions &commandLine,
+    engine::ApplicationHostOptions &hostOptions)
+{
+    if (!commandLine.configurationFile.empty())
+    {
+        hostOptions.configurationFile = commandLine.configurationFile;
+    }
+    hostOptions.configurationProfileFiles.insert(hostOptions.configurationProfileFiles.end(),
+        commandLine.configurationProfileFiles.begin(), commandLine.configurationProfileFiles.end());
+    if (!commandLine.sceneFile.empty())
+    {
+        hostOptions.sceneFile = commandLine.sceneFile;
+    }
+    hostOptions.additionalPluginsDirectories.insert(hostOptions.additionalPluginsDirectories.end(),
+        commandLine.pluginsDirectories.begin(), commandLine.pluginsDirectories.end());
+    if (commandLine.activePlugins.has_value())
+    {
+        hostOptions.activePlugins = commandLine.activePlugins;
+    }
+    hostOptions.configurationOverrides.insert(hostOptions.configurationOverrides.end(),
+        commandLine.configurationOverrides.begin(), commandLine.configurationOverrides.end());
 }
 
 } // namespace demo::harness

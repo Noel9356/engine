@@ -141,6 +141,18 @@ struct MeshMaterial
     float         detailFadeStartMeters = 2.0f;
     float         detailFadeEndMeters   = 40.0f;
     float         detailStrength       = 1.0f;
+
+    // Fraction of the sun a TRANSPARENT draw's sheet lets through as a
+    // uniform attenuating shadow (0 = the default: a transparent draw casts
+    // nothing, exactly the historical contract; a value in (0, 1] makes the
+    // sheet a shadow caster that dims the sun term behind it by that
+    // fraction - the mean transmission of water, frosted glass or gauze,
+    // whose focused remainder the radiance_cache's caustics module carries
+    // as the bright modulation on top). Opaque draws (opacity >= 1) ignore
+    // the field. The sky-visibility map never attenuates: skylight passes
+    // through transparent media unfiltered, matching the ambient the GI
+    // gathers. Field order is append-only.
+    float sunShadowTransmittance = 0.0f;
 };
 
 } // namespace engine::renderer

@@ -105,8 +105,10 @@ struct ForceVolumeDescription
 
     double acceleration[3] = {0.0, 0.0, 0.0};
 
-    // Radial: signed strength (meters per second squared at one meter of
-    // distance, falling off with the inverse square). Positive pushes.
+    // Radial: signed strength scaled by the bounded inverse-square falloff
+    // (1 - distance/radius) / max(distance^2, 1) inside the influence
+    // radius, so the acceleration tapers to zero at the boundary and stays
+    // finite near the center. Positive pushes.
     double radialStrength = 0.0;
 
     bool enabled = true;
@@ -187,7 +189,7 @@ struct FieldsCapability
     // Full run their drag pass on a staggered cadence whose due steps scale
     // the applied force by the interval (same total impulse per wall time),
     // and Cached fields apply nothing until the score rises again.
-    // Non-finite scores resolve to Cached.
+    // Non-finite scores report failure and leave the stored score unchanged.
     bool (*setWindFieldImportance)(void *self, WindHandle wind, double importance);
 
     // Simulation LOD for force volumes, with the same band ladder and

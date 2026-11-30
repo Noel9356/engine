@@ -17,7 +17,10 @@
 //   walk     first person on the terrain: the planet module's SurfaceWalker
 //            carries the camera (WASD + mouse + Space + Shift in a window).
 //
-// The demo takes no command-line arguments. Windowed runs use the keys
+// The engine's standard command line is accepted (--validate for a dry run,
+// --config/--profile/--scene/--plugin-dir/--active-plugin/--no-plugins/--set
+// staging, --help); command-line profiles and overrides compose after the
+// DEMO_* entries. Windowed runs use the keys
 // (mouse look, WASD, Space/Ctrl up/down, Shift sprint, arrows look, Left Alt
 // cursor, 1..6 switch views, F12 screenshot, Escape quits); the headless and
 // capture hooks ride DEMO_* environment variables (DEMO_VIEW selects the
@@ -269,9 +272,25 @@ planet::PlanetCullingVolume buildCullingVolume(const camera::ViewState &viewStat
 
 } // namespace
 
-int main()
+int main(int argumentCount, char *arguments[])
 {
     std::cout << std::unitbuf;
+
+    // The engine's shared command line: --validate dry-runs the assembly
+    // (no module code executes), --help prints the usage, and the staging
+    // flags compose over the DEMO_* environment below.
+    engine::ApplicationCommandLineOptions commandLine;
+    std::string         commandLineError;
+    if (!engine::parseApplicationCommandLine(argumentCount, arguments, commandLine, commandLineError))
+    {
+        std::cerr << "demo_planet: " << commandLineError << "\n";
+        return 2;
+    }
+    if (commandLine.helpRequested)
+    {
+        std::cout << engine::applicationCommandLineUsage("demo_planet");
+        return 0;
+    }
 
     // The demo takes no command-line arguments: the headless and capture
     // hooks ride DEMO_* environment variables (see the header comment), and
@@ -307,6 +326,16 @@ int main()
         std::vector<std::string> forwarded = planetConfigurationOverrides(hostOptions.configurationProfileFiles);
         hostOptions.configurationOverrides.insert(hostOptions.configurationOverrides.begin(), forwarded.begin(),
             forwarded.end());
+    }
+    demo::harness::applyCommandLineToHostOptions(commandLine, hostOptions);
+    if (commandLine.validateOnly)
+    {
+        engine::ApplicationHost validationHost;
+        std::string             validationReport;
+        const bool              valid = validationHost.validate(hostOptions, validationReport);
+        std::cout << validationReport;
+        std::cout << (valid ? "demo_planet: validation passed\n" : "demo_planet: validation failed\n");
+        return valid ? 0 : 1;
     }
     hostOptions.configurationOverrides.insert(hostOptions.configurationOverrides.end(), stagedOverrides.begin(),
         stagedOverrides.end());
@@ -359,6 +388,13 @@ int main()
         // night side (and the crisp terminator it draws) costs the ground
         // views nothing.
         hostOptions.configurationOverrides.push_back("pbr.ambient_intensity=0.04");
+        // Sunlit-side exposure: the disc photographs at a Blue Marble
+        // mid-tone, not a coal-dark disc - ocean albedo is physically deep
+        // (0.02-0.06) and a ground-view sun leaves the whole day side in
+        // the tone curve's lower reaches. The space views push the sun a
+        // step and a half brighter (the same short-exposure reasoning as
+        // the star dimming above: the camera exposes FOR the sunlit disc).
+        hostOptions.configurationOverrides.push_back("pbr.sun_intensity=7.5");
     }
     engine::ApplicationHost host;
     std::string             startupReport;
@@ -574,9 +610,10 @@ int main()
 
             if (viewName == "globe")
             {
-            // The eye sits ~51 degrees OFF the sun: the terminator crosses the
-            // anti-sun limb cleanly, relief reads through cast shading, and the
-            // sun-side disc photographs bright - the Blue Marble lighting. The
+            // The eye sits ~62 degrees OFF the sun: the terminator crosses a
+            // quarter of the disc with a wide, clearly readable dark crescent,
+            // relief reads through cast shading, and the sun-side disc
+            // photographs bright - the Blue Marble lighting. The
             // off-axis floor matters as much as the ceiling: inside ~45 degrees
             // the sun itself rides the frame's diagonal corner, and its glare
             // halo plus the bloom response washes the whole off-sun side of the
@@ -593,7 +630,7 @@ int main()
                 ? glm::normalize(glm::dvec3(sunDirection.x, sunDirection.y, sunDirection.z))
                 : glm::normalize(glm::dvec3(0.38, 0.30, 0.87));
             const glm::dvec3 direction = pickMacroViewDirection(*planetCapability, planetHandle, sun,
-                0.55, 0.60, 0.35, 3.1);
+                0.35, 0.60, 0.35, 3.1);
             eye                        = planetCenter + direction * planetRadius * 3.1;
             target                     = planetCenter;
         }
@@ -602,16 +639,16 @@ int main()
             // Mid-altitude view: the planet fills most of the frame while the
             // limb and its atmosphere ring stay visible - the scale between the
             // globe and the surface where range structure (or its absence) shows
-            // most clearly. The eye sits ~53 degrees off the sun so the ranges
-            // model through shading while most of the disc stays lit and the sun
-            // itself stays clear of the frame's corner (see the globe branch's
-            // glare note), and the bearing's longitude rides the same climate
-            // census as the globe.
+            // most clearly. The eye sits ~62 degrees off the sun so the ranges
+            // model through shading, the terminator still cuts a readable
+            // crescent off the anti-sun limb, and the sun itself stays clear of
+            // the frame's corner (see the globe branch's glare note), and the
+            // bearing's longitude rides the same climate census as the globe.
             const glm::dvec3 sun = environment.sun.enabled
                 ? glm::normalize(glm::dvec3(sunDirection.x, sunDirection.y, sunDirection.z))
                 : glm::normalize(glm::dvec3(0.38, 0.30, 0.87));
             const glm::dvec3 direction = pickMacroViewDirection(*planetCapability, planetHandle, sun,
-                0.55, 0.55, 0.30, 2.2);
+                0.35, 0.55, 0.30, 2.2);
             eye                        = planetCenter + direction * planetRadius * 2.2;
             target                     = planetCenter;
         }
@@ -1119,7 +1156,11 @@ int main()
 
     cameraCapability.setControlMode(cameraCapability.self, cameraHandle,
         walkView ? camera::CameraControlMode::Fixed : camera::CameraControlMode::Fly);
-    demo::harness::DemoCameraInput cameraInput(windowCapability, windowHandle, windowedBackend, !options.orbit);
+    demo::harness::DemoCameraInput cameraInput(windowCapability,
+        windowHandle,
+        windowedBackend,
+        !options.orbit,
+        camera::loadCameraKeyBindings(context));
 
     // ---- run mode -------------------------------------------------------------------
     const bool          runUntilClosed = options.frames == 0 && windowedBackend;
@@ -1503,6 +1544,14 @@ int main()
                 }
                 else if (event.kind == window::WindowEventKind::KeyPressed)
                 {
+                    // The camera input acts on its own KeyPressed events (the
+                    // LeftAlt cursor toggle) and ignores the view keys, so it
+                    // sees every event FIRST - the demo keys below then claim
+                    // only the ones the camera input does not use. Routing
+                    // KeyPressed only to the demo branch left the cursor
+                    // release dead: the captured cursor could never be
+                    // toggled.
+                    cameraInput.handleWindowEvent(event);
                     // The in-app controls that are not camera movement: the
                     // screenshot key and the view keys (the camera input
                     // ignores them).

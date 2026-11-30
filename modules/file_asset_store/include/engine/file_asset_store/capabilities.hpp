@@ -70,9 +70,9 @@ struct AssetRequest
     AssetRequestPriority priority     = AssetRequestPriority::Default;
 };
 
-// Point-in-time view of one asset. canonicalPath points into module-owned
-// storage and is only valid until the record is evicted or the module stops;
-// contentVersion increments on every successful (re)load of the record.
+// Point-in-time view of one asset. Use copyAssetPath to retrieve the
+// record's canonical path; contentVersion increments on every successful
+// (re)load of the record.
 struct AssetInfo
 {
     AssetState    state          = AssetState::Queued;

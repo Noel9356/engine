@@ -37,12 +37,23 @@ namespace
 namespace math = engine::physics_rigid::math;
 
 // Settled slots release after this many consecutive collision-pass misses.
-// The push-out above lands exactly at the contact distance, so a static
-// surface classifies as a miss by rounding noise alone; a genuine
-// moved-away surface misses every step.
+// A genuine moved-away surface misses every step; the push-out below
+// deliberately leaves a hair of penetration (kRestPenetrationFraction of
+// the particle radius) so a resting slot re-hits with a tiny positive depth
+// instead of landing exactly at the contact distance, where the query's
+// `signedDistance >= radius` boundary classifies it as a miss.
 inline constexpr std::uint32_t kSettleReleaseMisses = 2u;
 
-// Deterministic hash noise in [0, 1) from an integer seed.
+// Fraction of the particle radius the collision push-out keeps as residual
+// penetration: small enough to be invisible, large enough to survive the
+// query's rounding, so a settled particle stays settled on static geometry
+// (the same trick the rigid solver's contact slop plays for resting stacks).
+inline constexpr double kRestPenetrationFraction = 1.0e-3;
+
+// Deterministic hash noise in [0, 1) from an integer seed. The spawn
+// parameters each read their own stream offset a full 64k stride from the
+// others, so no two parameters ever share a seed (colliding streams would
+// correlate position against lifetime and jitter against sway).
 double hashFraction(std::uint64_t seed)
 {
     seed ^= seed >> 33;
@@ -84,7 +95,7 @@ public:
             value && *value > 0 && *value <= 1000)
             settings_.maximumStepsPerSimulate = static_cast<std::uint32_t>(*value);
         if (const auto value = context.configurationFloatingInSection("physics_particles", "fixed_rate_hz");
-            value && *value >= 1.0 && *value <= 1000.0 && std::isfinite(*value))
+            value && *value >= 10.0 && *value <= 1000.0 && std::isfinite(*value))
             settings_.fixedRateHz = *value;
         readLodSettings(context);
         readBehaviorSettings(context);
@@ -194,28 +205,28 @@ private:
         const std::uint32_t seed       = static_cast<std::uint32_t>(baseSeed ^ (baseSeed >> 32));
         for (std::uint32_t axis = 0; axis < 3; ++axis)
         {
-            const double fraction = hashFraction(baseSeed + 0x1000ull * (axis + 1)) * 2.0 - 1.0;
+            const double fraction = hashFraction(baseSeed + 0x10000ull * (1ull + axis)) * 2.0 - 1.0;
             slot.position[axis]   = description.origin[axis] + fraction * description.halfExtents[axis];
         }
         slot.spawnPosition[0] = slot.position[0];
         slot.spawnPosition[1] = slot.position[1];
         slot.spawnPosition[2] = slot.position[2];
-        const double lifetimeFraction = hashFraction(baseSeed + 0x2000ull);
+        const double lifetimeFraction = hashFraction(baseSeed + 0x40000ull);
         slot.lifetime = description.minimumLifetime
                         + (description.maximumLifetime - description.minimumLifetime) * lifetimeFraction;
         for (std::uint32_t axis = 0; axis < 3; ++axis)
         {
-            const double jitter = 1.0 + (hashFraction(baseSeed + 0x3000ull * (axis + 1)) * 2.0 - 1.0)
+            const double jitter = 1.0 + (hashFraction(baseSeed + 0x10000ull * (5ull + axis)) * 2.0 - 1.0)
                                         * description.velocityJitter;
             slot.velocity[axis] = description.initialVelocity[axis] * jitter;
         }
-        const double sizeFraction = hashFraction(baseSeed + 0x4000ull);
+        const double sizeFraction = hashFraction(baseSeed + 0x80000ull);
         slot.baseSize = description.minimumSize + (description.maximumSize - description.minimumSize) * sizeFraction;
         slot.size     = slot.baseSize;
-        slot.swayPhase = hashFraction(baseSeed + 0x5000ull) * math::kTwoPi;
-        slot.jitter[0] = hashFraction(baseSeed + 0x6000ull) * 2.0 - 1.0;
-        slot.jitter[1] = hashFraction(baseSeed + 0x7000ull) * 2.0 - 1.0;
-        slot.jitter[2] = hashFraction(baseSeed + 0x8000ull) * 2.0 - 1.0;
+        slot.swayPhase = hashFraction(baseSeed + 0x90000ull) * math::kTwoPi;
+        slot.jitter[0] = hashFraction(baseSeed + 0xA0000ull) * 2.0 - 1.0;
+        slot.jitter[1] = hashFraction(baseSeed + 0xB0000ull) * 2.0 - 1.0;
+        slot.jitter[2] = hashFraction(baseSeed + 0xC0000ull) * 2.0 - 1.0;
         slot.age       = 0.0;
         slot.seed      = seed;
         slot.settled   = false;
@@ -511,12 +522,11 @@ private:
                     if (!result.hit || result.depth <= 0.0)
                     {
                         // A settled slot releases only on a persistent miss:
-                        // the push-out lands exactly at the contact distance,
-                        // so a static surface can classify as a miss by
-                        // rounding noise alone, and re-entering free fall for
-                        // that one step would break the documented settle
-                        // semantics (the slide rate, the leaf hold window,
-                        // and the resting position all assume the settle
+                        // the push-out leaves a hair of residual penetration,
+                        // so a static surface keeps re-hitting with a tiny
+                        // depth, while a genuine moved-away surface misses
+                        // every step (the settle semantics - slide rate, leaf
+                        // hold window, resting position - assume the settle
                         // holds while the surface stays).
                         if (slot.settled)
                         {
@@ -524,14 +534,30 @@ private:
                             {
                                 slot.settled      = false;
                                 slot.settleMisses = 0u;
+                                // The hold window restarts with the settle
+                                // episode: a leaf that glides off its first
+                                // resting spot gets the full configured hold
+                                // again on its next landing, matching the
+                                // settleMisses reset above.
+                                slot.settledTime  = 0.0;
                             }
                         }
                         continue;
                     }
                     slot.settleMisses = 0u;
-                    slot.position[0] += result.normal[0] * result.depth;
-                    slot.position[1] += result.normal[1] * result.depth;
-                    slot.position[2] += result.normal[2] * result.depth;
+                    // The push-out keeps a tiny residual penetration (a
+                    // fraction of the radius): pushing out to the exact
+                    // contact distance lands on the query's miss boundary,
+                    // and a resting particle would deterministically miss on
+                    // the next pass, release, fall back, and re-settle in a
+                    // permanent three-step cycle. The residual keeps the
+                    // resting contact stable, exactly like the rigid solver's
+                    // contact slop.
+                    const double pushDepth = std::max(
+                        result.depth - std::max(description.particleRadius * kRestPenetrationFraction, 1.0e-12), 0.0);
+                    slot.position[0] += result.normal[0] * pushDepth;
+                    slot.position[1] += result.normal[1] * pushDepth;
+                    slot.position[2] += result.normal[2] * pushDepth;
                     if (description.kind == EmitterKind::Rain || description.kind == EmitterKind::Hail
                         || description.kind == EmitterKind::Fire)
                     {

@@ -21,9 +21,7 @@
 #include <array>
 #include <cassert>
 #include <cmath>
-#include <cstring>
 #include <limits>
-#include <memory>
 #include <vector>
 
 namespace engine
@@ -861,115 +859,96 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
     // wavelength) and interpolates per vertex:
     //   * the grid is a pure function of position, so a vertex shared by
     //     neighbor chunks reads bit-identical values from either side (the
-    //     same guarantee the shared lattice gives the geometry); chunks of
-    //     equal depth share the band limit, so boundary values agree;
-    //   * the macro fields band-limit at the consuming chunk's own lattice
-    //     step, preserving the per-depth LOD fade every other field of a
-    //     rendered chunk follows (coarse shells read smooth far-field
-    //     shade); the ground-scale fields (albedo jitter, soil and dry
-    //     patches, rock stripes) band-limit inside the climate sampler as
-    //     before;
-    //   * chunks far wider than the stride (the coarsest globe shells) fall
-    //     back to one exact evaluation per vertex - the interpolation would
-    //     re-evaluate more corners than vertices anyway.
+    //     same guarantee the shared lattice gives the geometry);
+    //   * the macro fields band-limit at the grid's OWN stride - the same
+    //     cutoff for every chunk depth, like the terrain self-shadow march
+    //     pins its band - and every depth evaluates them through the one
+    //     interpolation path, so a vertex shared across an LOD transition
+    //     (the coarse parent's boundary plane and the fine child's boundary
+    //     vertex) evaluates bit-identical values from either depth; the grid
+    //     interpolation itself is the low-pass for the values, so coarse
+    //     shells still read smooth far-field shade; the ground-scale fields
+    //     (albedo jitter, soil and dry patches, rock stripes) keep their
+    //     per-vertex band-limit at the consuming chunk's lattice step inside
+    //     the climate sampler, preserving the per-depth LOD fade.
     const double macroStride = std::max(1.0, params.derivedMacroClimateStrideMeters);
-    // The macro fields band-limit at the chunk's OWN lattice step - the same
-    // cutoff every per-vertex field of the chunk uses - so coarse LOD shells
-    // read smooth far-field shade (the sub-spacing cloud octaves fade exactly
-    // like they would per-vertex) while fine chunks carry the full field.
-    // Chunks of equal depth share the cutoff, so shared vertices still
-    // evaluate identical corner values on both sides of a chunk boundary.
-    const double macroCutoff = step;
-    // The chunk's reach includes the 1-voxel apron and the extension strips
-    // (one cell past a conforming face); the grid path only pays when the
-    // whole reach stays inside a couple of macro cells per axis.
-    const double macroReach = nodeSize + 2.0 * step;
-    const bool macroUseGrid = macroReach <= 2.0 * macroStride;
-    // Macro-corner cache over the cell indices (exactly the values the
-    // chunk's vertices need - at most 3x3x3 cells on the grid path). The
-    // table lives in per-thread scratch like the density grids and is keyed
-    // by a packed, injective cell index (see macroCellKey below - the stride
-    // floor in validate() bounds the index range so the packing cannot
-    // collide).
-    struct MacroCellKeyPacker
-    {
-        static std::uint64_t pack(std::int64_t ix, std::int64_t iy, std::int64_t iz)
-        {
-            // Offset into [0, 2^20) per axis and pack 3 x 20 bits. validate()
-            // floors the stride at radius / 2^18, so indices stay within
-            // +/- 2^18 < 2^19 for every supported radius.
-            constexpr std::int64_t kOffset = static_cast<std::int64_t>(1) << 19;
-            const std::uint64_t x = static_cast<std::uint64_t>(ix + kOffset);
-            const std::uint64_t y = static_cast<std::uint64_t>(iy + kOffset);
-            const std::uint64_t z = static_cast<std::uint64_t>(iz + kOffset);
-            return (x << 40u) | (y << 20u) | z;
-        }
-    };
+    // The cutoff rides the macro stride, not the chunk's lattice step: the
+    // stride is the resolution the macro values are actually sampled at (the
+    // interpolation cannot carry content finer than the corner spacing), and
+    // fixing it makes the macro fields depth-independent - every chunk depth
+    // evaluating the same point agrees (see climate.hpp's contract and
+    // DensityField::terrainSelfShadow, which pins its march cutoff for the
+    // same cross-depth reason).
+    const double macroCutoff = macroStride;
+    // Macro-corner cache over the cell indices (the values the chunk's
+    // vertices need). The table lives in per-thread scratch like the density
+    // grids and is keyed by the packed lattice cell key (see
+    // packLatticeCellKey in lattice_math.hpp - the stride floor in validate()
+    // bounds the index range so the packing cannot collide).
     thread_local FlatKeyMap<ClimateMacroSample> macroCornerCache(64);
     macroCornerCache.clear();
-    if (macroUseGrid)
-    {
-        macroCornerCache.reserve(64);
-    }
+    macroCornerCache.reserve(64);
     const auto macroCornerAt = [&](std::int64_t ix, std::int64_t iy, std::int64_t iz, ClimateMacroSample &out)
     {
-        if (macroUseGrid)
+        if (const ClimateMacroSample *cached
+            = macroCornerCache.find(detail::packLatticeCellKey(ix, iy, iz)))
         {
-            if (const ClimateMacroSample *cached = macroCornerCache.find(MacroCellKeyPacker::pack(ix, iy, iz)))
-            {
-                out = *cached;
-                return;
-            }
+            out = *cached;
+            return;
         }
         const Vec3 cornerPosition{static_cast<double>(ix) * macroStride, static_cast<double>(iy) * macroStride,
             static_cast<double>(iz) * macroStride};
         field.macroSampleAt(cornerPosition, macroCutoff, out);
-        if (macroUseGrid)
-        {
-            macroCornerCache.findOrInsert(MacroCellKeyPacker::pack(ix, iy, iz)) = out;
-        }
+        macroCornerCache.findOrInsert(detail::packLatticeCellKey(ix, iy, iz)) = out;
     };
+    // Cache slots for the active cell, hoisted out of the sampler so they
+    // live for the whole build (the comment below describes the intent): a
+    // chunk far smaller than the stride keeps every vertex inside ONE cell,
+    // so the corner samples cache until the cell changes and the per-vertex
+    // work collapses to the weight math. Build-local state by design: the
+    // corner values are a function of the cell and the field (the band limit
+    // is the depth-independent macro stride), so a same-planet rebuild would
+    // agree - but the table is per-thread and planet instances change under
+    // it, so a table shared between builds would hand one build another
+    // planet's climate corners and make the mesh depend on the build order.
+    std::int64_t macroCachedCell[3] = {0, 0, 0};
+    bool         macroCachedCellValid = false;
+    ClimateMacroSample macroCachedCorner[8];
     const auto macroSampleInterpolated = [&](const Vec3 &point, ClimateMacroSample &out)
     {
-        if (!macroUseGrid)
-        {
-            // Coarse-shell chunks: one exact evaluation per vertex.
-            field.macroSampleAt(point, macroCutoff, out);
-            return;
-        }
+        // EVERY chunk depth interpolates the same global macro grid: one
+        // evaluation path for the whole planet is what makes a vertex shared
+        // across an LOD transition bit-identical on both sides (the fine
+        // child's boundary vertex and the coarse parent's boundary vertex
+        // read the same cells, corners and weights). The coarsest globe
+        // shells pay the corner evaluations their few vertices touch rather
+        // than one exact evaluation per vertex, because a second path would
+        // break that agreement at the depth where it switched.
         // Fractional position inside the macro cell; the floor and the
         // weights are exact doubles derived from the vertex position, so
-        // shared vertices agree bit-for-bit on cell and weights. A chunk
-        // far smaller than the stride keeps every vertex inside ONE cell,
-        // so the corner samples cache in locals until the cell changes and
-        // the per-vertex work collapses to the weight math.
+        // shared vertices agree bit-for-bit on cell and weights.
         const double fx = point.x / macroStride;
         const double fy = point.y / macroStride;
         const double fz = point.z / macroStride;
         const std::int64_t ix = static_cast<std::int64_t>(std::floor(fx));
         const std::int64_t iy = static_cast<std::int64_t>(std::floor(fy));
         const std::int64_t iz = static_cast<std::int64_t>(std::floor(fz));
-        // Cache slots for the active cell (thread_local scratch follows the
-        // same build-scoped lifetime as the tables above).
-        thread_local std::int64_t cachedCell[3] = {0, 0, 0};
-        thread_local bool cachedCellValid = false;
-        thread_local ClimateMacroSample cachedCorner[8];
-        if (!cachedCellValid || cachedCell[0] != ix || cachedCell[1] != iy || cachedCell[2] != iz)
+        if (!macroCachedCellValid || macroCachedCell[0] != ix || macroCachedCell[1] != iy || macroCachedCell[2] != iz)
         {
-            macroCornerAt(ix, iy, iz, cachedCorner[0]);
-            macroCornerAt(ix + 1, iy, iz, cachedCorner[1]);
-            macroCornerAt(ix, iy + 1, iz, cachedCorner[2]);
-            macroCornerAt(ix + 1, iy + 1, iz, cachedCorner[3]);
-            macroCornerAt(ix, iy, iz + 1, cachedCorner[4]);
-            macroCornerAt(ix + 1, iy, iz + 1, cachedCorner[5]);
-            macroCornerAt(ix, iy + 1, iz + 1, cachedCorner[6]);
-            macroCornerAt(ix + 1, iy + 1, iz + 1, cachedCorner[7]);
-            cachedCell[0] = ix;
-            cachedCell[1] = iy;
-            cachedCell[2] = iz;
-            cachedCellValid = true;
+            macroCornerAt(ix, iy, iz, macroCachedCorner[0]);
+            macroCornerAt(ix + 1, iy, iz, macroCachedCorner[1]);
+            macroCornerAt(ix, iy + 1, iz, macroCachedCorner[2]);
+            macroCornerAt(ix + 1, iy + 1, iz, macroCachedCorner[3]);
+            macroCornerAt(ix, iy, iz + 1, macroCachedCorner[4]);
+            macroCornerAt(ix + 1, iy, iz + 1, macroCachedCorner[5]);
+            macroCornerAt(ix, iy + 1, iz + 1, macroCachedCorner[6]);
+            macroCornerAt(ix + 1, iy + 1, iz + 1, macroCachedCorner[7]);
+            macroCachedCell[0] = ix;
+            macroCachedCell[1] = iy;
+            macroCachedCell[2] = iz;
+            macroCachedCellValid = true;
         }
-        const ClimateMacroSample *c = cachedCorner;
+        const ClimateMacroSample *c = macroCachedCorner;
         const double tx = fx - static_cast<double>(ix);
         const double ty = fy - static_cast<double>(iy);
         const double tz = fz - static_cast<double>(iz);
@@ -1038,8 +1017,32 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
     const std::int64_t seedWarpV = static_cast<std::int64_t>(hashCombine64(params.seed, 0x71E9AD24ULL));
     const double warpWavelength = std::max(1.0, params.textureUvWarpWavelengthMeters);
     const double warpAmplitude = params.textureUvWarpStrength * warpFade;
-    const auto tiledSurfaceUv = [&](const Vec3 &point, const Vec3 &unitNormal, double tileMetersPerTile,
-        std::uint32_t quarterTurns) -> std::pair<float, float>
+    // World-anchored UV precision: the tile coordinates of a whole planet
+    // reach millions of tiles, where a single float step is a quarter tile
+    // or more - the local tile phase would quantize on the finest faces.
+    // Every tiled UV is therefore rebased by an integer tile count anchored
+    // at the chunk center before the float cast: tile boundaries sit on the
+    // world grid, so an integer offset lands the chunk's floats on the same
+    // texel lattice under repeat addressing (the renderer's default tile
+    // addressing), shared vertices in neighbor chunks differ by whole tiles
+    // only, and the stored magnitudes stay at the chunk's own extent so the
+    // mantissa carries the local tile phase at full precision. The anchor is
+    // the chunk center with its radial direction (a pure function of the
+    // chunk, so the build stays deterministic), memoized per distinct
+    // (tile size, quarter turn) pair of the build - at most three: the two
+    // terrain groups and the water sheet.
+    const double centerLength = std::sqrt(center.x * center.x + center.y * center.y + center.z * center.z);
+    const Vec3  centerRadial = centerLength > 1.0e-12
+                  ? Vec3{center.x / centerLength, center.y / centerLength, center.z / centerLength}
+                  : Vec3{0.0, 0.0, 1.0};
+    std::uint32_t uvBaseTurns = 0xFFFFFFFFu;
+    double        uvBaseTile = 0.0;
+    double        uvBaseU = 0.0;
+    double        uvBaseV = 0.0;
+    // The world-space tile coordinates (before any rebasing), shared by the
+    // per-vertex path and the chunk anchor.
+    const auto tiledSurfaceUvWorld = [&](const Vec3 &point, const Vec3 &unitNormal, double tileMetersPerTile,
+        std::uint32_t quarterTurns) -> std::pair<double, double>
     {
         const double weightX = std::pow(std::abs(unitNormal.x), 4.0);
         const double weightY = std::pow(std::abs(unitNormal.y), 4.0);
@@ -1089,7 +1092,22 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
             u += warpAmplitude * noise::simplex3ImproveXY(seedWarpU, warpX, warpY, warpZ);
             v += warpAmplitude * noise::simplex3ImproveXY(seedWarpV, warpX, warpY, warpZ);
         }
-        return {static_cast<float>(u), static_cast<float>(v)};
+        return {u, v};
+    };
+    const auto tiledSurfaceUv = [&](const Vec3 &point, const Vec3 &unitNormal, double tileMetersPerTile,
+        std::uint32_t quarterTurns) -> std::pair<float, float>
+    {
+        if (uvBaseTurns == 0xFFFFFFFFu || tileMetersPerTile != uvBaseTile || quarterTurns != uvBaseTurns)
+        {
+            const auto [anchorU, anchorV]
+                = tiledSurfaceUvWorld(center, centerRadial, tileMetersPerTile, quarterTurns);
+            uvBaseU = std::floor(anchorU);
+            uvBaseV = std::floor(anchorV);
+            uvBaseTile = tileMetersPerTile;
+            uvBaseTurns = quarterTurns;
+        }
+        const auto [worldU, worldV] = tiledSurfaceUvWorld(point, unitNormal, tileMetersPerTile, quarterTurns);
+        return {static_cast<float>(worldU - uvBaseU), static_cast<float>(worldV - uvBaseV)};
     };
 
     // Terrain pass: own cells [0, n)^3 always march (cellNeedsMarching
@@ -1219,15 +1237,24 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
             }
             const std::int8_t v1 = detail::kTriTable[cubeIndex][triangle * 3 + 1];
             const std::int8_t v2 = detail::kTriTable[cubeIndex][triangle * 3 + 2];
+            // Conforming-boundary values can clamp a cell's cut-edge
+            // crossings onto the same corner: the triangle then references
+            // one vertex twice and carries zero area. Drop it instead of
+            // padding the index buffer with invisible geometry.
+            const std::uint32_t a = slotVertex[static_cast<std::uint32_t>(v0)];
+            const std::uint32_t b = slotVertex[static_cast<std::uint32_t>(v1)];
+            const std::uint32_t c = slotVertex[static_cast<std::uint32_t>(v2)];
+            if (a == b || b == c || a == c)
+            {
+                continue;
+            }
             if (!detail::kTerrainFlipWinding)
             {
-                groupIndices.insert(groupIndices.end(), {slotVertex[static_cast<std::uint32_t>(v0)],
-                    slotVertex[static_cast<std::uint32_t>(v1)], slotVertex[static_cast<std::uint32_t>(v2)]});
+                groupIndices.insert(groupIndices.end(), {a, b, c});
             }
             else
             {
-                groupIndices.insert(groupIndices.end(), {slotVertex[static_cast<std::uint32_t>(v0)],
-                    slotVertex[static_cast<std::uint32_t>(v2)], slotVertex[static_cast<std::uint32_t>(v1)]});
+                groupIndices.insert(groupIndices.end(), {a, c, b});
             }
             mesh.triangleCount += 1;
         }
@@ -1238,8 +1265,9 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
     // whose slope crosses the rock threshold march as ROCK - the same gate
     // the climate sampler applies to the rock albedo, evaluated at cell
     // granularity. A near-zero gradient (locally flat field) falls back to
-    // the radial direction: slope 0, ground.
-    const double rockSlopeThreshold = std::clamp(params.rockSlopeThreshold, 0.05, 0.95);
+    // the radial direction: slope 0, ground. The threshold arrives already
+    // validated (validate() clamps it into [0.05, 1.0]).
+    const double rockSlopeThreshold = params.rockSlopeThreshold;
     const auto terrainCellGroup = [&](std::int64_t cx, std::int64_t cy, std::int64_t cz) -> std::uint32_t
     {
         const std::uint32_t px = static_cast<std::uint32_t>(cx + 1);
@@ -1350,7 +1378,7 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
         const double tintWideningCap = std::max(tintDepthBlue, 4.0 * params.deepWaterMeters);
         const double tintDepth = std::clamp(ownCutoff * 0.3, tintDepthBlue, tintWideningCap);
         const double tintDepths[3] = {0.28 * tintDepth, 0.6 * tintDepth, tintDepth};
-        const double shoreWeight = 1.0 - smoothstep(2.0 * params.waterShoreMixMeters, 4.0 * params.waterShoreMixMeters,
+        const double shoreWeight = 1.0 - smoothstep(4.0 * params.waterShoreMixMeters, 8.0 * params.waterShoreMixMeters,
             ownCutoff);
         // Brightness of the sand-through-water shore blend (the beach row
         // already carries the sand albedo; sunlit flats under a thin sheet
@@ -1439,8 +1467,22 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
             double foam = 0.0;
             if (params.waterFoamStrength > 0.0 && params.waterFoamWidthMeters > 0.0)
             {
+                // LOD-scaled surf window: the breaker band must resolve on
+                // the chunk's own lattice. A width finer than the sample
+                // spacing saturates every shoreline vertex it touches at
+                // full foam - from a mid-distance eye a 6 m band riding 20 m
+                // voxels paints whole shoreline cells into solid white slabs
+                // that read as broken geometry instead of surf. The window
+                // widens to the cutoff's scale while the peak strength drops
+                // by the same ratio, so the band's integrated brightness
+                // stays constant and every LOD photographs the same thin
+                // bright surf line (the same widening/dimming trade the
+                // depth tint's band makes for its own cross-depth
+                // agreement).
+                const double foamWidthMeters = std::max(params.waterFoamWidthMeters, 0.35 * ownCutoff);
+                const double foamStrengthScale = params.waterFoamWidthMeters / foamWidthMeters;
                 const double depthBand
-                    = 1.0 - smoothstep(0.0, params.waterFoamWidthMeters, terrainDepth);
+                    = 1.0 - smoothstep(0.0, foamWidthMeters, terrainDepth);
                 // The band's falloff is the configured exponent: real breakers
                 // hug the waterline (a high exponent), while a plain
                 // smoothstep over a shallow shelf would wash the whole lagoon
@@ -1449,6 +1491,7 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
                 if (foamBand > 0.0)
                 {
                     double crestModulation = 0.30;
+                    double breakerSlopeGate = 0.0;
                     {
                         // Tangential density gradient from the lattice: the
                         // vertex sits on a lattice edge, so two of its
@@ -1481,6 +1524,18 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
                         const Vec3 landwardTangential = Vec3{gradient[0], gradient[1], gradient[2]}
                             - radial * (gradient[0] * radial.x + gradient[1] * radial.y + gradient[2] * radial.z);
                         const double landwardLength = length(landwardTangential);
+                        // Breakers need a shore to break against: the density
+                        // differences span two voxels, so the landward rise per
+                        // unit distance is the shore's own slope. Real surf
+                        // forms on beaches sloping a few percent; a flooded
+                        // plain or lagoon floor that stays flat for kilometers
+                        // under knee-deep water never breaks, and a depth-only
+                        // foam band paints that whole calm sheet white - the
+                        // solid-slab look shallow standing water photographed
+                        // before the gate. The gate runs on the same lattice
+                        // gradient the crest direction reads (no extra field
+                        // evaluations) and fades foam out under ~0.3% slope.
+                        breakerSlopeGate = smoothstep(0.003, 0.02, landwardLength / (2.0 * step));
                         if (landwardLength > 1.0e-9)
                         {
                             const Vec3 offshore = landwardTangential * (-1.0 / landwardLength);
@@ -1495,7 +1550,8 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
                             crestModulation = 0.35 + 0.65 * ranks;
                         }
                     }
-                    foam = params.waterFoamStrength * foamBand * crestModulation;
+                    foam = params.waterFoamStrength * foamStrengthScale * foamBand * crestModulation
+                        * breakerSlopeGate;
                 }
             }
 
@@ -1537,13 +1593,30 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
                 double slopeB = 0.0;
                 if (waveAmplitude > 0.0)
                 {
+                    // DIRECTIONAL swell: each stream samples the noise
+                    // ANISOTROPICALLY - compressed along one tangent and
+                    // stretched fourfold along the other - so the slope
+                    // field carries wave TRAINS (crests aligned with the
+                    // stretched axis, marching along the compressed one)
+                    // instead of isotropic blobs. Two crossed trains at the
+                    // two tangents read as the veered swell spectrum a real
+                    // sea runs (one train alone minifies into venetian-blind
+                    // bands). The vertical coordinate is sampled slow so a
+                    // train keeps its crest alignment across latitude.
+                    const double alongA = dot(point, tangentA);
+                    const double alongB = dot(point, tangentB);
+                    const double vertical = dot(point, radial);
                     slopeA = waveAmplitude * noise::simplex3ImproveXY(seedWaveA,
-                        point.x * waveFrequency, point.y * waveFrequency, point.z * waveFrequency);
+                        alongA * waveFrequency, alongB * waveFrequency * 0.25,
+                        vertical * waveFrequency * 0.20);
                     slopeB = waveAmplitude * noise::simplex3ImproveXY(seedWaveB,
-                        point.x * waveFrequency, point.y * waveFrequency, point.z * waveFrequency);
+                        alongA * waveFrequency * 0.25, alongB * waveFrequency,
+                        vertical * waveFrequency * 0.20);
                 }
                 if (chopAmplitude > 0.0)
                 {
+                    // Chop stays isotropic: the finest glitter breaks the
+                    // trains' alignment the way capillary ripples do.
                     slopeA += chopAmplitude * noise::simplex3ImproveXY(seedWaveA,
                         point.x * chopFrequency, point.y * chopFrequency, point.z * chopFrequency);
                     slopeB += chopAmplitude * noise::simplex3ImproveXY(seedWaveB,
@@ -1638,11 +1711,21 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
                 }
                 const std::int8_t v1 = detail::kTriTable[cubeIndex][triangle * 3 + 1];
                 const std::int8_t v2 = detail::kTriTable[cubeIndex][triangle * 3 + 2];
+                const std::uint32_t a = slotVertex[static_cast<std::uint32_t>(v0)];
+                const std::uint32_t b = slotVertex[static_cast<std::uint32_t>(v1)];
+                const std::uint32_t c = slotVertex[static_cast<std::uint32_t>(v2)];
+                // Zero-area triangles (a clamped crossing repeated on two
+                // edges) are dropped here too: the radial auto-orient below
+                // would otherwise carry them into the index buffer.
+                if (a == b || b == c || a == c)
+                {
+                    continue;
+                }
                 // The sea surface only ever faces away from the
                 // center: auto-orient each triangle radially.
-                const PlanetVertex &pv0 = waterVertices[slotVertex[static_cast<std::uint32_t>(v0)]];
-                const PlanetVertex &pv1 = waterVertices[slotVertex[static_cast<std::uint32_t>(v1)]];
-                const PlanetVertex &pv2 = waterVertices[slotVertex[static_cast<std::uint32_t>(v2)]];
+                const PlanetVertex &pv0 = waterVertices[a];
+                const PlanetVertex &pv1 = waterVertices[b];
+                const PlanetVertex &pv2 = waterVertices[c];
                 const Vec3 p0{pv0.position[0], pv0.position[1], pv0.position[2]};
                 const Vec3 p1{pv1.position[0], pv1.position[1], pv1.position[2]};
                 const Vec3 p2{pv2.position[0], pv2.position[1], pv2.position[2]};
@@ -1654,13 +1737,11 @@ ChunkMesh buildChunkMesh(const PlanetGenerationParams &params, const DensityFiel
                 const bool flip = dot(cross(p1 - p0, p2 - p0), normalized(centroidWorld)) < 0.0;
                 if (!flip)
                 {
-                    waterIndices.insert(waterIndices.end(), {slotVertex[static_cast<std::uint32_t>(v0)],
-                        slotVertex[static_cast<std::uint32_t>(v1)], slotVertex[static_cast<std::uint32_t>(v2)]});
+                    waterIndices.insert(waterIndices.end(), {a, b, c});
                 }
                 else
                 {
-                    waterIndices.insert(waterIndices.end(), {slotVertex[static_cast<std::uint32_t>(v0)],
-                        slotVertex[static_cast<std::uint32_t>(v2)], slotVertex[static_cast<std::uint32_t>(v1)]});
+                    waterIndices.insert(waterIndices.end(), {a, c, b});
                 }
                 mesh.triangleCount += 1;
             }

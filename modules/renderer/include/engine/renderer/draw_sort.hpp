@@ -100,7 +100,26 @@ inline int compareRenderMaterialValues(const MeshMaterial &lhs, const MeshMateri
         return result;
     if ((result = compareFloat(lhs.fogScaleMeters, rhs.fogScaleMeters)) != 0)
         return result;
-    return compareFloat(lhs.fogAsymptote, rhs.fogAsymptote);
+    if ((result = compareFloat(lhs.fogAsymptote, rhs.fogAsymptote)) != 0)
+        return result;
+    // The near-field relief overlay quintet continues the append-only tail:
+    // the detail normal map and its tiling/fluence/strength parameters change
+    // the shaded output exactly like the fields above them, so a run folded
+    // by the batcher must agree on them too.
+    if ((result = compareInteger(lhs.detailNormalTexture, rhs.detailNormalTexture)) != 0)
+        return result;
+    if ((result = compareFloat(lhs.detailUvScale, rhs.detailUvScale)) != 0)
+        return result;
+    if ((result = compareFloat(lhs.detailFadeStartMeters, rhs.detailFadeStartMeters)) != 0)
+        return result;
+    if ((result = compareFloat(lhs.detailFadeEndMeters, rhs.detailFadeEndMeters)) != 0)
+        return result;
+    if ((result = compareFloat(lhs.detailStrength, rhs.detailStrength)) != 0)
+        return result;
+    // The attenuating sun-shadow transmittance (a transparent draw's sheet
+    // fraction): two sheets differing only in the fraction their casts
+    // attenuate must not fold into one batch.
+    return compareFloat(lhs.sunShadowTransmittance, rhs.sunShadowTransmittance);
 }
 
 // The material a draw uses when its MeshMaterial* is null (identity PBR).
@@ -175,6 +194,12 @@ inline std::uint64_t renderDrawCommandSortSignature(
             mixFloat(component);
         mixFloat(material.fogScaleMeters);
         mixFloat(material.fogAsymptote);
+        mix(static_cast<std::uint64_t>(material.detailNormalTexture));
+        mixFloat(material.detailUvScale);
+        mixFloat(material.detailFadeStartMeters);
+        mixFloat(material.detailFadeEndMeters);
+        mixFloat(material.detailStrength);
+        mixFloat(material.sunShadowTransmittance);
     }
     return hash;
 }
@@ -220,7 +245,10 @@ inline void sortRenderDrawCommands(
 // draw key set changes (streaming, spawns, material edits) - exactly the
 // frames that land in the P99 tail. Ties fall back to the original index so
 // the permutation is deterministic for duplicate keys and the cached gather
-// reproduces the same order a fresh sort would have produced.
+// reproduces the same order a fresh sort would have produced. The first
+// commands.size() entries of outPermutation receive the result; a span
+// smaller than the command count returns without touching it (the caller's
+// stale contents stay stale - pass a span of at least commands.size()).
 inline void sortRenderDrawCommandPermutation(std::span<const RenderDrawCommand> commands, RenderDrawSortMode mode,
     std::span<std::uint32_t> outPermutation) noexcept
 {

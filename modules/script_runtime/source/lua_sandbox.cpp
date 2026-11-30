@@ -176,13 +176,19 @@ void *luaAllocator(void *userData, void *pointer, std::size_t oldSize, std::size
         runtime->memoryUsed -= std::min(runtime->memoryUsed, released);
         if (runtime->globalMemoryUsed != nullptr)
         {
-            std::uint64_t       current   = runtime->globalMemoryUsed->load(std::memory_order_relaxed);
-            const std::uint64_t decrement = std::min(current, released);
-            while (decrement > 0
-                   && !runtime->globalMemoryUsed->compare_exchange_weak(
-                       current, current - decrement, std::memory_order_acq_rel, std::memory_order_relaxed))
+            // Same discipline as the free path above: the decrement is
+            // recomputed from the refreshed counter on every retry. A stale
+            // decrement larger than the current counter would wrap the
+            // subtraction and permanently disable the process-wide limit.
+            std::uint64_t current = runtime->globalMemoryUsed->load(std::memory_order_relaxed);
+            for (;;)
             {
-                current = std::min(current, runtime->globalMemoryUsed->load(std::memory_order_relaxed));
+                const std::uint64_t decrement = std::min(current, released);
+                if (decrement == 0)
+                    break;
+                if (runtime->globalMemoryUsed->compare_exchange_weak(
+                        current, current - decrement, std::memory_order_acq_rel, std::memory_order_relaxed))
+                    break;
             }
         }
     }
@@ -385,6 +391,25 @@ ScriptError classifyError(RuntimeRecord &runtime, ScriptError fallback) noexcept
     default:
         return fallback;
     }
+}
+
+bool finishProtectedCall(RuntimeRecord &runtime, int callResult, ScriptError fallback, ScriptError *error,
+    char *errorText, std::uint32_t errorCapacity, std::uint32_t *errorRequired) noexcept
+{
+    lua_sethook(runtime.state, nullptr, 0, 0);
+    if (callResult != LUA_OK)
+    {
+        const std::string_view message = stackError(runtime.state);
+        setError(error, classifyError(runtime, fallback));
+        const bool copied = copyText(message, errorText, errorCapacity, errorRequired);
+        lua_pop(runtime.state, 1);
+        return copied;
+    }
+    if (errorRequired != nullptr)
+        *errorRequired = 1;
+    if (errorText != nullptr && errorCapacity != 0)
+        errorText[0] = '\0';
+    return true;
 }
 
 bool pushGlobalPath(lua_State *state, const char *name) noexcept

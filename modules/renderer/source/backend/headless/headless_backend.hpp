@@ -87,13 +87,15 @@ struct GiTileCache
     // Same-plane gate: the normal projection of the position delta between
     // the cached walk's input and this pixel's stays below this many meters,
     // so a reused sample differs from the exact walk only by the curvature
-    // the gate tolerates.
-    static constexpr float kPlaneTolerance = 0.05f;
+    // the gate tolerates. Instance members (not constexpr) so the
+    // [renderer] headless_gi_plane_tolerance / headless_gi_normal_tolerance
+    // keys can widen or narrow the amortization's trust.
+    float planeTolerance = 0.05f;
     // Same-normal gate: the dot between the cached walk's normal and this
     // pixel's. The block tier shares the quad tier's tolerance; a 4x4-sample
     // block spans two output pixels, whose normals agree to this dot wherever
     // the surface is locally flat.
-    static constexpr float kNormalTolerance = 0.995f;
+    float normalTolerance = 0.995f;
 
     std::uint32_t      quadStride = 0;  // 4x4-sample quad columns of the owning tile
     std::vector<Entry> quadEntries;
@@ -136,8 +138,8 @@ struct GiTileCache
             Entry &block = blockEntries[static_cast<std::size_t>(y >> 3) * blockStride
                 + static_cast<std::size_t>(x >> 3)];
             if (block.valid && (block.recordTag == recordTag
-                    || (glm::dot(normal, block.normal) >= kNormalTolerance
-                        && std::fabs(glm::dot(normal, block.position - position)) <= kPlaneTolerance)))
+                    || (glm::dot(normal, block.normal) >= normalTolerance
+                        && std::fabs(glm::dot(normal, block.position - position)) <= planeTolerance)))
             {
                 sample.irradiance = block.irradiance;
                 sample.coverage   = block.coverage;
@@ -152,8 +154,8 @@ struct GiTileCache
                 + static_cast<std::size_t>(x >> 2)];
             const glm::vec3 positionDelta = quad.position - position;
             if (quad.valid && (quad.recordTag == recordTag
-                    || (glm::dot(normal, quad.normal) >= kNormalTolerance
-                        && std::fabs(glm::dot(normal, positionDelta)) <= kPlaneTolerance)))
+                    || (glm::dot(normal, quad.normal) >= normalTolerance
+                        && std::fabs(glm::dot(normal, positionDelta)) <= planeTolerance)))
             {
                 sample.irradiance = quad.irradiance;
                 sample.coverage   = quad.coverage;
@@ -217,8 +219,16 @@ struct HeadlessBackendOptions
     // {1x1, 2x1, 2x2, 4x2} holding at least the requested count (1->1, 2->2,
     // 3/4->4, 5..8->8 samples per pixel) - rasterizes that many pixels per
     // output pixel and averages each block at presentation, the software
-    // counterpart of the Vulkan backend's multisample resolve.
-    std::uint32_t msaaSamples             = 1;
+    // counterpart of the Vulkan backend's multisample resolve. The built-in
+    // default mirrors the [renderer] msaa_samples default (renderer.cpp
+    // always forwards the read value).
+    std::uint32_t msaaSamples             = 4;
+
+    // Cap for the textures one headless renderer holds (the
+    // [renderer] max_textures_per_renderer value; the Vulkan backend
+    // enforces the same ceiling on its descriptor-backed storage). No
+    // eviction - creation beyond the cap fails.
+    std::uint32_t maximumTextures         = 256;
 
     bool           lodEnabled                = true;
     // Tile-based parallel rasterization for single draws
@@ -277,14 +287,29 @@ struct HeadlessBackendOptions
     // with identical output.
     std::size_t    maxBatchTileRecords         = 512u * 1024u;
 
+    // Cap on the per-draw tile path's record scratch (renderer.
+    // headless_tile_records): same record semantics as the batched cap, but
+    // for a single tile-parallel draw; a draw whose records would exceed it
+    // takes the band/triangle-range paths with identical output.
+    std::size_t    maxTileRecords              = 1u << 20;
+
+    // Two-tier GI shading cache gates (renderer.headless_gi_plane_tolerance /
+    // renderer.headless_gi_normal_tolerance): the same-plane and same-normal
+    // tolerances a reused probe-grid ambient sample must pass (see
+    // GiTileCache).
+    float          giTilePlaneTolerance        = 0.05f;
+    float          giTileNormalTolerance        = 0.995f;
+
     // Presentation bloom (renderer.bloom / bloom_strength / bloom_threshold):
     // a soft glare over the tone-mapped output - bright-pass at the
-    // threshold, a quarter-resolution separable Gaussian, and the weighted
+    // threshold, a quarter-resolution separable low-pass blur, and the weighted
     // add-back. Runs after the supersample resolve in endFrame, on the
-    // presentation band parallelism.
+    // presentation band parallelism. The built-in defaults mirror the
+    // [renderer] keys' defaults (renderer.cpp always forwards the read
+    // values).
     bool           bloomEnabled                = true;
-    float          bloomStrength               = 0.12f;
-    float          bloomThreshold              = 0.85f;
+    float          bloomStrength               = 0.35f;
+    float          bloomThreshold              = 0.8f;
 
     // Directional sun shadow mapping (renderer.sun_shadows /
     // shadow_map_resolution / shadow_filter_radius): the frame's opaque lit
@@ -386,7 +411,11 @@ public:
           filmAAStrength_(std::clamp(options.filmAntialiasingStrength, 0.0f, 2.0f)),
           resolveTent_(options.resolveTentEnabled),
           gatherOcclusionStrength_(options.gatherOcclusionStrength),
-          maxBatchTileRecords_(options.maxBatchTileRecords)
+          maxTileRecords_(options.maxTileRecords),
+          giTilePlaneTolerance_(options.giTilePlaneTolerance),
+          giTileNormalTolerance_(options.giTileNormalTolerance),
+          maxBatchTileRecords_(options.maxBatchTileRecords),
+          maximumTextures_(options.maximumTextures)
     {
         // Supersampling grid from the requested sample count (see
         // HeadlessBackendOptions::msaaSamples); sampleScaleX_/Y_ stay 1 when
@@ -901,7 +930,8 @@ private:
     ENGINE_RASTERIZER_INLINE glm::vec3 shadeTrianglePixel(const RasterSetup &setup, const TileBinRecord &record,
         float weightA, float weightB, float inverseWA, float inverseWB, float inverseWC,
         bool *outFieldTraced = nullptr, float *outFieldCoverage = nullptr, const GiAmbientSample *giSample = nullptr,
-        const glm::vec3 *interpolatedPair = nullptr, const glm::vec3 *geometryNormalPair = nullptr) const;
+        const glm::vec3 *interpolatedPair = nullptr, const glm::vec3 *geometryNormalPair = nullptr,
+        glm::vec3 *outFieldRadiance = nullptr) const;
 
     // The GI ambient walk the tile cache and the per-pixel path amortize:
     // the gather field's irradiance first (the radiance_cache final gather,
@@ -913,7 +943,7 @@ private:
         float &outCoverage, float &outOcclusion) const;
 
     // Presentation bloom over the locked surface's encoded output rows
-    // (see endFrame): bright-pass, quarter-res separable Gaussian, weighted
+    // (see endFrame): bright-pass, quarter-res separable low-pass, weighted
     // add-back. Defined in the endFrame translation unit.
     void applyPresentationBloom(const window::SurfacePixels &pixels, std::uint32_t columns, std::uint32_t rows);
 
@@ -1132,8 +1162,8 @@ private:
     std::vector<glm::vec3> bloomBright_;
     std::vector<glm::vec3> bloomScratch_;
     bool                   bloomEnabled_    = true;
-    float                  bloomStrength_   = 0.12f;
-    float                  bloomThreshold_  = 0.85f;
+    float                  bloomStrength_   = 0.35f;
+    float                  bloomThreshold_  = 0.8f;
 
     // Sun shadow mapping (sun_shadows.hpp): the casters recorded by this
     // frame's draws (cleared in beginFrame, hashed and rebuilt in endFrame),
@@ -1188,8 +1218,13 @@ private:
     std::vector<std::uint32_t> tileItems_;
     std::vector<tilebins::RecordTileRange> tileRangeScratch_;
     // Draws that could exceed the record cap fall back to the default
-    // paths instead of growing the scratch without bound.
-    static constexpr std::size_t maxTileRecords_ = 1u << 20;
+    // paths instead of growing the scratch without bound (the per-draw
+    // twin of maxBatchTileRecords_; renderer.headless_tile_records).
+    std::size_t maxTileRecords_ = 1u << 20;
+    // Two-tier GI shading cache gates plumbed into the thread-local
+    // GiTileCache before each owned tile (renderer.headless_gi_* keys).
+    float giTilePlaneTolerance_  = 0.05f;
+    float giTileNormalTolerance_ = 0.995f;
 
     // Batched tile-rasterization state (drawMeshBatch). batchSetups_ holds
     // one RasterSetup per surviving batch item (indexed by
@@ -1205,6 +1240,11 @@ private:
     // begins, exactly like the per-draw replay it replaces.
     std::vector<RasterSetup> batchSetups_;
     std::size_t              maxBatchTileRecords_ = 512u * 1024u;
+
+    // Textures one renderer may hold ([renderer] max_textures_per_renderer;
+    // creation beyond the cap fails, no eviction - the Vulkan backend
+    // enforces the same ceiling on its descriptor-backed storage).
+    std::uint32_t            maximumTextures_     = 256u;
 
     std::unordered_map<MeshHandle, HeadlessMesh> meshes;
 

@@ -1,6 +1,6 @@
 # physics_scheduling configuration
 
-All keys live in the `[physics_scheduling]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them. `module.toml` mirrors every key under `config_keys` for documentation; the kernel validates known keys for engine sections and plugin manifests only, so unknown `[physics_scheduling]` keys are silently accepted.
+All keys live in the `[physics_scheduling]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them. `module.toml` mirrors the keys under `config_keys`, and the kernel feeds that list into its unknown-key validation.
 
 Every value is read once in `construct()`; the module does not follow configuration reloads. Keys are listed alphabetically.
 

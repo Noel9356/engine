@@ -1,6 +1,6 @@
 # skeletal_animation configuration
 
-All keys live in the `[skeletal_animation]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them. `module.toml` mirrors every key under `config_keys` for documentation; the kernel validates known keys for engine sections and plugin manifests only, so unknown `[skeletal_animation]` keys are silently accepted.
+All keys live in the `[skeletal_animation]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them. `module.toml` mirrors the keys under `config_keys`, and the kernel feeds that list into its unknown-key validation.
 
 Every value is read once in `construct()`; the module does not follow configuration reloads. Keys are listed alphabetically.
 
@@ -24,10 +24,15 @@ Every value is read once in `construct()`; the module does not follow configurat
 | `skeletal_animation.maximum_total_sampling_cache_entries` | integer | 1 - 100000000 | `1000000` | Global limit on cached track cursors. Each entry is one 32-bit key index (4 bytes); players that exceed the remaining budget transparently use binary-search sampling. |
 | `skeletal_animation.maximum_tracks_per_clip` | integer | 1 - 65536 | `4096` | Maximum tracks accepted for one clip. |
 | `skeletal_animation.sampling_cache_enabled` | boolean | `true` / `false` | `true` | Enables per-player track cursors in `evaluatePlayer`. Sequential playback can reuse the previous key interval instead of binary-searching every track. `sampleClip` is stateless and always uses binary search. |
+| `skeletal_animation.slerp_parallel_threshold` | floating | 0.5 - 1.0 (exclusive) | `0.9995` | Rotation cosine above which two adjacent keyframes count as near-parallel at clip build time. Near-parallel pairs skip the precomputed slerp interval and sample through normalized linear interpolation instead, which is the numerically stable route at tiny angles. |
 
 ## Out-of-range and invalid values
 
-Out-of-range integer values, missing values, and invalid strings are ignored and the built-in default stays active. Budgets are enforced when objects or sampling caches are created. Lowering a configured limit affects new allocations; it does not evict existing objects. `stop()` releases all records and resets usage counters.
+Invalid values fall back to the built-in defaults; the budgets bite at creation time.
+
+Out-of-range integer values, missing values, and invalid strings are ignored and the built-in default stays active. Budgets are enforced when objects or sampling caches are created.
+
+Lowering a configured limit affects new allocations; it does not evict existing objects. `stop()` releases all records and resets usage counters.
 
 ## Where the budgets show up
 

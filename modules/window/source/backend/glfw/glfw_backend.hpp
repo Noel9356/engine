@@ -11,6 +11,11 @@
 
 #if defined(ENGINE_WINDOW_BACKEND_GLFW)
 
+// GLFW's own types stay out of this header; glfw3.h typedefs the same struct
+// tag, so a forward declaration here keeps the translation unit that also
+// includes GLFW on one spelling for both.
+struct GLFWwindow;
+
 namespace engine
 {
 namespace window

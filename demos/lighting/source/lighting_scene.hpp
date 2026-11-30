@@ -81,13 +81,76 @@ public:
     // basic mesh set (the demo then exits).
     bool initialize(const std::filesystem::path &assetDirectory);
 
+    // Builds the ground tile whose grid cell at `center` the showcase's
+    // basin box crosses: the 24 m tile minus the basin rectangle (clamped
+    // to the tile's own extent), as axis-aligned strips carrying the tile's
+    // own UV convention, uploaded as its own mesh (cutTileMesh_).
+    bool buildCutGroundTile(const glm::dvec3 &center, const glm::dvec2 &basinMin, const glm::dvec2 &basinMax);
+
     // Advances the animated instances and the orbiting lights, re-poses the
     // draw list, and pushes the dynamic transforms into the lighting
     // modules. simSeconds drives the motion. cameraEyeAnchorRelative is the
     // frame's camera position: the sky dome re-centers on it every frame
     // (a skybox must surround the eye, or its lower bands wrap behind the
     // camera and the rasterizer's screen-space banding breaks on them).
+    //
+    // This is the SERIAL reference path: the demo's frame loop runs the same
+    // frame through the render_graph capability (the split methods below),
+    // and the self-test proves the graph's frame equals this method's frame
+    // field for field. Nothing else may call it.
     void update(double simSeconds, const glm::dvec3 &cameraEyeAnchorRelative);
+
+    // The frame-graph split of update(). The demo's per-frame CPU
+    // preparation runs as a five-pass render graph on the kernel task
+    // scheduler (main.cpp builds and executes it through the render_graph
+    // capability); the parts of the old update() that touch capability
+    // entry points stay on the main thread and bracket the graph:
+    //
+    //   beginFrameUpdate            (main thread: sky re-center, orbiting
+    //                                lights, animated water)
+    //   computeDynamicTransformsRange x2  (graph passes, disjoint ranges)
+    //   composeInstanceCommandsRange  x2  (graph passes, disjoint ranges)
+    //   pushDynamicTransforms       (main thread: registry transforms)
+    //
+    // Each piece is behavior-identical to its slice of update(); the
+    // capability-touching work cannot run on scheduler threads (the
+    // renderer and the lighting registries are main-thread constructs), and
+    // everything that can run concurrently writes disjoint scene state.
+    void beginFrameUpdate(double simSeconds, const glm::dvec3 &cameraEyeAnchorRelative);
+
+    // The pure per-instance transform math for the instance index range
+    // [first, last): disjoint writes to the instances' dynamic transforms,
+    // no capability calls, so two of these run concurrently on disjoint
+    // ranges exactly as the serial loop would.
+    void computeDynamicTransformsRange(std::size_t first, std::size_t last, double simSeconds);
+
+    // Pushes the computed dynamic transforms into both lighting registries.
+    // Main thread, after the graph's transform passes joined: the registries
+    // are main-thread constructs and every pushed transform must already be
+    // computed (the frame's evaluate calls below read them).
+    void pushDynamicTransforms();
+
+    // Sizes the per-frame command stores for the fixed prefix plus every
+    // instance and composes the prefix sections (sky dome, sun disc, ground
+    // tiles, showcase cluster) into drawCommands_[0, prefix). Must precede
+    // the frame's composeInstanceCommandsRange calls (they index the store
+    // slots after the prefix).
+    void composeFramePrefix();
+
+    // Composes the draw commands of the near-to-far order slice
+    // [orderFirst, orderLast) into drawCommands_ at framePrefixCount() +
+    // orderFirst, with the matching matrices at the same store slots. Pure
+    // scene math on disjoint slices, no capability calls: two of these run
+    // concurrently on disjoint slices exactly as the serial loop would.
+    // Call after composeFramePrefix.
+    void composeInstanceCommandsRange(std::size_t orderFirst, std::size_t orderLast);
+
+    // The fixed prefix's command count of the last composeFramePrefix (the
+    // graph's command slices index past it).
+    [[nodiscard]] std::uint32_t framePrefixCount() const { return framePrefixCount_; }
+
+    // The scatter's instance count (the graph splits it into two ranges).
+    [[nodiscard]] std::size_t instanceCount() const { return instances_.size(); }
 
     // The animated pool's per-update pass: re-bakes the water vertex normals
     // at the simulation clock's phase (deep-water dispersion, two crossing
@@ -195,6 +258,7 @@ private:
     bool loadGroundTextures(const std::filesystem::path &assetDirectory);
     void placeInstances();
     void placeLights();
+    [[nodiscard]] std::uint32_t fixedCommandPrefixCount() const;
     bool buildShowcase();
     bool registerSurfaces();
     bool registerBorrowedGeometry(const std::vector<glm::vec3> &positions, const std::vector<glm::vec3> &normals,
@@ -214,6 +278,13 @@ private:
     engine::direct_lighting::DirectLightingCapability    *directLightingCapability_ = nullptr;
 
     engine::renderer::MeshHandle   groundTileMesh_ = engine::renderer::invalidMesh;
+    // Per-tile mesh handles: the plain shared tile for every grid cell
+    // except the ones the showcase's basin box cuts through, which carry
+    // their own hole-cut geometry (invalidMesh = the shared tile). Kept
+    // parallel to groundTransforms_ so the draw loop and the counts line up.
+    std::vector<engine::renderer::MeshHandle> cutTileMeshes_;
+    // Scratch handle of the cut tile being built (see buildCutGroundTile).
+    engine::renderer::MeshHandle   cutTileMesh_ = engine::renderer::invalidMesh;
     engine::renderer::MeshHandle   objectMeshes_[3] = {engine::renderer::invalidMesh,
         engine::renderer::invalidMesh, engine::renderer::invalidMesh};
     engine::renderer::TextureHandle groundAlbedo_[2] = {engine::renderer::invalidTexture,
@@ -282,6 +353,16 @@ private:
 
     std::vector<Instance>    instances_;
     std::vector<LightTrack>  lightTracks_;
+
+    // The near-to-far draw order over instances_ (distance to the anchor).
+    // basePosition is fixed at placement, so the order is computed once
+    // after placement and shared by every frame's composition: the serial
+    // path walks it whole, the frame graph's command passes walk disjoint
+    // slices of it, and both produce the same command sequence.
+    std::vector<std::uint32_t> instanceDrawOrder_;
+
+    // The fixed prefix's command count of the last composeFramePrefix.
+    std::uint32_t framePrefixCount_ = 0;
 
     // The showcase material palette (see buildShowcase): stone, pale floor,
     // water, glass, chrome - converted to renderer materials in

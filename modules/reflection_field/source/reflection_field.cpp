@@ -8,8 +8,8 @@
 // and the spatial-reuse / temporal / bilateral denoising chain), a
 // screen-space reflection field snapshot copy API, device profile
 // resolution, statistics, and debug-view exports. The heavy lifting lives in
-// reflection_scene.cpp, reflection_pipeline.cpp, reflection_denoise.cpp, and
-// reflection_debug.cpp.
+// reflection_field_scene.cpp, reflection_field_pipeline.cpp,
+// reflection_field_denoise.cpp, and reflection_field_debug.cpp.
 //
 // Lumen reference: the stage structure, roughness bands, and denoising
 // behavior follow Epic's published Lumen design ("Lumen: Real-time Global
@@ -295,15 +295,23 @@ private:
         settings.traceBias             = static_cast<float>(floating("trace.bias_m", 0.02, 0.001, 0.5));
         settings.lobeAlphaFloor        = static_cast<float>(floating("trace.lobe_alpha_floor", 0.02, 0.0, 0.25));
         settings.transmissionLobeAlphaFloor
-            = static_cast<float>(floating("trace.transmission_lobe_alpha_floor", 0.02, 0.0, 0.25));
-        settings.skySunDiscDegrees     = static_cast<float>(
-            floating("sky.sun_disc_angular_radius_deg", 2.3, 0.05, 15.0));
+            = static_cast<float>(floating("trace.transmission_lobe_alpha_floor", 0.03, 0.0, 0.25));
         settings.temporalStrength      = static_cast<float>(floating("temporal.strength", 0.99, 0.0, 1.0));
-        settings.updateBudgetMilliseconds = floating("update_budget_milliseconds", 0.0, 0.0, 1000.0);
+        settings.reprojectionDepthTolerance = static_cast<float>(
+            floating("temporal.reprojection_depth_tolerance", 0.1, 0.01, 0.5));
+        settings.temporalChangeSigma    = static_cast<float>(
+            floating("temporal.change_sigma", 2.5, 0.5, 8.0));
+        settings.temporalDynamicStrengthCap = static_cast<float>(
+            floating("temporal.dynamic_strength_cap", 0.55, 0.0, 1.0));
+        settings.updateBudgetMilliseconds = floating("temporal.update_budget_milliseconds", 0.0, 0.0, 1000.0);
         settings.neighborhoodClampSigma = static_cast<float>(
             floating("temporal.neighborhood_clamp_sigma", 1.0, 0.0, 16.0));
         settings.varianceThreshold    = static_cast<float>(floating("filter.variance_threshold", 0.02, 0.0, 4.0));
         settings.spatialReuseRadius    = static_cast<std::uint32_t>(integer("filter.spatial_reuse_radius", 1, 0, 9));
+        settings.filterPlaneTolerance  = static_cast<float>(
+            floating("filter.plane_tolerance_m", 0.1, 0.01, 2.0));
+        settings.filterNormalSimilarity = static_cast<float>(
+            floating("filter.normal_similarity", 0.75, 0.25, 1.0));
         settings.bilateralEnabled      = boolean("filter.bilateral", true);
         settings.bilateralRadius       = static_cast<std::uint32_t>(integer("filter.bilateral_radius", 2, 1, 9));
         settings.screenTraceMaxSteps   = static_cast<std::uint32_t>(integer("screen_trace.max_steps", 48, 4, 256));
@@ -311,7 +319,7 @@ private:
         settings.screenTraceGrazingLimit = static_cast<float>(floating("screen_trace.grazing_limit", 0.25, 0.0, 1.0));
         settings.screenTracesEnabled   = boolean("screen_trace.enabled", true);
         settings.maxTransmissionSegments = static_cast<std::uint32_t>(
-            integer("trace.max_transmission_segments", 3, 0, 16));
+            integer("trace.max_transmission_segments", 3, 0, rfMaxTransmissionSegments));
         settings.referenceSamples      = static_cast<std::uint32_t>(integer("debug.reference_samples", 16, 1, 4096));
         settings_                      = settings;
         // The capacity key is the documented registry bound.
@@ -840,9 +848,11 @@ private:
     // ---- read side ---------------------------------------------------------------
 
     // Builds and publishes the immutable field snapshot (module mutex held).
-    // The previous snapshot's buffer is recycled into the new snapshot when
-    // no renderer still holds a reference, so steady-state publishing does
-    // not reallocate per frame.
+    // With no other holder the previous snapshot's buffers are recycled into
+    // the new snapshot (buildFieldSnapshot clears and refills; the capacities
+    // survive), so steady-state publishing pays no allocation; a renderer
+    // still holding the previous object keeps it intact while the new one is
+    // pre-reserved to its sizes and built.
     void publishSnapshotLocked()
     {
         std::shared_ptr<FieldSnapshot> previous;
@@ -855,6 +865,11 @@ private:
         {
             snapshot->radiance  = std::move(previous->radiance);
             snapshot->roughness = std::move(previous->roughness);
+        }
+        else if (previous != nullptr)
+        {
+            snapshot->radiance.reserve(previous->radiance.size());
+            snapshot->roughness.reserve(previous->roughness.size());
         }
         buildFieldSnapshot(state_, *snapshot);
         snapshot->version = fieldVersion_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
@@ -894,9 +909,10 @@ private:
         }
         if (output == nullptr || capacityTexels == 0)
         {
-            return snapshot->header.width != 0 && snapshot->header.height != 0
-                ? snapshot->header.width * snapshot->header.height
-                : 0;
+            // Version and header only (the copyProbes / copyIrradianceField
+            // convention): the caller sizes from outHeader, and the return
+            // stays "the number of texels copied".
+            return 0;
         }
         const std::uint32_t available = snapshot->header.width != 0 && snapshot->header.height != 0
             ? snapshot->header.width * snapshot->header.height
@@ -1040,18 +1056,28 @@ private:
         // the loop below overwrites every texel without re-zeroing it first.
         snapshot.radiance.resize(texelCount * 3);
         snapshot.roughness.resize(texelCount);
-        if (!state.fieldFiltered.empty())
+        if (!state.fieldFiltered.empty() && state.fieldValid.size() == texelCount
+            && state.fieldReused.size() == texelCount && state.gbufferRoughness.size() == texelCount)
         {
             for (std::size_t texel = 0; texel < texelCount; ++texel)
             {
                 snapshot.radiance[texel * 3 + 0] = state.fieldFiltered[texel].x;
                 snapshot.radiance[texel * 3 + 1] = state.fieldFiltered[texel].y;
                 snapshot.radiance[texel * 3 + 2] = state.fieldFiltered[texel].z;
-                // The texel's surface roughness travels with the radiance:
-                // texels the pass never traced (background, unlit, above the
-                // roughness band) keep the GBuffer's neutral 1.0, which the
-                // renderer's sample gate reads as "no response here".
-                snapshot.roughness[texel] = state.gbufferRoughness[texel];
+                // The texel's surface roughness travels with the radiance.
+                // Texels the pass never traced (background, unlit, above the
+                // roughness band, or a degenerate/backfacing view) report the
+                // neutral roughness instead of the GBuffer's surface value:
+                // the ABI's contract is that a texel with no traced response
+                // reports reflectionFieldNeutralRoughness, which the
+                // renderer's sample gate reads as "no response here". Texels
+                // the governor interleaver skipped this frame keep their real
+                // roughness - the reprojected history they carry IS a traced
+                // response.
+                snapshot.roughness[texel]
+                    = (state.fieldValid[texel] != 0u || state.fieldReused[texel] != 0u)
+                        ? state.gbufferRoughness[texel]
+                        : reflectionFieldNeutralRoughness;
             }
         }
         else

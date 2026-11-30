@@ -42,14 +42,18 @@ FurParameters presetTable(std::uint32_t presetIndex)
     {
     case FurPreset::Shaggy:
         // Long, uneven strands; soft edges so the length spread reads as
-        // scruff rather than spikes.
+        // scruff rather than spikes. The gravity strength follows the
+        // renderer's quadratic droop convention (droop = strength x
+        // height^2, so the natural scale for object-length strands is
+        // 1/length): 3.0 sags the longest strands about a third of their
+        // length, which reads as the scruff this preset names.
         return FurParameters{
             .strandLength    = 0.075f,
             .density         = 0.62f,
             .lengthVariance  = 0.75f,
             .colorVariation  = 0.22f,
             .patternScale    = 4.5f,
-            .gravityStrength = 0.05f,
+            .gravityStrength = 3.0f,
             .densityBoost    = 5.0f,
             .seed            = 7u,
         };
@@ -211,21 +215,28 @@ private:
         {
             for (std::size_t band = 0; band < LodBands::bandCount; ++band)
             {
-                // Casting a non-finite or out-of-range double to a signed
-                // integer is undefined behaviour; every sibling config path
-                // checks isfinite first, and this one must too.
+                // The range check runs on the DOUBLE before any cast:
+                // casting a finite value beyond the integer range to a
+                // signed integer is undefined behaviour, and isfinite alone
+                // does not catch it (the valid window here is 0..64).
                 const double raw = layerCounts[band];
-                const long long value = !std::isfinite(raw) ? -1 : static_cast<long long>(raw);
-                if (value < 0 || value > 64)
+                if (!std::isfinite(raw) || raw < 0.0 || raw > 64.0)
                 {
                     std::fprintf(stderr,
-                        "physics_fur module: clamping [physics_fur] lod_layer_counts band %zu (%lld) to range 0..64\n",
+                        "physics_fur module: clamping [physics_fur] lod_layer_counts band %zu (%g) to range 0..64\n",
                         band,
-                        value);
+                        raw);
                 }
-                lodBands_.layerCounts[band] =
-                    static_cast<std::uint32_t>(std::clamp<std::int64_t>(value, 0, 64));
+                const double sanitized = !std::isfinite(raw) ? 0.0 : std::clamp(raw, 0.0, 64.0);
+                lodBands_.layerCounts[band] = static_cast<std::uint32_t>(sanitized);
             }
+        }
+        else if (!layerCounts.empty())
+        {
+            std::fprintf(stderr,
+                "physics_fur module: [physics_fur] lod_layer_counts needs %d values, got %zu; keeping the defaults\n",
+                static_cast<int>(LodBands::bandCount),
+                layerCounts.size());
         }
 
         // Angular-size thresholds: four values, descending; bands[i] begins
@@ -246,7 +257,7 @@ private:
                 // behaviour; the isfinite bound below keeps every accepted
                 // value inside the float range (the default table is ~0.03
                 // .. 0.35, so the bound is far above any sane threshold).
-                if (!std::isfinite(value) || value <= 0.0 || value >= 1.0e30 || value >= previous)
+                if (!std::isfinite(value) || value <= 0.0 || value >= 1.0e30 || value >= static_cast<double>(previous))
                 {
                     std::fprintf(stderr,
                         "physics_fur module: [physics_fur] lod_screen_sizes band %zu (%g) must be finite, > 0 and descending; "
@@ -265,6 +276,12 @@ private:
                 lodBands_.thresholds[band] = static_cast<float>(value);
                 previous                   = static_cast<float>(value);
             }
+        }
+        else if (!thresholds.empty())
+        {
+            std::fprintf(stderr,
+                "physics_fur module: [physics_fur] lod_screen_sizes needs 4 values, got %zu; keeping the defaults\n",
+                thresholds.size());
         }
 
         // Strand-height scales per band: shrinking the fur length at
@@ -287,6 +304,13 @@ private:
                 }
                 lodBands_.heightScales[band] = static_cast<float>(std::clamp(value, 0.1, 2.0));
             }
+        }
+        else if (!heightScales.empty())
+        {
+            std::fprintf(stderr,
+                "physics_fur module: [physics_fur] lod_height_scales needs %d values, got %zu; keeping 1.0\n",
+                static_cast<int>(LodBands::bandCount),
+                heightScales.size());
         }
     }
 

@@ -5,11 +5,16 @@
 // owner-thread pin, resolved configuration), and the mapping/validation/
 // context/input/widget/font/style helper declarations the capability
 // implementations forward to. Compiled into every ui_* TU; backend-dependent
-// code is guarded by ENGINE_UI_BACKEND_IMGUI.
+// state is guarded by ENGINE_UI_BACKEND_IMGUI. The capability-implementation
+// declarations are unconditional: they reference only the public ABI types,
+// so the module entry TU's dispatch lambdas stay compilable in builds without
+// a backend (their if-constexpr fallback branch is never instantiated and
+// needs no definitions).
 
 #pragma once
 
 #include <engine/ui/capabilities.hpp>
+#include "ui_configuration.hpp"
 
 #include <cstdint>
 #include <string>
@@ -39,13 +44,42 @@ inline void setError(UiError *outError, UiError error)
     }
 }
 
-#if defined(ENGINE_UI_BACKEND_IMGUI)
-
 // One created context: the native ImGui context plus the draw-data buffers
 // the ABI hands out. ownerThread is fixed at creation and checked on every
 // call; nextFont hands out font handles (0 is reserved for the default font).
 // iniFilenameStorage keeps the per-context ini path alive for the native
 // context's lifetime; io.IniFilename points into it.
+struct UiContextRecord;
+
+// Module state shared across TUs: the resolved [ui] configuration (read once
+// in construct(); see configuration.md) plus, with the ImGui backend, the
+// context table and the owner-thread pin. The configuration exists in every
+// build so the module entry TU can hold one even when the backend is
+// disabled.
+struct UiModuleState
+{
+    // Resolved [ui] configuration. iniFilename provides the default ini path
+    // used when saveWindowLayout is true and a context did not override it;
+    // the remaining fields are creation defaults for contexts that do not pin
+    // their own values.
+    UiModuleConfiguration configuration;
+
+#if defined(ENGINE_UI_BACKEND_IMGUI)
+    std::unordered_map<UiContextHandle, std::unique_ptr<UiContextRecord>> contexts;
+    std::thread::id                                                       ownerThread{};
+    bool                                                                  hasOwnerThread = false;
+    UiContextHandle                                                       nextContext    = 1;
+
+    // Defined in ui_context.cpp where UiContextRecord is complete: the map
+    // owns its records through unique_ptr, so destroying it needs the full
+    // type and this header only forward-declares it.
+    ~UiModuleState();
+#endif
+};
+
+#if defined(ENGINE_UI_BACKEND_IMGUI)
+
+// Full record definition.
 struct UiContextRecord
 {
     ImGuiContext                              *native             = nullptr;
@@ -77,37 +111,22 @@ struct UiContextRecord
     }
 };
 
-#endif
-
-// Module state shared across TUs: the context table, the owner-thread pin,
-// and the resolved [ui] configuration. Always defined so the module entry TU
-// can hold one even when the backend is disabled. The context table and
-// owner-thread pin only exist when the ImGui backend is compiled in.
-struct UiModuleState
-{
-#if defined(ENGINE_UI_BACKEND_IMGUI)
-    std::unordered_map<UiContextHandle, std::unique_ptr<UiContextRecord>> contexts;
-    std::thread::id                                                       ownerThread{};
-    bool                                                                  hasOwnerThread   = false;
-    UiContextHandle                                                       nextContext      = 1;
-#endif
-
-    // Resolved [ui] configuration (read once in construct(); see
-    // configuration.md). iniFilename provides the default ini path used when
-    // saveWindowLayout is true and a context did not override it. defaultStyle
-    // and defaultFontSize are applied to every new context that did not pin
-    // its own in UiContextDescription.
-    bool         saveWindowLayout  = false;
-    std::string  iniFilename;
-    UiStyle      defaultStyle      = UiStyle::Dark;
-    float        defaultFontSize   = 0.0f;
-};
-
-#if defined(ENGINE_UI_BACKEND_IMGUI)
-
 // --- Internal helpers (defined in ui_context.cpp) -------------------------
 
+// Resolves a context owned by the calling thread; nullptr on unknown handles
+// and cross-thread calls.
 UiContextRecord *findContext(UiModuleState &state, UiContextHandle handle) noexcept;
+
+// Resolves a context owned by the calling thread and makes it the current
+// ImGui context; nullptr means "unknown handle or wrong thread". Calling it
+// before argument validation is harmless: no ImGui call follows a dropped
+// entry.
+UiContextRecord *resolveContext(UiModuleState &state, UiContextHandle handle);
+
+// resolveContext plus an active frame; nullptr means "drop the call" (the
+// shared guard of every widget helper).
+UiContextRecord *frameContext(UiModuleState &state, UiContextHandle handle);
+
 bool             inFrame(const UiContextRecord *context) noexcept;
 void             makeCurrent(UiContextRecord &context) noexcept;
 void             clearDrawData(UiContextRecord &context) noexcept;
@@ -116,35 +135,22 @@ bool             resolveContextDescription(const UiContextDescription *descripti
     const UiModuleState &state) noexcept;
 bool             validFrameDescription(const UiFrameDescription &description) noexcept;
 
-// --- Enum -> ImGui mapping helpers (defined in ui_mappings.cpp) -----------
-
-ImGuiKey            nativeKey(UiKey key) noexcept;
-ImGuiKey            nativeGamepadButton(UiGamepadButton button) noexcept;
-ImGuiWindowFlags    nativeWindowFlags(UiWindowFlags flags) noexcept;
-ImGuiCol            nativeColor(UiColor color) noexcept;
-ImGuiStyleVar       nativeStyleVariable(UiStyleVariable variable) noexcept;
-ImGuiChildFlags     nativeChildFlags(UiChildFlags flags) noexcept;
-ImGuiTreeNodeFlags  nativeTreeNodeFlags(UiTreeNodeFlags flags) noexcept;
-ImGuiSelectableFlags nativeSelectableFlags(UiSelectableFlags flags) noexcept;
-ImGuiPopupFlags     nativePopupFlags(UiPopupFlags flags) noexcept;
-ImGuiTabBarFlags    nativeTabBarFlags(UiTabBarFlags flags) noexcept;
-ImGuiTabItemFlags   nativeTabItemFlags(UiTabItemFlags flags) noexcept;
-ImGuiTableFlags     nativeTableFlags(UiTableFlags flags) noexcept;
-ImGuiTableColumnFlags nativeTableColumnFlags(UiTableColumnFlags flags) noexcept;
-ImGuiTableRowFlags  nativeTableRowFlags(UiTableRowFlags flags) noexcept;
-ImGuiColorEditFlags nativeColorEditFlags(UiColorEditFlags flags) noexcept;
-ImGuiMouseCursor    nativeMouseCursor(UiMouseCursor cursor) noexcept;
-UiMouseCursor       publicMouseCursor(ImGuiMouseCursor cursor) noexcept;
-ImGuiTableBgTarget  nativeTableBgTarget(UiTableBgTarget target) noexcept;
-void                applyStyle(UiStyle style) noexcept;
+#endif // ENGINE_UI_BACKEND_IMGUI
 
 // --- Context lifetime and frame (defined in ui_context.cpp) ---------------
+// destroyContext/drawData/captureState are bound through the dispatch macro
+// (silent entries), so their declarations live outside the backend guard;
+// the other three keep error-reporting stubs without the backend.
+#if defined(ENGINE_UI_BACKEND_IMGUI)
 
 UiContextHandle     createContext(UiModuleState &state, const UiContextDescription *description, UiError *error);
-void                destroyContext(UiModuleState &state, UiContextHandle handle);
 bool                beginFrame(UiModuleState &state, UiContextHandle handle, const UiFrameDescription *description,
     UiError *error);
 bool                endFrame(UiModuleState &state, UiContextHandle handle, UiError *error);
+
+#endif // ENGINE_UI_BACKEND_IMGUI
+
+void                destroyContext(UiModuleState &state, UiContextHandle handle);
 const UiDrawData    *drawData(UiModuleState &state, UiContextHandle handle);
 bool                captureState(UiModuleState &state, UiContextHandle handle, UiCaptureState *outState);
 
@@ -200,14 +206,14 @@ bool dragFloat(UiModuleState &state, UiContextHandle handle, const char *label, 
     float minimum, float maximum, const char *format);
 bool combo(UiModuleState &state, UiContextHandle handle, const char *label, std::int32_t *currentItem,
     const char *const *items, std::uint32_t itemCount);
-bool sliderFloatN(UiModuleState &state, UiContextHandle handle, const char *label, float *values, int components,
-    float minimum, float maximum, const char *format);
+bool sliderFloatN(UiModuleState &state, UiContextHandle handle, const char *label, float *values,
+    float minimum, float maximum, const char *format, int components);
 bool sliderIntN(UiModuleState &state, UiContextHandle handle, const char *label, std::int32_t *values,
-    int components, std::int32_t minimum, std::int32_t maximum, const char *format);
-bool dragFloatN(UiModuleState &state, UiContextHandle handle, const char *label, float *values, int components,
-    float speed, float minimum, float maximum, const char *format);
+    std::int32_t minimum, std::int32_t maximum, const char *format, int components);
+bool dragFloatN(UiModuleState &state, UiContextHandle handle, const char *label, float *values,
+    float speed, float minimum, float maximum, const char *format, int components);
 bool dragIntN(UiModuleState &state, UiContextHandle handle, const char *label, std::int32_t *values,
-    int components, float speed, std::int32_t minimum, std::int32_t maximum, const char *format);
+    float speed, std::int32_t minimum, std::int32_t maximum, const char *format, int components);
 bool colorEdit3(UiModuleState &state, UiContextHandle handle, const char *label, float values[3],
     UiColorEditFlags flags);
 bool colorEdit4(UiModuleState &state, UiContextHandle handle, const char *label, float values[4],
@@ -333,9 +339,36 @@ void setNextWindowSize(UiModuleState &state, UiContextHandle handle, float width
 void setMouseCursor(UiModuleState &state, UiContextHandle handle, UiMouseCursor cursor);
 UiMouseCursor mouseCursor(UiModuleState &state, UiContextHandle handle);
 
+// --- Enum -> ImGui mapping helpers (defined in ui_mappings.cpp) -----------
+// Declared beside the capability implementations (they consume only ImGui
+// types, so they exist in backend builds like the functions above them).
+
+#if defined(ENGINE_UI_BACKEND_IMGUI)
+
+ImGuiKey            nativeKey(UiKey key) noexcept;
+ImGuiKey            nativeGamepadButton(UiGamepadButton button) noexcept;
+ImGuiWindowFlags    nativeWindowFlags(UiWindowFlags flags) noexcept;
+ImGuiCol            nativeColor(UiColor color) noexcept;
+ImGuiStyleVar       nativeStyleVariable(UiStyleVariable variable) noexcept;
+ImGuiChildFlags     nativeChildFlags(UiChildFlags flags) noexcept;
+ImGuiTreeNodeFlags  nativeTreeNodeFlags(UiTreeNodeFlags flags) noexcept;
+ImGuiSelectableFlags nativeSelectableFlags(UiSelectableFlags flags) noexcept;
+ImGuiPopupFlags     nativePopupFlags(UiPopupFlags flags) noexcept;
+ImGuiWindowFlags    nativePopupWindowFlags(UiPopupFlags flags) noexcept;
+ImGuiPopupFlags     nativeContextMenuFlags(UiPopupFlags flags) noexcept;
+ImGuiTabBarFlags    nativeTabBarFlags(UiTabBarFlags flags) noexcept;
+ImGuiTabItemFlags   nativeTabItemFlags(UiTabItemFlags flags) noexcept;
+ImGuiTableFlags     nativeTableFlags(UiTableFlags flags) noexcept;
+ImGuiTableColumnFlags nativeTableColumnFlags(UiTableColumnFlags flags) noexcept;
+ImGuiTableRowFlags  nativeTableRowFlags(UiTableRowFlags flags) noexcept;
+ImGuiColorEditFlags nativeColorEditFlags(UiColorEditFlags flags) noexcept;
+ImGuiMouseCursor    nativeMouseCursor(UiMouseCursor cursor) noexcept;
+UiMouseCursor       publicMouseCursor(ImGuiMouseCursor cursor) noexcept;
+ImGuiTableBgTarget  nativeTableBgTarget(UiTableBgTarget target) noexcept;
+void                applyStyle(UiStyle style) noexcept;
+
 #endif // ENGINE_UI_BACKEND_IMGUI
 
 } // namespace backend
 } // namespace ui
 } // namespace engine
-

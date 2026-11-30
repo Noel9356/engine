@@ -53,16 +53,25 @@ bool readOrigin(LightingDemoOptions &options, std::string &outError)
         outError = "invalid DEMO_ORIGIN '" + value + "'; expected <x>,<z> in meters";
         return false;
     }
-    try
-    {
-        options.originMeters[0] = std::stod(value.substr(0, split));
-        options.originMeters[1] = std::stod(value.substr(split + 1));
-    }
-    catch (const std::exception &)
+    // The shared parser (demo::environment::readDouble) rejects NaN/Inf and
+    // trailing garbage the raw std::stod accepted - a NaN anchor would
+    // propagate into every scene placement and render the whole scene as
+    // NaN positions with no error reported.
+    constexpr double originLimitMeters = 1.0e12; // planetary placements and far beyond
+    const std::string xText = value.substr(0, split);
+    const std::string zText = value.substr(split + 1);
+    double x = 0.0;
+    double z = 0.0;
+    if (!demo::environment::readDoubleValue("DEMO_ORIGIN.x", xText.c_str(), x, -originLimitMeters, originLimitMeters,
+            outError)
+        || !demo::environment::readDoubleValue("DEMO_ORIGIN.z", zText.c_str(), z, -originLimitMeters, originLimitMeters,
+            outError))
     {
         outError = "invalid DEMO_ORIGIN '" + value + "'; expected <x>,<z> in meters";
         return false;
     }
+    options.originMeters[0] = x;
+    options.originMeters[1] = z;
     return true;
 }
 
@@ -75,7 +84,10 @@ bool lightingDemoOptionsFromEnvironment(LightingDemoOptions &options, std::strin
         return false;
     }
     std::uint64_t objectCount = options.objectCount;
-    if (!readUint64("DEMO_OBJECTS", objectCount, 1, 1000000ull, outError))
+    // The registries' own hard cap (65536 surfaces minus the scene's fixed
+    // cluster overhead) bounds the scatter: past it, registration would
+    // fail at startup whatever the staging stages.
+    if (!readUint64("DEMO_OBJECTS", objectCount, 1, 65472ull, outError))
     {
         return false;
     }
@@ -85,7 +97,10 @@ bool lightingDemoOptionsFromEnvironment(LightingDemoOptions &options, std::strin
         return false;
     }
     std::uint64_t lightCount = options.lightCount;
-    if (!readUint64("DEMO_LIGHTS", lightCount, 1, 1024ull, outError))
+    // The registered set holds the scatter plus the showcase lamp; the
+    // module's own 65536 registration cap bounds the request (the shading
+    // side keeps its own per-frame budget).
+    if (!readUint64("DEMO_LIGHTS", lightCount, 1, 65535ull, outError))
     {
         return false;
     }
@@ -146,7 +161,11 @@ bool lightingDemoOptionsFromEnvironment(LightingDemoOptions &options, std::strin
     {
         return false;
     }
-    if (std::getenv("DEMO_SCREENSHOT_FRAME") != nullptr)
+    const char *screenshotFrameRaw = std::getenv("DEMO_SCREENSHOT_FRAME");
+    // An empty-but-present value means unset, like every other empty DEMO_*
+    // value (readUint64 already skipped it): without the emptiness gate the
+    // screenshot would land on frame 0 instead of the default last frame.
+    if (screenshotFrameRaw != nullptr && *screenshotFrameRaw != '\0')
     {
         options.screenshotFrame = static_cast<std::uint32_t>(screenshotFrame);
     }

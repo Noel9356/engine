@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <engine/planet/params.hpp>
 #include <engine/planet/types.hpp>
+#include "lattice_math.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -79,6 +80,7 @@ bool PlanetGenerationParams::validate(std::string &error)
     maxDepthLimit = static_cast<std::uint32_t>(clampRange(static_cast<double>(maxDepthLimit), 1.0, static_cast<double>(maxSupportedOctreeDepth)));
     lodAngularVoxelRadians = clampRange(lodAngularVoxelRadians, 0.0005, 0.5);
     lodBandLimitFactor = clampRange(lodBandLimitFactor, 1.0, 4.0);
+    probeMarginSlopeBound = clampRange(probeMarginSlopeBound, 1.0, 128.0);
     lodScaffoldBuildsPerUpdate = static_cast<std::uint32_t>(clampRange(static_cast<double>(lodScaffoldBuildsPerUpdate), 0.0, 256.0));
     boundingFactor    = clampRange(boundingFactor, 1.05, 4.0);
     maxConcurrentBuilds  = static_cast<std::uint32_t>(clampRange(static_cast<double>(maxConcurrentBuilds), 1.0, 64.0));
@@ -118,8 +120,11 @@ bool PlanetGenerationParams::validate(std::string &error)
     mountainCrestMassCoupling    = clampRange(mountainCrestMassCoupling, 0.0, 1.0);
     rangeClusterStrength         = clampRange(rangeClusterStrength, 0.0, 1.0);
     rangeClusterWavelengthMeters = clampRange(rangeClusterWavelengthMeters, radiusMeters / 1024.0, radiusMeters * 32.0);
+    // Paired windows clamp the already-validated low bound first so the high
+    // bound's window never crosses its own ceiling (std::clamp requires
+    // low <= high in every call).
+    rangeClusterGateLow  = clampRange(rangeClusterGateLow, -1.0, 0.98);
     rangeClusterGateHigh = clampRange(rangeClusterGateHigh, rangeClusterGateLow + 0.02, 1.0);
-    rangeClusterGateLow  = clampRange(rangeClusterGateLow, -1.0, rangeClusterGateHigh - 0.02);
 
     mountainErosionWeight         = clampRange(mountainErosionWeight, 0.0, 1.0);
     mountainErosionFaceBlendWidth = clampRange(mountainErosionFaceBlendWidth, 1.0e-4, 0.25);
@@ -157,8 +162,8 @@ bool PlanetGenerationParams::validate(std::string &error)
     mountainErosionOnsetRidgeMask = clampRange(mountainErosionOnsetRidgeMask, 0.05, 16.0);
     mountainErosionAssumedSlope      = clampRange(mountainErosionAssumedSlope, 0.0, 16.0);
     mountainErosionAssumedSlopeBlend = clampRange(mountainErosionAssumedSlopeBlend, 0.0, 1.0);
+    mountainErosionProfileLow  = clampRange(mountainErosionProfileLow, -2.0, 1.99);
     mountainErosionProfileHigh = clampRange(mountainErosionProfileHigh, mountainErosionProfileLow + 0.01, 2.0);
-    mountainErosionProfileLow  = clampRange(mountainErosionProfileLow, -2.0, mountainErosionProfileHigh - 0.01);
 
     regionalAmplitudeMeters  = clampRange(regionalAmplitudeMeters, 0.0, 0.1 * radiusMeters);
     regionalWavelengthMeters = clampRange(regionalWavelengthMeters, radiusMeters / 8192.0, radiusMeters * 4.0);
@@ -171,6 +176,13 @@ bool PlanetGenerationParams::validate(std::string &error)
     hillsFbm.octaves     = static_cast<std::uint32_t>(clampRange(static_cast<double>(hillsFbm.octaves), 1.0, 12.0));
     hillsFbm.lacunarity  = clampRange(hillsFbm.lacunarity, 1.0, 4.0);
     hillsFbm.gain        = clampRange(hillsFbm.gain, 0.1, 0.9);
+
+    fluvialAmplitudeMeters  = clampRange(fluvialAmplitudeMeters, 0.0, 0.05 * radiusMeters);
+    fluvialWavelengthMeters = clampRange(fluvialWavelengthMeters, radiusMeters / 16384.0, radiusMeters);
+    fluvialPlainsFraction   = clampRange(fluvialPlainsFraction, 0.0, 1.0);
+    fluvialFbm.octaves      = static_cast<std::uint32_t>(clampRange(static_cast<double>(fluvialFbm.octaves), 1.0, 12.0));
+    fluvialFbm.lacunarity   = clampRange(fluvialFbm.lacunarity, 1.0, 4.0);
+    fluvialFbm.gain         = clampRange(fluvialFbm.gain, 0.1, 0.9);
 
     detailAmplitudeMeters  = clampRange(detailAmplitudeMeters, 0.0, 0.02 * radiusMeters);
     detailWavelengthMeters = clampRange(detailWavelengthMeters, radiusMeters / 16384.0, radiusMeters);
@@ -224,7 +236,9 @@ bool PlanetGenerationParams::validate(std::string &error)
     // pruning band and the surface scans, which must never see a value the
     // clamp would reject.
     abyssalDepthMeters   = clampRange(abyssalDepthMeters, 0.0, 0.08 * radiusMeters);
-    abyssalMaskHigh = clampRange(abyssalMaskHigh, -0.99, 1.0);
+    // The high bound's floor leaves room for the low bound's window below it
+    // (low clamps into [ -1, high - 0.02 ], so high - 0.02 must stay >= -1).
+    abyssalMaskHigh = clampRange(abyssalMaskHigh, -0.98, 1.0);
     abyssalMaskLow  = clampRange(abyssalMaskLow, -1.0, abyssalMaskHigh - 0.02);
     submarineFadeHighFraction = clampRange(submarineFadeHighFraction, 0.01, 1.0);
     submarineFadeLowFraction  = clampRange(submarineFadeLowFraction, 0.0, submarineFadeHighFraction);
@@ -301,6 +315,7 @@ bool PlanetGenerationParams::validate(std::string &error)
     walkGroundSnapMeters           = clampRange(walkGroundSnapMeters, 0.0, 1000.0);
     walkMaxStepUpMeters            = clampRange(walkMaxStepUpMeters, 0.0, 100.0);
     walkMaxClimbGrade              = clampRange(walkMaxClimbGrade, 0.1, 100.0);
+    walkProbeSlackMeters           = clampRange(walkProbeSlackMeters, 0.0, 1000.0);
     walkTerminalVelocityMetersPerSecond = clampRange(walkTerminalVelocityMetersPerSecond, 1.0, 1000.0);
     swimSpeedMetersPerSecond       = clampRange(swimSpeedMetersPerSecond, 0.1, 1000.0);
     swimWadeDepthMeters            = clampRange(swimWadeDepthMeters, 0.0, 1000.0);
@@ -308,6 +323,13 @@ bool PlanetGenerationParams::validate(std::string &error)
     // ---- atmosphere -------------------------------------------------------------
     atmosphereHeightMeters = clampRange(atmosphereHeightMeters, radiusMeters / 1024.0, radiusMeters / 2.0);
     sunDirectTintStrength  = clampRange(sunDirectTintStrength, 0.0, 1.0);
+    // Sun-side sky structure amplitudes: pure mix weights of the sun-aware
+    // gradient (the halo weight is additionally clamped at its use site, the
+    // warm-horizon weight at its own), clamped so a hostile config cannot
+    // flip the blend's sign; the ceiling keeps headroom above the showcase
+    // tuning.
+    skySunHaloStrength     = clampRange(skySunHaloStrength, 0.0, 2.0);
+    skyWarmHorizonStrength = clampRange(skyWarmHorizonStrength, 0.0, 2.0);
     for (std::size_t channel = 0; channel < 3; ++channel)
     {
         atmosphereZenithColor[channel]  = std::clamp(atmosphereZenithColor[channel], 0.0f, 1.0f);
@@ -334,6 +356,15 @@ bool PlanetGenerationParams::validate(std::string &error)
     cloudWeatherWavelengthMultiple = clampRange(cloudWeatherWavelengthMultiple, 1.0, 16.0);
     cloudLatitudeBandStrength = clampRange(cloudLatitudeBandStrength, 0.0, 0.5);
     cloudBandFrequency     = clampRange(cloudBandFrequency, 0.0, 24.0);
+    // Texture-path detail amplitudes: pure multipliers of bounded noise
+    // fields (the cellular octave pair, the wisp fringes and the storm
+    // shield composite), clamped so a hostile config cannot invert or
+    // blow out the thresholded coverage. The ceilings leave headroom above
+    // every documented tuning (the convective pair's over-driven regimes
+    // start near 2).
+    cloudWispStrength      = clampRange(cloudWispStrength, 0.0, 2.0);
+    cloudConvectiveStrength = clampRange(cloudConvectiveStrength, 0.0, 2.0);
+    cloudCycloneStrength   = clampRange(cloudCycloneStrength, 0.0, 4.0);
     // Metric texture-detail wavelengths (see params.hpp): independent of the
     // radius-scaled bank wavelength, so their bounds stay metric - a floor
     // of ~100 m keeps the octaves resolvable by any bake lattice, and the
@@ -378,9 +409,12 @@ bool PlanetGenerationParams::validate(std::string &error)
     cirrusStrength = clampRange(cirrusStrength, 0.0, 4.0);
     // The veil stays a high deck above the cumulus shell (its streak scale
     // rides fractions of the cloud wavelength), and the coverage quantile
-    // keeps the sky majority clear the way a thin veil reads.
-    cirrusAltitudeMeters = clampRange(cirrusAltitudeMeters, cloudAltitudeMeters + radiusMeters / 8192.0,
-        radiusMeters / 4.0);
+    // keeps the sky majority clear the way a thin veil reads. The upper
+    // bound floors at the lower one so a cumulus altitude clamped to its own
+    // ceiling cannot invert the window (low <= high for std::clamp).
+    const double cirrusFloor = cloudAltitudeMeters + radiusMeters / 8192.0;
+    cirrusAltitudeMeters = clampRange(cirrusAltitudeMeters, cirrusFloor,
+        std::max(cirrusFloor, radiusMeters / 4.0));
     cirrusCoverageAmount = clampRange(cirrusCoverageAmount, 0.0, 0.6);
     starsDensity    = clampRange(starsDensity, 0.0, 1.0);
     starsBrightness = clampRange(starsBrightness, 0.0, 4.0);
@@ -475,7 +509,7 @@ bool PlanetGenerationParams::validate(std::string &error)
     // octave those fields hold with several samples. The floor keeps the
     // grid coarse enough that the packed cell indices cannot collide on any
     // supported radius.
-    derivedMacroClimateStrideMeters = std::max(radiusMeters / 262144.0,
+    derivedMacroClimateStrideMeters = std::max(radiusMeters / detail::latticeStrideRadiusDivisor,
         0.0625 * std::min(std::min(temperatureWavelengthMeters, moistureWavelengthMeters),
             std::min(cloudWavelengthMeters, derivedProvinceWavelengthMeters)));
     return true;

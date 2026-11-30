@@ -1,7 +1,7 @@
 // Public capability surface of the camera module.
 //
 // Declares the POD types and function-pointer table consumers receive through
-// ParticipantContext::acquireCapability for the "camera" capability (ABI 11):
+// ParticipantContext::acquireCapability for the "camera" capability (ABI 12):
 // handle-based cameras with fixed, orbit, and fly control modes that produce
 // view/projection matrices for a caller-supplied viewport size.
 
@@ -17,8 +17,9 @@ namespace camera
 // ABI version of this capability struct; consumers must match it.
 // ABI history: 9 added per-camera pitch/control limits; 10 added viewport
 // projection and viewport-to-world ray queries; 11 added the combined
-// view-projection matrix, the pose query, and orbit-target control.
-inline constexpr std::uint32_t cameraCapabilityAbi = 11u;
+// view-projection matrix, the pose query, and orbit-target control; 12 added
+// the orbit mouse-look switch on CameraControlSettings.
+inline constexpr std::uint32_t cameraCapabilityAbi = 12u;
 
 // Opaque camera handle; 0 (invalidCamera) means "none". Handles start at 1.
 using CameraHandle                          = std::uint32_t;
@@ -85,6 +86,10 @@ struct CameraControlSettings
     // horizontal plane (first-person convention - pitch only steers the
     // gaze, Space/Ctrl ride the height axis). Orbit and Fixed ignore it.
     bool  flyMovementFollowsPitch = true;
+    // Orbit-mode mouse look: true applies the mouse deltas to yaw/pitch while
+    // orbiting (the move axes keep doubling as rotation input); false keeps
+    // the keys-only orbit rotation convention. Fixed ignores it.
+    bool  orbitMouseLook = false;
 };
 
 // Creation-time parameters; zero/unset members fall back to module defaults

@@ -3,10 +3,13 @@
 // Wraps miniaudio (compiled in only when ENGINE_AUDIO_BACKEND_MINIAUDIO is
 // defined) behind the "audio" capability: engines, mix buses, and sounds with
 // optional 3D spatialization, plus manual rendering for device-less engines.
-// This file owns configuration, capability binding, and the module lifecycle;
-// the record types and lock helpers live in source/audio_backend.hpp and the
-// engine registry lives in source/engine_registry.*. Without the backend
-// every entry fails with AudioError::BackendUnavailable.
+// This file owns the module lifecycle and the capability binding; the parsed
+// [audio] configuration lives in source/audio_configuration.*, the record
+// types and lock helpers in source/audio_backend.hpp, and the engine registry
+// in source/engine_registry.*. Every entry is bound through ENGINE_AUDIO_BIND:
+// with the backend it forwards to the matching Impl method, without it the
+// stub path writes AudioError::BackendUnavailable into any AudioError*
+// argument and returns a value-initialized result.
 
 #include "audio_backend.hpp"
 #include <engine/audio/capabilities.hpp>
@@ -14,7 +17,7 @@
 #include <engine/kernel/participant_interface.hpp>
 #include <engine/kernel/participant_manifest.hpp>
 #include <engine/script_runtime/capabilities.hpp>
-#include <engine/util/hardware_info.hpp>
+#include "audio_configuration.hpp"
 #include "lua_bridge.hpp"
 
 #include <cmath>
@@ -24,6 +27,7 @@
 #include <limits>
 #include <string>
 #include <system_error>
+#include <type_traits>
 #include <vector>
 
 #if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
@@ -48,17 +52,49 @@ void setError(AudioError *outError, AudioError error)
     }
 }
 
-std::uint32_t maximumSupportedListenerCount() noexcept
-{
+// Compile-time backend switch the dispatch macro reads.
+constexpr bool miniaudioBackendEnabled =
 #if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-    return MA_ENGINE_MAX_LISTENERS;
+    true;
 #else
-    return 4u;
+    false;
 #endif
+
+// Deduces the return type of one AudioCapability field so the no-backend stub
+// path can match each entry's real signature without restating it.
+template <typename Field>
+struct AudioCapabilityReturn;
+template <typename Return, typename... Arguments>
+struct AudioCapabilityReturn<Return (*)(Arguments...)>
+{
+    using Type = Return;
+};
+
+// Value a capability entry returns without the backend. Void entries return
+// nothing; other signatures return a value-initialized result (an invalid
+// handle, false).
+template <typename Return>
+Return backendUnavailableResult()
+{
+    if constexpr (!std::is_void_v<Return>)
+    {
+        return Return{};
+    }
 }
 
+// Writes BackendUnavailable through every AudioError* argument; the fold
+// ignores all other argument types, so the stub path needs no per-signature
+// knowledge.
+inline void writeUnavailableError(AudioError *error)
+{
+    setError(error, AudioError::BackendUnavailable);
+}
+template <typename Value>
+void writeUnavailableError(Value &)
+{}
+
 // Backend helpers and state types; the configuration struct exists in every
-// build, the miniaudio-dependent types only with the backend.
+// build, the miniaudio-dependent record and lock types only with the backend.
 using namespace backend;
 
 // Module singleton backing the "audio" capability. Owns the resolved
@@ -80,139 +116,12 @@ public:
 
     void construct(ParticipantContext &context) override
     {
-        // Start from the built-in defaults, then overlay [audio] values that
-        // validate; out-of-range keys are ignored.
-        configuration_ = AudioConfiguration{};
-
-        // auto_config = true: the module derives its tuning from the host
-        // hardware and the other [audio] tuning keys have no effect. The
-        // content keys (master_volume, listener_count) describe the mix, not
-        // the machine, and stay effective in both modes. Hardware inputs
-        // today: the logical processor count shapes the resource-manager
-        // worker pool; the output/decode format keys resolve to their
-        // device-native defaults (0 / "native") because the module cannot
-        // know the playback device better than miniaudio does.
-        const bool autoConfig = context.configurationBooleanInSection("audio", "auto_config").value_or(false);
-
-        if (const auto value = context.configurationIntegerInSection("audio", "listener_count");
-            value && *value >= 1 && static_cast<std::uint64_t>(*value) <= maximumSupportedListenerCount())
-        {
-            configuration_.listenerCount = static_cast<std::uint32_t>(*value);
-        }
-        if (const auto value = context.configurationFloatingInSection("audio", "master_volume");
-            value && std::isfinite(*value) && *value >= 0.0)
-        {
-            configuration_.masterVolume = static_cast<float>(*value);
-        }
-        // lua_allowed_path_roots confines the paths a sandboxed Lua script may
-        // hand to audio.create_sound (the native capability stays unrestricted
-        // for trusted C++ consumers). It is a security boundary rather than a
-        // tuning key, so it is honored in both auto_config modes. Roots are
-        // canonicalized once here; entries that do not name an existing
-        // directory are skipped, because an unusable root can never widen
-        // access - only roots that exist can contain sounds.
-        for (const std::string &root : context.configurationStringArrayInSection("audio", "lua_allowed_path_roots"))
-        {
-            if (root.empty())
-                continue;
-            std::error_code filesystemError;
-            const std::filesystem::path canonical = std::filesystem::weakly_canonical(root, filesystemError);
-            if (!filesystemError && !canonical.empty()
-                && std::filesystem::is_directory(canonical, filesystemError) && !filesystemError)
-            {
-                scriptSoundRoots_.push_back(canonical);
-            }
-            else
-            {
-                std::fprintf(stderr,
-                    "audio module: ignoring lua_allowed_path_roots entry '%s' (not an existing directory)\n",
-                    root.c_str());
-            }
-        }
-
-        if (autoConfig)
-        {
-            const std::uint32_t cores = util::logicalProcessorCount();
-            configuration_.resourceManagerThreads = cores >= 16u ? 4u : cores >= 8u ? 3u : cores >= 4u ? 2u : 1u;
-            std::fprintf(stderr,
-                "audio module: auto_config is on; resource_manager_job_threads=%u derived from %u logical "
-                "processor(s), device-native output/decode formats; other tuning keys in [audio] are ignored\n",
-                configuration_.resourceManagerThreads,
-                cores);
-        }
-        else
-        {
-            // Manual path: overlay [audio] values that validate; out-of-range
-            // keys are ignored.
-
-            // A zero sample rate/channel count asks the selected playback
-            // device for its native format. Device-less engines must set both
-            // explicitly.
-            if (const auto value = context.configurationIntegerInSection("audio", "sample_rate");
-                value && *value >= 0 && *value <= std::numeric_limits<std::uint32_t>::max())
-            {
-                configuration_.sampleRate = static_cast<std::uint32_t>(*value);
-            }
-            if (const auto value = context.configurationIntegerInSection("audio", "channels");
-                value && *value >= 0 && *value <= 254)
-            {
-                configuration_.channels = static_cast<std::uint32_t>(*value);
-            }
-
-            if (const auto value = context.configurationBooleanInSection("audio", "share_resources"); value)
-            {
-                configuration_.sharedResources = *value;
-            }
-            if (const auto value = context.configurationIntegerInSection("audio", "resource_manager_job_threads");
-                value && *value >= 1 && *value <= 64)
-            {
-                configuration_.resourceManagerThreads = static_cast<std::uint32_t>(*value);
-            }
-            if (const auto value = context.configurationStringInSection("audio", "decoded_format"); value)
-            {
-                if (*value == "f32" || *value == "float32")
-                {
-                    configuration_.decodedFormatFloat32 = true;
-                }
-                else if (*value == "native")
-                {
-                    configuration_.decodedFormatFloat32 = false;
-                }
-            }
-            if (const auto value = context.configurationIntegerInSection("audio", "decoded_channels");
-                value && *value >= 0 && *value <= 32)
-            {
-                configuration_.decodedChannels = static_cast<std::uint32_t>(*value);
-            }
-            if (const auto value = context.configurationIntegerInSection("audio", "decoded_sample_rate");
-                value && *value >= 0 && (*value == 0 || (*value >= 8000 && *value <= 384000)))
-            {
-                configuration_.decodedSampleRate = static_cast<std::uint32_t>(*value);
-            }
-
-            const auto readCapacity = [&context, this](const char *key, std::uint32_t &target, std::uint32_t maximum)
-            {
-                if (const auto value = context.configurationIntegerInSection("audio", key);
-                    value && *value >= 0 && *value <= maximum)
-                {
-                    target = static_cast<std::uint32_t>(*value);
-                }
-            };
-            readCapacity("initial_engine_capacity", configuration_.initialEngineCapacity, 65536);
-            readCapacity("initial_sound_capacity", configuration_.initialSoundCapacity, 1048576);
-            readCapacity("initial_bus_capacity", configuration_.initialBusCapacity, 65536);
-            readCapacity("max_engines", configuration_.maximumEngines, 1048576);
-            readCapacity("max_sounds_per_engine", configuration_.maximumSoundsPerEngine, 1048576);
-            readCapacity("max_buses_per_engine", configuration_.maximumBusesPerEngine, 65536);
-            readCapacity("period_size_in_frames", configuration_.periodSizeInFrames,
-                std::numeric_limits<std::uint32_t>::max());
-            readCapacity("gain_smooth_time_in_frames", configuration_.gainSmoothTimeInFrames,
-                std::numeric_limits<std::uint32_t>::max());
-            readCapacity("default_volume_smooth_time_in_frames", configuration_.defaultVolumeSmoothTimeInFrames,
-                std::numeric_limits<std::uint32_t>::max());
-            readCapacity("pre_mix_stack_size_in_bytes", configuration_.preMixStackSizeInBytes,
-                std::numeric_limits<std::uint32_t>::max());
-        }
+        // Reads the complete [audio] section: the tuning struct (auto_config
+        // derives it from the host hardware) plus the canonicalized
+        // script-sound roots; see audio_configuration.cpp for the key rules.
+        const backend::AudioModuleConfiguration parsed = backend::readAudioModuleConfiguration(context);
+        configuration_    = parsed.configuration;
+        scriptSoundRoots_ = std::move(parsed.scriptSoundRoots);
 
 #if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         registry_.open(configuration_.initialEngineCapacity);
@@ -276,14 +185,31 @@ private:
             .optionalCapabilities = {"script_runtime"}};
     }
 
-    // Binds each capability field to the same-named Impl member through a
-    // forwarding lambda; the void* self is this AudioModule instance.
+    // Binds each capability field to a lambda that forwards to the matching
+    // Impl member. The stub path (no backend) writes
+    // AudioError::BackendUnavailable through every AudioError* argument and
+    // returns a value-initialized result deduced from the capability field
+    // itself, so no per-entry stub methods are needed.
     void assignCapabilityPointers()
     {
         capability_.self = this;
 #define ENGINE_AUDIO_BIND(field, method)                                                                               \
     capability_.field                                                                                                  \
-        = [](void *self, auto... args) -> decltype(auto) { return static_cast<AudioModule *>(self)->method(args...); }
+        = [](void *self, auto... args) -> decltype(auto)                                                               \
+    {                                                                                                                  \
+        auto *module = static_cast<AudioModule *>(self);                                                               \
+        if constexpr (miniaudioBackendEnabled)                                                                         \
+        {                                                                                                              \
+            return module->method(args...);                                                                            \
+        }                                                                                                              \
+        else                                                                                                           \
+        {                                                                                                              \
+            (void)module;                                                                                              \
+            (writeUnavailableError(args), ...);                                                                        \
+            return backendUnavailableResult<                                                                          \
+                typename AudioCapabilityReturn<decltype(AudioCapability{}.field)>::Type>();                           \
+        }                                                                                                              \
+    }
         ENGINE_AUDIO_BIND(createEngine, createEngineImpl);
         ENGINE_AUDIO_BIND(destroyEngine, destroyEngineImpl);
         ENGINE_AUDIO_BIND(engineInfo, engineInfoImpl);
@@ -329,17 +255,212 @@ private:
 #undef ENGINE_AUDIO_BIND
     }
 
+    // --- Capability entry bodies --------------------------------------------
+    // Declared unconditionally so the dispatch lambdas compile without the
+    // backend; the definitions live after the class and exist only with the
+    // backend, and the stub path never odr-uses them.
+
+    AudioEngineHandle createEngineImpl(const AudioEngineDescription *description, AudioError *error);
+    void destroyEngineImpl(AudioEngineHandle handle);
+    bool engineInfoImpl(AudioEngineHandle handle, AudioEngineInfo *outInfo);
+    bool engineStatisticsImpl(AudioEngineHandle handle, AudioEngineStatistics *outStatistics);
+    bool startEngineImpl(AudioEngineHandle handle, AudioError *error);
+    bool stopEngineImpl(AudioEngineHandle handle, AudioError *error);
+    bool isEngineStartedImpl(AudioEngineHandle handle);
+    bool setMasterVolumeImpl(AudioEngineHandle handle, float volume);
+    bool getMasterVolumeImpl(AudioEngineHandle handle, float *outVolume);
+    AudioBusHandle createBusImpl(
+        AudioEngineHandle engineHandle, const AudioBusDescription *description, AudioError *error);
+    bool destroyBusImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, AudioError *error);
+    bool setBusVolumeImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, float volume);
+    bool setBusMutedImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, bool muted);
+    bool busInfoImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, AudioBusInfo *outInfo);
+    AudioSoundHandle createSoundImpl(
+        AudioEngineHandle engineHandle, const AudioSoundDescription *description, AudioError *error);
+    void destroySoundImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle);
+    bool playImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioError *error);
+    bool pauseImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioError *error);
+    bool stopImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioError *error);
+    bool seekSecondsImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, double seconds);
+    bool isPlayingImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle);
+    bool atEndImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle);
+    bool soundTimesImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, double *outCursorSeconds,
+        double *outLengthSeconds);
+    bool soundInfoImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioSoundInfo *outInfo);
+    bool setSoundVolumeImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float volume);
+    bool setSoundPitchImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float pitch);
+    bool setSoundPanImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float pan);
+    bool setSoundLoopingImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, bool looping);
+    bool setSoundPositionImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, const float position[3]);
+    bool setSoundVelocityImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, const float velocity[3]);
+    bool setListenerImpl(
+        AudioEngineHandle engineHandle, std::uint32_t listenerIndex, const AudioListenerDescription *description);
+    bool readFramesImpl(AudioEngineHandle engineHandle, float *output, std::uint64_t frameCount,
+        std::uint64_t *outFramesRead, AudioError *error);
+    bool fadeSoundGainImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float targetGain,
+        double durationSeconds, AudioError *error);
+    bool schedulePlayImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+        double delaySeconds, AudioError *error);
+    bool scheduleStopImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+        double delaySeconds, double fadeSeconds, AudioError *error);
+    bool setSoundDirectionImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+        const float directionInput[3], AudioError *error);
+    bool setSoundConeImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+        float innerAngleRadians, float outerAngleRadians, float outerGain, AudioError *error);
+    bool setSoundDopplerFactorImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+        float factor, AudioError *error);
+    bool setSoundListenerImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+        std::uint32_t listenerIndex, AudioError *error);
+    bool setSoundSpatializationEnabledImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+        bool enabled, AudioError *error);
+    bool setSoundGainRangeImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+        float minimumGain, float maximumGain, AudioError *error);
+    bool setSoundAttenuationImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+        float minimumDistance, float maximumDistance, float rolloff, AudioAttenuationModel model,
+        AudioError *error);
+
+#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
+
+    // --- Locked-record runners ---------------------------------------------
+    // The registry resolves and locks an engine (plus an optional sound or
+    // bus) and the runner applies the body to the records. The error-taking
+    // variants report InvalidHandle for unknown or closed handles so the
+    // error-reporting entries keep their documented contract; the plain
+    // variants fail silently like the plain query/setter entries always have.
+    // The runners are member templates (declared and defined in-class); the
+    // non-template runners declared below are defined after the class.
+
+    template <typename Body>
+    bool withEngine(AudioEngineHandle handle, Body &&body)
+    {
+        const LockedEngine engineLock = registry_.lock(handle);
+        EngineRecord *record = engineLock.get();
+        return record != nullptr && body(*record);
+    }
+
+    template <typename Body>
+    bool withEngine(AudioEngineHandle handle, AudioError *error, Body &&body)
+    {
+        const LockedEngine engineLock = registry_.lock(handle);
+        EngineRecord *record = engineLock.get();
+        if (record == nullptr)
+        {
+            setError(error, AudioError::InvalidHandle);
+            return false;
+        }
+        return body(*record);
+    }
+
+    template <typename Body>
+    bool withSound(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, Body &&body)
+    {
+        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
+        return locked.sound != nullptr && body(*locked.engine.get(), *locked.sound);
+    }
+
+    template <typename Body>
+    bool withSound(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioError *error, Body &&body)
+    {
+        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
+        if (locked.sound == nullptr)
+        {
+            setError(error, AudioError::InvalidHandle);
+            return false;
+        }
+        return body(*locked.engine.get(), *locked.sound);
+    }
+
+    template <typename Body>
+    bool withBus(AudioEngineHandle engineHandle, AudioBusHandle busHandle, Body &&body)
+    {
+        const LockedBus locked = registry_.lockBus(engineHandle, busHandle);
+        return locked.bus != nullptr && body(*locked.engine.get(), *locked.bus);
+    }
+
+    // Shared runners over the locked-record helpers; used only by the entry
+    // bodies defined after the class.
+    bool engineTransport(AudioEngineHandle handle, bool start, AudioError *error);
+    bool soundAction(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioError *error,
+        ma_result (*action)(ma_sound *));
+    void resetFiredScheduledStop(SoundRecord &sound, const EngineRecord &engine);
+#endif // ENGINE_AUDIO_BACKEND_MINIAUDIO
+
+    ParticipantManifest manifest_;
+    AudioCapability capability_{};
+    script_runtime::ScriptRuntimeCapability *scriptRuntime_ = nullptr;
+    script_runtime::ScriptRuntimeInitializerHandle runtimeInitializer_ = script_runtime::invalidScriptRuntimeInitializer;
+    AudioLuaBridgeContext luaBridgeContext_{};
+
+    // Module-level defaults captured once in construct().
+    backend::AudioConfiguration configuration_{};
+
+    // Canonicalized [audio] lua_allowed_path_roots, filled once in
+    // construct() and read-only afterwards; borrowed by the Lua bridge
+    // context to confine script-supplied sound paths (see lua_bridge.cpp).
+    std::vector<std::filesystem::path> scriptSoundRoots_;
+
+#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
+    // Handle-to-record index plus the lifecycle and shared-resource locks.
+    backend::EngineRegistry registry_;
+
+    // Sound and bus handles are allocated from module-wide counters; see
+    // allocateHandle for the exhaustion rules.
+    std::atomic<std::uint64_t> nextSound_{1};
+    std::atomic<std::uint64_t> nextBus_{1};
+#endif
+};
+
+#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
+
+
+    // Shared runner for the device transport: resolve the engine, apply one
+    // ma_engine call, and track the resulting started state. Device-less
+    // engines have no transport; backend failures map to CreationFailed.
+bool AudioModule::engineTransport(AudioEngineHandle handle, bool start, AudioError *error)
+    {
+        return withEngine(handle, error,
+            [start, error](EngineRecord &record)
+            {
+                const ma_result result = start ? ma_engine_start(&record.engine) : ma_engine_stop(&record.engine);
+                if (result != MA_SUCCESS)
+                {
+                    setError(error, AudioError::CreationFailed);
+                    return false;
+                }
+                record.started = start;
+                return true;
+            });
+    }
+
+    // Shared runner for play/pause-style actions: resolve both handles, then
+    // apply a single ma_sound call. Backend failures map to Unsupported.
+bool AudioModule::soundAction(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioError *error,
+        ma_result (*action)(ma_sound *))
+    {
+        return withSound(engineHandle, soundHandle, error,
+            [action, error](EngineRecord &, SoundRecord &sound)
+            {
+                if (action(&sound.sound) != MA_SUCCESS)
+                {
+                    setError(error, AudioError::Unsupported);
+                    return false;
+                }
+                return true;
+            });
+    }
+
+    // --- Engine lifecycle ---------------------------------------------------
+
     // Creates an engine. Description fields left unset (0, or a negative
     // master volume) fall back to the [audio] configuration; noDevice engines
     // require an explicit sample rate and channel count. Fails with
     // InvalidDescription for bad input, CreationFailed when miniaudio cannot
     // initialize the engine or the 32-bit handle space is exhausted.
-    AudioEngineHandle createEngineImpl(const AudioEngineDescription *description, AudioError *error)
+AudioEngineHandle AudioModule::createEngineImpl(const AudioEngineDescription *description, AudioError *error)
     {
         setError(error, AudioError::None);
         const AudioEngineDescription  defaults{};
         const AudioEngineDescription &resolved = description != nullptr ? *description : defaults;
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         const std::uint32_t sampleRate = resolved.sampleRate != 0 ? resolved.sampleRate : configuration_.sampleRate;
         const std::uint32_t channels = resolved.channels != 0 ? resolved.channels : configuration_.channels;
         const std::uint32_t listenerCount
@@ -456,16 +577,10 @@ private:
             return invalidAudioEngine;
         }
         return handle;
-#else
-        (void)resolved;
-        setError(error, AudioError::BackendUnavailable);
-        return invalidAudioEngine;
-#endif
     }
 
-    void destroyEngineImpl(AudioEngineHandle handle)
+void AudioModule::destroyEngineImpl(AudioEngineHandle handle)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         const auto lifecycleLock = registry_.lifecycleLock();
         std::shared_ptr<EngineRecord> record;
         if (!registry_.remove(handle, record))
@@ -474,182 +589,99 @@ private:
         }
         std::lock_guard engineLock(record->mutex);
         record->close();
-#else
-        (void)handle;
-#endif
     }
 
     // Reports the engine's actual format (queried from miniaudio), not the
     // creation request.
-    bool engineInfoImpl(AudioEngineHandle handle, AudioEngineInfo *outInfo)
+bool AudioModule::engineInfoImpl(AudioEngineHandle handle, AudioEngineInfo *outInfo)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (outInfo == nullptr)
         {
             return false;
         }
-        const LockedEngine engineLock = registry_.lock(handle);
-        const EngineRecord *record = engineLock.get();
-        if (record == nullptr)
-        {
-            return false;
-        }
-        outInfo->backendName = "miniaudio";
-        outInfo->sampleRate  = ma_engine_get_sample_rate(&record->engine);
-        outInfo->channels    = ma_engine_get_channels(&record->engine);
-        outInfo->hasDevice   = !record->noDevice;
-        return true;
-#else
-        (void)handle;
-        (void)outInfo;
-        return false;
-#endif
+        return withEngine(handle,
+            [outInfo](const EngineRecord &record)
+            {
+                outInfo->backendName = "miniaudio";
+                outInfo->sampleRate  = ma_engine_get_sample_rate(&record.engine);
+                outInfo->channels    = ma_engine_get_channels(&record.engine);
+                outInfo->hasDevice   = !record.noDevice;
+                return true;
+            });
     }
 
-    // Reports the engine's actual format, not the creation request.
-    bool engineStatisticsImpl(AudioEngineHandle handle, AudioEngineStatistics *outStatistics)
+    // Live object counts for budget monitoring and leak triage.
+bool AudioModule::engineStatisticsImpl(AudioEngineHandle handle, AudioEngineStatistics *outStatistics)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (outStatistics == nullptr)
         {
             return false;
         }
-        const LockedEngine engineLock = registry_.lock(handle);
-        const EngineRecord *record = engineLock.get();
-        if (record == nullptr)
-        {
-            return false;
-        }
-        outStatistics->soundCount = static_cast<std::uint32_t>(record->sounds.size());
-        outStatistics->busCount   = static_cast<std::uint32_t>(record->buses.size());
-        return true;
-#else
-        (void)handle;
-        (void)outStatistics;
-        return false;
-#endif
+        return withEngine(handle,
+            [outStatistics](const EngineRecord &record)
+            {
+                outStatistics->soundCount = static_cast<std::uint32_t>(record.sounds.size());
+                outStatistics->busCount   = static_cast<std::uint32_t>(record.buses.size());
+                return true;
+            });
     }
-
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-    // Shared runner for the device transport: resolve the engine, apply one
-    // ma_engine call, and track the resulting started state. Device-less
-    // engines have no transport; backend failures map to CreationFailed.
-    bool engineTransport(AudioEngineHandle handle, bool start, AudioError *error)
-    {
-        setError(error, AudioError::None);
-        const LockedEngine engineLock = registry_.lock(handle);
-        EngineRecord *record = engineLock.get();
-        if (record == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        if (record->noDevice)
-        {
-            setError(error, AudioError::Unsupported);
-            return false;
-        }
-        const ma_result result = start ? ma_engine_start(&record->engine) : ma_engine_stop(&record->engine);
-        if (result != MA_SUCCESS)
-        {
-            setError(error, AudioError::CreationFailed);
-            return false;
-        }
-        record->started = start;
-        return true;
-    }
-#endif
 
     // Starts device output; unsupported for noDevice engines.
-    bool startEngineImpl(AudioEngineHandle handle, AudioError *error)
+bool AudioModule::startEngineImpl(AudioEngineHandle handle, AudioError *error)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         return engineTransport(handle, true, error);
-#else
-        (void)handle;
-        setError(error, AudioError::BackendUnavailable);
-        return false;
-#endif
     }
 
     // Mirrors startEngineImpl; unsupported for noDevice engines.
-    bool stopEngineImpl(AudioEngineHandle handle, AudioError *error)
+bool AudioModule::stopEngineImpl(AudioEngineHandle handle, AudioError *error)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         return engineTransport(handle, false, error);
-#else
-        (void)handle;
-        setError(error, AudioError::BackendUnavailable);
-        return false;
-#endif
     }
 
     // True while the engine's device transport runs. Device-less engines
     // have no transport and always report false.
-    bool isEngineStartedImpl(AudioEngineHandle handle)
+bool AudioModule::isEngineStartedImpl(AudioEngineHandle handle)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-        const LockedEngine engineLock = registry_.lock(handle);
-        const EngineRecord *record = engineLock.get();
-        return record != nullptr && record->started;
-#else
-        (void)handle;
-        return false;
-#endif
+        return withEngine(handle, [](const EngineRecord &record) { return record.started; });
     }
 
     // Master gain applied on top of bus/sound gains; must be finite and >= 0.
-    bool setMasterVolumeImpl(AudioEngineHandle handle, float volume)
+bool AudioModule::setMasterVolumeImpl(AudioEngineHandle handle, float volume)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (!finiteNonNegative(volume))
         {
             return false;
         }
-        const LockedEngine engineLock = registry_.lock(handle);
-        EngineRecord *record = engineLock.get();
-        if (record == nullptr)
-        {
-            return false;
-        }
-        ma_engine_set_volume(&record->engine, volume);
-        return true;
-#else
-        (void)handle;
-        (void)volume;
-        return false;
-#endif
+        return withEngine(handle,
+            [volume](EngineRecord &record)
+            {
+                ma_engine_set_volume(&record.engine, volume);
+                return true;
+            });
     }
 
     // Reads the engine's current master gain.
-    bool getMasterVolumeImpl(AudioEngineHandle handle, float *outVolume)
+bool AudioModule::getMasterVolumeImpl(AudioEngineHandle handle, float *outVolume)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (outVolume == nullptr)
         {
             return false;
         }
-        const LockedEngine engineLock = registry_.lock(handle);
-        EngineRecord *record = engineLock.get();
-        if (record == nullptr)
-        {
-            return false;
-        }
-        *outVolume = ma_engine_get_volume(&record->engine);
-        return true;
-#else
-        (void)handle;
-        (void)outVolume;
-        return false;
-#endif
+        return withEngine(handle,
+            [outVolume](EngineRecord &record)
+            {
+                *outVolume = ma_engine_get_volume(&record.engine);
+                return true;
+            });
     }
 
+    // --- Buses ---------------------------------------------------------------
+
     // Adds a mix group under parent (invalidAudioBus = engine master output).
-    AudioBusHandle createBusImpl(
+AudioBusHandle AudioModule::createBusImpl(
         AudioEngineHandle engineHandle, const AudioBusDescription *description, AudioError *error)
     {
         setError(error, AudioError::None);
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (description == nullptr || !finiteNonNegative(description->volume))
         {
             setError(error, AudioError::InvalidDescription);
@@ -724,20 +756,13 @@ private:
             return invalidAudioBus;
         }
         return handle;
-#else
-        (void)engineHandle;
-        (void)description;
-        setError(error, AudioError::BackendUnavailable);
-        return invalidAudioBus;
-#endif
     }
 
     // Refuses to delete a bus that still has child buses or attached sounds
     // (Busy); callers must reparent or delete those first.
-    bool destroyBusImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, AudioError *error)
+bool AudioModule::destroyBusImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, AudioError *error)
     {
         setError(error, AudioError::None);
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         const LockedEngine engineLock = registry_.lock(engineHandle);
         EngineRecord *engine = engineLock.get();
         if (engine == nullptr)
@@ -773,91 +798,62 @@ private:
                 { return engine->buses.find(value) == engine->buses.end(); }), order.end());
         }
         return true;
-#else
-        (void)engineHandle;
-        (void)busHandle;
-        setError(error, AudioError::BackendUnavailable);
-        return false;
-#endif
     }
 
-    bool setBusVolumeImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, float volume)
+bool AudioModule::setBusVolumeImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, float volume)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (!finiteNonNegative(volume))
         {
             return false;
         }
-        const LockedBus locked = registry_.lockBus(engineHandle, busHandle);
-        if (locked.bus == nullptr)
-        {
-            return false;
-        }
-        locked.bus->volume = volume;
-        ma_sound_group_set_volume(&locked.bus->group, locked.bus->muted ? 0.0f : volume);
-        return true;
-#else
-        (void)engineHandle;
-        (void)busHandle;
-        (void)volume;
-        return false;
-#endif
+        return withBus(engineHandle, busHandle,
+            [volume](EngineRecord &, BusRecord &bus)
+            {
+                bus.volume = volume;
+                ma_sound_group_set_volume(&bus.group, bus.muted ? 0.0f : volume);
+                return true;
+            });
     }
 
-    bool setBusMutedImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, bool muted)
+bool AudioModule::setBusMutedImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, bool muted)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-        const LockedBus locked = registry_.lockBus(engineHandle, busHandle);
-        if (locked.bus == nullptr)
-        {
-            return false;
-        }
-        locked.bus->muted = muted;
-        ma_sound_group_set_volume(&locked.bus->group, muted ? 0.0f : locked.bus->volume);
-        return true;
-#else
-        (void)engineHandle;
-        (void)busHandle;
-        (void)muted;
-        return false;
-#endif
+        return withBus(engineHandle, busHandle,
+            [muted](EngineRecord &, BusRecord &bus)
+            {
+                bus.muted = muted;
+                ma_sound_group_set_volume(&bus.group, muted ? 0.0f : bus.volume);
+                return true;
+            });
     }
 
     // Reports the bus's own volume setting (kept while muted), its muted
     // state, and its parent.
-    bool busInfoImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, AudioBusInfo *outInfo)
+bool AudioModule::busInfoImpl(AudioEngineHandle engineHandle, AudioBusHandle busHandle, AudioBusInfo *outInfo)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (outInfo == nullptr)
         {
             return false;
         }
-        const LockedBus locked = registry_.lockBus(engineHandle, busHandle);
-        if (locked.bus == nullptr)
-        {
-            return false;
-        }
-        outInfo->parent = locked.bus->parent;
-        outInfo->volume = locked.bus->volume;
-        outInfo->muted  = locked.bus->muted;
-        return true;
-#else
-        (void)engineHandle;
-        (void)busHandle;
-        (void)outInfo;
-        return false;
-#endif
+        return withBus(engineHandle, busHandle,
+            [outInfo](EngineRecord &, const BusRecord &bus)
+            {
+                outInfo->parent = bus.parent;
+                outInfo->volume = bus.volume;
+                outInfo->muted  = bus.muted;
+                return true;
+            });
     }
+
+    // --- Sounds ---------------------------------------------------------------
 
     // Loads a sound from filePath after validating the whole description
     // (streaming/decode are mutually exclusive; pan is in [-1, 1]; distances
     // positive with max >= min). ResourceFailed covers missing or undecodable
     // files; the sound is attached to the requested bus, if any.
-    AudioSoundHandle createSoundImpl(
+AudioSoundHandle AudioModule::createSoundImpl(
         AudioEngineHandle engineHandle, const AudioSoundDescription *description, AudioError *error)
     {
         setError(error, AudioError::None);
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (description == nullptr || description->filePath == nullptr || description->filePath[0] == '\0'
             || !finiteNonNegative(description->volume) || !finitePositive(description->pitch)
             || !std::isfinite(description->pan) || description->pan < -1.0f || description->pan > 1.0f
@@ -991,17 +987,10 @@ private:
             return invalidAudioSound;
         }
         return handle;
-#else
-        (void)engineHandle;
-        (void)description;
-        setError(error, AudioError::BackendUnavailable);
-        return invalidAudioSound;
-#endif
     }
 
-    void destroySoundImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle)
+void AudioModule::destroySoundImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
         EngineRecord *engine = locked.engine.get();
         if (locked.sound == nullptr)
@@ -1018,425 +1007,305 @@ private:
                 --bus->second.attachedSounds;
             }
         }
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-#endif
     }
 
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-    // Shared runner for play/pause-style actions: resolve both handles, then
-    // apply a single ma_sound call. Backend failures map to Unsupported.
-    bool soundAction(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioError *error,
-        ma_result (*action)(ma_sound *))
+    // A scheduled stop that already fired leaves its stop time and the
+    // completed fade inside the node: starting the node again would keep
+    // it silent (miniaudio answers "stopped" while a past stop time
+    // lingers, and the fader rests at the faded-out volume). Reset both
+    // - miniaudio's documented restart path - before starting; a stop
+    // still scheduled for the future stays armed.
+void AudioModule::resetFiredScheduledStop(SoundRecord &sound, const EngineRecord &engine)
     {
-        setError(error, AudioError::None);
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
+        if (sound.hasScheduledStop
+            && ma_engine_get_time_in_pcm_frames(&engine.engine) >= sound.scheduledStopTimeFrames)
         {
-            setError(error, AudioError::InvalidHandle);
-            return false;
+            ma_sound_reset_stop_time_and_fade(&sound.sound);
+            sound.hasScheduledStop = false;
         }
-        const ma_result result = action(&locked.sound->sound);
-        if (result != MA_SUCCESS)
-        {
-            setError(error, AudioError::Unsupported);
-            return false;
-        }
-        return true;
     }
-#endif
 
-    bool playImpl(AudioEngineHandle engine, AudioSoundHandle sound, AudioError *error)
+bool AudioModule::playImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioError *error)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-        return soundAction(engine, sound, error, ma_sound_start);
-#else
-        (void)engine;
-        (void)sound;
-        setError(error, AudioError::BackendUnavailable);
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle, error,
+            [this, error](const EngineRecord &engine, SoundRecord &sound)
+            {
+                resetFiredScheduledStop(sound, engine);
+                if (ma_sound_start(&sound.sound) != MA_SUCCESS)
+                {
+                    setError(error, AudioError::Unsupported);
+                    return false;
+                }
+                return true;
+            });
     }
 
     // Pause is ma_sound_stop without rewinding; play resumes from the cursor.
-    bool pauseImpl(AudioEngineHandle engine, AudioSoundHandle sound, AudioError *error)
+bool AudioModule::pauseImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioError *error)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-        return soundAction(engine, sound, error, ma_sound_stop);
-#else
-        (void)engine;
-        (void)sound;
-        setError(error, AudioError::BackendUnavailable);
-        return false;
-#endif
+        return soundAction(engineHandle, soundHandle, error, ma_sound_stop);
     }
 
-    bool stopImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioError *error)
+bool AudioModule::stopImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioError *error)
     {
-        setError(error, AudioError::None);
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        // Unlike pause, stop also rewinds to PCM frame 0.
-        const ma_result stopResult = ma_sound_stop(&locked.sound->sound);
-        const ma_result seekResult = ma_sound_seek_to_pcm_frame(&locked.sound->sound, 0);
-        if (stopResult != MA_SUCCESS || seekResult != MA_SUCCESS)
-        {
-            setError(error, AudioError::Unsupported);
-            return false;
-        }
-        return true;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        setError(error, AudioError::BackendUnavailable);
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle, error,
+            [error](EngineRecord &, SoundRecord &sound)
+            {
+                // Unlike pause, stop also rewinds to PCM frame 0.
+                const ma_result stopResult = ma_sound_stop(&sound.sound);
+                const ma_result seekResult = ma_sound_seek_to_pcm_frame(&sound.sound, 0);
+                if (stopResult != MA_SUCCESS || seekResult != MA_SUCCESS)
+                {
+                    setError(error, AudioError::Unsupported);
+                    return false;
+                }
+                return true;
+            });
     }
 
     // Uses the sound's cached data-format sample rate to convert seconds to
     // a PCM frame index (long double so huge values overflow-check cleanly).
-    bool seekSecondsImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, double seconds)
+bool AudioModule::seekSecondsImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, double seconds)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (!std::isfinite(seconds) || seconds < 0.0)
         {
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            return false;
-        }
-        const std::uint32_t sampleRate = locked.sound->resolvedDataSampleRate();
-        if (sampleRate == 0)
-        {
-            return false;
-        }
-        const long double frame = static_cast<long double>(seconds) * static_cast<long double>(sampleRate);
-        if (frame > static_cast<long double>(std::numeric_limits<ma_uint64>::max()))
-        {
-            return false;
-        }
-        return ma_sound_seek_to_pcm_frame(&locked.sound->sound, static_cast<ma_uint64>(frame)) == MA_SUCCESS;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        (void)seconds;
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle,
+            [seconds](EngineRecord &, SoundRecord &sound)
+            {
+                const std::uint32_t sampleRate = sound.resolvedDataSampleRate();
+                if (sampleRate == 0)
+                {
+                    return false;
+                }
+                const long double frame = static_cast<long double>(seconds) * static_cast<long double>(sampleRate);
+                if (frame > static_cast<long double>(std::numeric_limits<ma_uint64>::max()))
+                {
+                    return false;
+                }
+                return ma_sound_seek_to_pcm_frame(&sound.sound, static_cast<ma_uint64>(frame)) == MA_SUCCESS;
+            });
     }
 
-    bool isPlayingImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle)
+bool AudioModule::isPlayingImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        return locked.sound != nullptr && ma_sound_is_playing(&locked.sound->sound) == MA_TRUE;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle,
+            [](EngineRecord &, SoundRecord &sound) { return ma_sound_is_playing(&sound.sound) == MA_TRUE; });
     }
 
-    bool atEndImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle)
+bool AudioModule::atEndImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        return locked.sound != nullptr && ma_sound_at_end(&locked.sound->sound) == MA_TRUE;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle,
+            [](EngineRecord &, SoundRecord &sound) { return ma_sound_at_end(&sound.sound) == MA_TRUE; });
     }
 
     // Reports cursor and total length in seconds using the sound's cached
     // data-format sample rate; fails while that rate is unknown.
-    bool soundTimesImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, double *outCursorSeconds,
+bool AudioModule::soundTimesImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, double *outCursorSeconds,
         double *outLengthSeconds)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (outCursorSeconds == nullptr || outLengthSeconds == nullptr)
         {
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            return false;
-        }
-        const std::uint32_t sampleRate = locked.sound->resolvedDataSampleRate();
-        ma_uint64 cursor = 0;
-        ma_uint64 length = 0;
-        if (sampleRate == 0 || ma_sound_get_cursor_in_pcm_frames(&locked.sound->sound, &cursor) != MA_SUCCESS
-            || ma_sound_get_length_in_pcm_frames(&locked.sound->sound, &length) != MA_SUCCESS)
-        {
-            return false;
-        }
-        const double rate = static_cast<double>(sampleRate);
-        *outCursorSeconds = static_cast<double>(cursor) / rate;
-        *outLengthSeconds = static_cast<double>(length) / rate;
-        return true;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        (void)outCursorSeconds;
-        (void)outLengthSeconds;
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle,
+            [outCursorSeconds, outLengthSeconds](EngineRecord &, SoundRecord &sound)
+            {
+                const std::uint32_t sampleRate = sound.resolvedDataSampleRate();
+                ma_uint64 cursor = 0;
+                ma_uint64 length = 0;
+                if (sampleRate == 0 || ma_sound_get_cursor_in_pcm_frames(&sound.sound, &cursor) != MA_SUCCESS
+                    || ma_sound_get_length_in_pcm_frames(&sound.sound, &length) != MA_SUCCESS)
+                {
+                    return false;
+                }
+                const double rate = static_cast<double>(sampleRate);
+                *outCursorSeconds = static_cast<double>(cursor) / rate;
+                *outLengthSeconds = static_cast<double>(length) / rate;
+                return true;
+            });
     }
 
     // Reads the sound's current settings back from the backend.
-    bool soundInfoImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioSoundInfo *outInfo)
+bool AudioModule::soundInfoImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, AudioSoundInfo *outInfo)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (outInfo == nullptr)
         {
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            return false;
-        }
-        outInfo->volume      = ma_sound_get_volume(&locked.sound->sound);
-        outInfo->pitch       = ma_sound_get_pitch(&locked.sound->sound);
-        outInfo->pan         = ma_sound_get_pan(&locked.sound->sound);
-        outInfo->bus         = locked.sound->bus;
-        outInfo->looping     = ma_sound_is_looping(&locked.sound->sound) == MA_TRUE;
-        outInfo->spatialized = ma_sound_is_spatialization_enabled(&locked.sound->sound) == MA_TRUE;
-        return true;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        (void)outInfo;
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle,
+            [outInfo](EngineRecord &, SoundRecord &sound)
+            {
+                outInfo->volume      = ma_sound_get_volume(&sound.sound);
+                outInfo->pitch       = ma_sound_get_pitch(&sound.sound);
+                outInfo->pan         = ma_sound_get_pan(&sound.sound);
+                outInfo->bus         = sound.bus;
+                outInfo->looping     = ma_sound_is_looping(&sound.sound) == MA_TRUE;
+                outInfo->spatialized = ma_sound_is_spatialization_enabled(&sound.sound) == MA_TRUE;
+                return true;
+            });
     }
 
-    bool setSoundVolumeImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float volume)
+bool AudioModule::setSoundVolumeImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float volume)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (!finiteNonNegative(volume))
         {
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            return false;
-        }
-        ma_sound_set_volume(&locked.sound->sound, volume);
-        return true;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        (void)volume;
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle,
+            [volume](EngineRecord &, SoundRecord &sound)
+            {
+                ma_sound_set_volume(&sound.sound, volume);
+                return true;
+            });
     }
 
-    bool setSoundPitchImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float pitch)
+bool AudioModule::setSoundPitchImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float pitch)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (!finitePositive(pitch))
         {
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            return false;
-        }
-        ma_sound_set_pitch(&locked.sound->sound, pitch);
-        return true;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        (void)pitch;
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle,
+            [pitch](EngineRecord &, SoundRecord &sound)
+            {
+                ma_sound_set_pitch(&sound.sound, pitch);
+                return true;
+            });
     }
 
-    bool setSoundPanImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float pan)
+bool AudioModule::setSoundPanImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float pan)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (!std::isfinite(pan) || pan < -1.0f || pan > 1.0f)
         {
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            return false;
-        }
-        ma_sound_set_pan(&locked.sound->sound, pan);
-        return true;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        (void)pan;
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle,
+            [pan](EngineRecord &, SoundRecord &sound)
+            {
+                ma_sound_set_pan(&sound.sound, pan);
+                return true;
+            });
     }
 
-    bool setSoundLoopingImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, bool looping)
+bool AudioModule::setSoundLoopingImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, bool looping)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            return false;
-        }
-        ma_sound_set_looping(&locked.sound->sound, looping ? MA_TRUE : MA_FALSE);
-        return true;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        (void)looping;
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle,
+            [looping](EngineRecord &, SoundRecord &sound)
+            {
+                ma_sound_set_looping(&sound.sound, looping ? MA_TRUE : MA_FALSE);
+                return true;
+            });
     }
 
-    bool setSoundPositionImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, const float position[3])
+bool AudioModule::setSoundPositionImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, const float position[3])
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (!finiteVector(position))
         {
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            return false;
-        }
-        ma_sound_set_position(&locked.sound->sound, position[0], position[1], position[2]);
-        return true;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        (void)position;
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle,
+            [position](EngineRecord &, SoundRecord &sound)
+            {
+                ma_sound_set_position(&sound.sound, position[0], position[1], position[2]);
+                return true;
+            });
     }
 
-    bool setSoundVelocityImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, const float velocity[3])
+bool AudioModule::setSoundVelocityImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, const float velocity[3])
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (!finiteVector(velocity))
         {
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            return false;
-        }
-        ma_sound_set_velocity(&locked.sound->sound, velocity[0], velocity[1], velocity[2]);
-        return true;
-#else
-        (void)engineHandle;
-        (void)soundHandle;
-        (void)velocity;
-        return false;
-#endif
+        return withSound(engineHandle, soundHandle,
+            [velocity](EngineRecord &, SoundRecord &sound)
+            {
+                ma_sound_set_velocity(&sound.sound, velocity[0], velocity[1], velocity[2]);
+                return true;
+            });
     }
 
-    bool setListenerImpl(
+    // Listener pose used to spatialize sounds (world units; velocity in units
+    // per second feeds motion effects). Direction and world up must be
+    // nonzero so the listener basis stays well-defined; position and velocity
+    // may be anything finite.
+bool AudioModule::setListenerImpl(
         AudioEngineHandle engineHandle, std::uint32_t listenerIndex, const AudioListenerDescription *description)
     {
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-        // Direction and world up must be nonzero so the listener basis stays
-        // well-defined; position and velocity may be anything finite.
         if (description == nullptr || !finiteVector(description->position) || !finiteNonZeroVector(description->direction)
             || !finiteNonZeroVector(description->worldUp) || !finiteVector(description->velocity))
         {
             return false;
         }
-        // Listener index must be below the engine's listener count.
-        const LockedEngine engineLock = registry_.lock(engineHandle);
-        EngineRecord *engine = engineLock.get();
-        if (engine == nullptr || listenerIndex >= ma_engine_get_listener_count(&engine->engine))
-            return false;
-        ma_engine_listener_set_position(&engine->engine,
-            listenerIndex,
-            description->position[0],
-            description->position[1],
-            description->position[2]);
-        ma_engine_listener_set_direction(&engine->engine,
-            listenerIndex,
-            description->direction[0],
-            description->direction[1],
-            description->direction[2]);
-        ma_engine_listener_set_world_up(
-            &engine->engine, listenerIndex, description->worldUp[0], description->worldUp[1], description->worldUp[2]);
-        ma_engine_listener_set_velocity(&engine->engine,
-            listenerIndex,
-            description->velocity[0],
-            description->velocity[1],
-            description->velocity[2]);
-        return true;
-#else
-        (void)engineHandle;
-        (void)listenerIndex;
-        (void)description;
-        return false;
-#endif
+        return withEngine(engineHandle,
+            [listenerIndex, description](EngineRecord &engine)
+            {
+                // The listener index must be below the engine's listener count.
+                if (listenerIndex >= ma_engine_get_listener_count(&engine.engine))
+                {
+                    return false;
+                }
+                ma_engine_listener_set_position(&engine.engine,
+                    listenerIndex,
+                    description->position[0],
+                    description->position[1],
+                    description->position[2]);
+                ma_engine_listener_set_direction(&engine.engine,
+                    listenerIndex,
+                    description->direction[0],
+                    description->direction[1],
+                    description->direction[2]);
+                ma_engine_listener_set_world_up(
+                    &engine.engine, listenerIndex, description->worldUp[0], description->worldUp[1],
+                    description->worldUp[2]);
+                ma_engine_listener_set_velocity(&engine.engine,
+                    listenerIndex,
+                    description->velocity[0],
+                    description->velocity[1],
+                    description->velocity[2]);
+                return true;
+            });
     }
 
     // Manual rendering is only allowed for noDevice engines; engines with a
     // real device render on their own audio thread instead.
-    bool readFramesImpl(AudioEngineHandle engineHandle, float *output, std::uint64_t frameCount,
+bool AudioModule::readFramesImpl(AudioEngineHandle engineHandle, float *output, std::uint64_t frameCount,
         std::uint64_t *outFramesRead, AudioError *error)
     {
         setError(error, AudioError::None);
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
         if (output == nullptr || frameCount == 0)
         {
             setError(error, AudioError::InvalidDescription);
             return false;
         }
-        const LockedEngine engineLock = registry_.lock(engineHandle);
-        EngineRecord *engine = engineLock.get();
-        if (engine == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        if (!engine->noDevice)
-        {
-            setError(error, AudioError::Unsupported);
-            return false;
-        }
-        ma_uint64       framesRead = 0;
-        const ma_result result
-            = ma_engine_read_pcm_frames(&engine->engine, output, static_cast<ma_uint64>(frameCount), &framesRead);
-        if (outFramesRead != nullptr)
-            *outFramesRead = static_cast<std::uint64_t>(framesRead);
-        if (result != MA_SUCCESS)
-        {
-            setError(error, AudioError::ResourceFailed);
-            return false;
-        }
-        return true;
-#else
-        (void)engineHandle;
-        (void)output;
-        (void)frameCount;
-        (void)outFramesRead;
-        setError(error, AudioError::BackendUnavailable);
-        return false;
-#endif
+        return withEngine(engineHandle,
+            [&](EngineRecord &engine)
+            {
+                if (!engine.noDevice)
+                {
+                    setError(error, AudioError::Unsupported);
+                    return false;
+                }
+                ma_uint64       framesRead = 0;
+                const ma_result result
+                    = ma_engine_read_pcm_frames(&engine.engine, output, static_cast<ma_uint64>(frameCount),
+                        &framesRead);
+                if (outFramesRead != nullptr)
+                    *outFramesRead = static_cast<std::uint64_t>(framesRead);
+                if (result != MA_SUCCESS)
+                {
+                    setError(error, AudioError::ResourceFailed);
+                    return false;
+                }
+                return true;
+            });
     }
 
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-    bool fadeSoundGainImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float targetGain,
+    // Gain envelope is independent of the sound's base volume and fades from
+    // the current envelope value to targetGain over durationSeconds.
+bool AudioModule::fadeSoundGainImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle, float targetGain,
         double durationSeconds, AudioError *error)
     {
         setError(error, AudioError::None);
@@ -1445,55 +1314,59 @@ private:
             setError(error, AudioError::InvalidDescription);
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        const EngineRecord *engine = locked.engine.get();
-        if (locked.sound == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        ma_uint64 fadeFrames = 0;
-        if (!secondsToFrameOffset(durationSeconds, ma_engine_get_sample_rate(&engine->engine), fadeFrames))
-        {
-            setError(error, AudioError::InvalidDescription);
-            return false;
-        }
-        ma_sound_set_fade_in_pcm_frames(&locked.sound->sound, -1.0f, targetGain, fadeFrames);
-        return true;
+        return withSound(engineHandle, soundHandle, error,
+            [&](const EngineRecord &engine, SoundRecord &sound)
+            {
+                ma_uint64 fadeFrames = 0;
+                if (!secondsToFrameOffset(durationSeconds, ma_engine_get_sample_rate(&engine.engine), fadeFrames))
+                {
+                    setError(error, AudioError::InvalidDescription);
+                    return false;
+                }
+                ma_sound_set_fade_in_pcm_frames(&sound.sound, -1.0f, targetGain, fadeFrames);
+                return true;
+            });
     }
-    bool schedulePlayImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+
+    // Schedules playback relative to the engine's current graph clock. A
+    // positive start delay still starts the sound object immediately so the
+    // backend can begin it at the scheduled frame.
+bool AudioModule::schedulePlayImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
         double delaySeconds, AudioError *error)
     {
         setError(error, AudioError::None);
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        const EngineRecord *engine = locked.engine.get();
-        if (locked.sound == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        ma_uint64 delayFrames = 0;
-        if (!secondsToFrameOffset(delaySeconds, ma_engine_get_sample_rate(&engine->engine), delayFrames))
-        {
-            setError(error, AudioError::InvalidDescription);
-            return false;
-        }
-        const ma_uint64 currentTime = ma_engine_get_time_in_pcm_frames(&engine->engine);
-        if (delayFrames > std::numeric_limits<ma_uint64>::max() - currentTime)
-        {
-            setError(error, AudioError::InvalidDescription);
-            return false;
-        }
-        ma_sound_set_start_time_in_pcm_frames(&locked.sound->sound, currentTime + delayFrames);
-        if (ma_sound_start(&locked.sound->sound) != MA_SUCCESS)
-        {
-            setError(error, AudioError::Unsupported);
-            return false;
-        }
-        return true;
+        return withSound(engineHandle, soundHandle, error,
+            [this, delaySeconds, error](const EngineRecord &engine, SoundRecord &sound)
+            {
+                ma_uint64 delayFrames = 0;
+                if (!secondsToFrameOffset(delaySeconds, ma_engine_get_sample_rate(&engine.engine), delayFrames))
+                {
+                    setError(error, AudioError::InvalidDescription);
+                    return false;
+                }
+                const ma_uint64 currentTime = ma_engine_get_time_in_pcm_frames(&engine.engine);
+                if (delayFrames > std::numeric_limits<ma_uint64>::max() - currentTime)
+                {
+                    setError(error, AudioError::InvalidDescription);
+                    return false;
+                }
+                // Same fired-stop reset as play: a restart after a scheduled
+                // stop fired must clear the stale stop time and fade first.
+                resetFiredScheduledStop(sound, engine);
+                ma_sound_set_start_time_in_pcm_frames(&sound.sound, currentTime + delayFrames);
+                if (ma_sound_start(&sound.sound) != MA_SUCCESS)
+                {
+                    setError(error, AudioError::Unsupported);
+                    return false;
+                }
+                return true;
+            });
     }
 
-    bool scheduleStopImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+    // Schedules stop relative to the current graph clock. fadeSeconds must
+    // not exceed delaySeconds; zero produces an immediate stop at the
+    // scheduled time.
+bool AudioModule::scheduleStopImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
         double delaySeconds, double fadeSeconds, AudioError *error)
     {
         setError(error, AudioError::None);
@@ -1503,34 +1376,36 @@ private:
             setError(error, AudioError::InvalidDescription);
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        const EngineRecord *engine = locked.engine.get();
-        if (locked.sound == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        const std::uint32_t sampleRate = ma_engine_get_sample_rate(&engine->engine);
-        ma_uint64 delayFrames = 0;
-        ma_uint64 fadeFrames = 0;
-        if (!secondsToFrameOffset(delaySeconds, sampleRate, delayFrames)
-            || !secondsToFrameOffset(fadeSeconds, sampleRate, fadeFrames))
-        {
-            setError(error, AudioError::InvalidDescription);
-            return false;
-        }
-        const ma_uint64 currentTime = ma_engine_get_time_in_pcm_frames(&engine->engine);
-        if (delayFrames > std::numeric_limits<ma_uint64>::max() - currentTime)
-        {
-            setError(error, AudioError::InvalidDescription);
-            return false;
-        }
-        ma_sound_set_stop_time_with_fade_in_pcm_frames(
-            &locked.sound->sound, currentTime + delayFrames, fadeFrames);
-        return true;
+        return withSound(engineHandle, soundHandle, error,
+            [&](const EngineRecord &engine, SoundRecord &sound)
+            {
+                const std::uint32_t sampleRate = ma_engine_get_sample_rate(&engine.engine);
+                ma_uint64 delayFrames = 0;
+                ma_uint64 fadeFrames = 0;
+                if (!secondsToFrameOffset(delaySeconds, sampleRate, delayFrames)
+                    || !secondsToFrameOffset(fadeSeconds, sampleRate, fadeFrames))
+                {
+                    setError(error, AudioError::InvalidDescription);
+                    return false;
+                }
+                const ma_uint64 currentTime = ma_engine_get_time_in_pcm_frames(&engine.engine);
+                if (delayFrames > std::numeric_limits<ma_uint64>::max() - currentTime)
+                {
+                    setError(error, AudioError::InvalidDescription);
+                    return false;
+                }
+                const ma_uint64 stopTime = currentTime + delayFrames;
+                ma_sound_set_stop_time_with_fade_in_pcm_frames(&sound.sound, stopTime, fadeFrames);
+                // Remember the scheduled stop so a later play/schedulePlay can
+                // tell a stop that already fired (which must be reset before a
+                // restart) from one still pending (which stays armed).
+                sound.scheduledStopTimeFrames = stopTime;
+                sound.hasScheduledStop        = true;
+                return true;
+            });
     }
 
-    bool setSoundDirectionImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+bool AudioModule::setSoundDirectionImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
         const float directionInput[3], AudioError *error)
     {
         setError(error, AudioError::None);
@@ -1539,19 +1414,17 @@ private:
             setError(error, AudioError::InvalidDescription);
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        float direction[3] = {directionInput[0], directionInput[1], directionInput[2]};
-        normalizeVector(direction);
-        ma_sound_set_direction(&locked.sound->sound, direction[0], direction[1], direction[2]);
-        return true;
+        return withSound(engineHandle, soundHandle, error,
+            [directionInput](EngineRecord &, SoundRecord &sound)
+            {
+                float direction[3] = {directionInput[0], directionInput[1], directionInput[2]};
+                normalizeVector(direction);
+                ma_sound_set_direction(&sound.sound, direction[0], direction[1], direction[2]);
+                return true;
+            });
     }
 
-    bool setSoundConeImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+bool AudioModule::setSoundConeImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
         float innerAngleRadians, float outerAngleRadians, float outerGain, AudioError *error)
     {
         setError(error, AudioError::None);
@@ -1560,17 +1433,15 @@ private:
             setError(error, AudioError::InvalidDescription);
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        ma_sound_set_cone(&locked.sound->sound, innerAngleRadians, outerAngleRadians, outerGain);
-        return true;
+        return withSound(engineHandle, soundHandle, error,
+            [&](EngineRecord &, SoundRecord &sound)
+            {
+                ma_sound_set_cone(&sound.sound, innerAngleRadians, outerAngleRadians, outerGain);
+                return true;
+            });
     }
 
-    bool setSoundDopplerFactorImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+bool AudioModule::setSoundDopplerFactorImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
         float factor, AudioError *error)
     {
         setError(error, AudioError::None);
@@ -1579,57 +1450,52 @@ private:
             setError(error, AudioError::InvalidDescription);
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        ma_sound_set_doppler_factor(&locked.sound->sound, factor);
-        return true;
+        return withSound(engineHandle, soundHandle, error,
+            [factor](EngineRecord &, SoundRecord &sound)
+            {
+                ma_sound_set_doppler_factor(&sound.sound, factor);
+                return true;
+            });
     }
 
-    bool setSoundListenerImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+bool AudioModule::setSoundListenerImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
         std::uint32_t listenerIndex, AudioError *error)
     {
         setError(error, AudioError::None);
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        if (listenerIndex == invalidAudioListener)
-        {
-            // miniaudio permits pinning to an explicit listener but exposes no
-            // public operation to restore closest-listener selection afterward.
-            setError(error, AudioError::Unsupported);
-            return false;
-        }
-        if (listenerIndex >= ma_engine_get_listener_count(&locked.engine.get()->engine))
-        {
-            setError(error, AudioError::InvalidDescription);
-            return false;
-        }
-        ma_sound_set_pinned_listener_index(&locked.sound->sound, static_cast<ma_uint32>(listenerIndex));
-        return true;
+        return withSound(engineHandle, soundHandle, error,
+            [listenerIndex, error](const EngineRecord &engine, SoundRecord &sound)
+            {
+                if (listenerIndex == invalidAudioListener)
+                {
+                    // miniaudio permits pinning to an explicit listener but
+                    // exposes no public operation to restore closest-listener
+                    // selection afterward.
+                    setError(error, AudioError::Unsupported);
+                    return false;
+                }
+                if (listenerIndex >= ma_engine_get_listener_count(&engine.engine))
+                {
+                    setError(error, AudioError::InvalidDescription);
+                    return false;
+                }
+                ma_sound_set_pinned_listener_index(&sound.sound, static_cast<ma_uint32>(listenerIndex));
+                return true;
+            });
     }
 
-    bool setSoundSpatializationEnabledImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+bool AudioModule::setSoundSpatializationEnabledImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
         bool enabled, AudioError *error)
     {
         setError(error, AudioError::None);
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        ma_sound_set_spatialization_enabled(&locked.sound->sound, enabled ? MA_TRUE : MA_FALSE);
-        return true;
+        return withSound(engineHandle, soundHandle, error,
+            [enabled](EngineRecord &, SoundRecord &sound)
+            {
+                ma_sound_set_spatialization_enabled(&sound.sound, enabled ? MA_TRUE : MA_FALSE);
+                return true;
+            });
     }
 
-    bool setSoundGainRangeImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+bool AudioModule::setSoundGainRangeImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
         float minimumGain, float maximumGain, AudioError *error)
     {
         setError(error, AudioError::None);
@@ -1638,18 +1504,16 @@ private:
             setError(error, AudioError::InvalidDescription);
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        ma_sound_set_min_gain(&locked.sound->sound, minimumGain);
-        ma_sound_set_max_gain(&locked.sound->sound, maximumGain);
-        return true;
+        return withSound(engineHandle, soundHandle, error,
+            [&](EngineRecord &, SoundRecord &sound)
+            {
+                ma_sound_set_min_gain(&sound.sound, minimumGain);
+                ma_sound_set_max_gain(&sound.sound, maximumGain);
+                return true;
+            });
     }
 
-    bool setSoundAttenuationImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
+bool AudioModule::setSoundAttenuationImpl(AudioEngineHandle engineHandle, AudioSoundHandle soundHandle,
         float minimumDistance, float maximumDistance, float rolloff, AudioAttenuationModel model,
         AudioError *error)
     {
@@ -1661,66 +1525,18 @@ private:
             setError(error, AudioError::InvalidDescription);
             return false;
         }
-        const LockedSound locked = registry_.lockSound(engineHandle, soundHandle);
-        if (locked.sound == nullptr)
-        {
-            setError(error, AudioError::InvalidHandle);
-            return false;
-        }
-        ma_sound_set_min_distance(&locked.sound->sound, minimumDistance);
-        ma_sound_set_max_distance(&locked.sound->sound, maximumDistance);
-        ma_sound_set_rolloff(&locked.sound->sound, rolloff);
-        ma_sound_set_attenuation_model(&locked.sound->sound, nativeAttenuation(model));
-        return true;
+        return withSound(engineHandle, soundHandle, error,
+            [&](EngineRecord &, SoundRecord &sound)
+            {
+                ma_sound_set_min_distance(&sound.sound, minimumDistance);
+                ma_sound_set_max_distance(&sound.sound, maximumDistance);
+                ma_sound_set_rolloff(&sound.sound, rolloff);
+                ma_sound_set_attenuation_model(&sound.sound, nativeAttenuation(model));
+                return true;
+            });
     }
-#else
-    bool fadeSoundGainImpl(AudioEngineHandle, AudioSoundHandle, float, double, AudioError *error)
-    { setError(error, AudioError::BackendUnavailable); return false; }
-    bool schedulePlayImpl(AudioEngineHandle, AudioSoundHandle, double, AudioError *error)
-    { setError(error, AudioError::BackendUnavailable); return false; }
-    bool scheduleStopImpl(AudioEngineHandle, AudioSoundHandle, double, double, AudioError *error)
-    { setError(error, AudioError::BackendUnavailable); return false; }
-    bool setSoundDirectionImpl(AudioEngineHandle, AudioSoundHandle, const float[3], AudioError *error)
-    { setError(error, AudioError::BackendUnavailable); return false; }
-    bool setSoundConeImpl(AudioEngineHandle, AudioSoundHandle, float, float, float, AudioError *error)
-    { setError(error, AudioError::BackendUnavailable); return false; }
-    bool setSoundDopplerFactorImpl(AudioEngineHandle, AudioSoundHandle, float, AudioError *error)
-    { setError(error, AudioError::BackendUnavailable); return false; }
-    bool setSoundListenerImpl(AudioEngineHandle, AudioSoundHandle, std::uint32_t, AudioError *error)
-    { setError(error, AudioError::BackendUnavailable); return false; }
-    bool setSoundSpatializationEnabledImpl(AudioEngineHandle, AudioSoundHandle, bool, AudioError *error)
-    { setError(error, AudioError::BackendUnavailable); return false; }
-    bool setSoundGainRangeImpl(AudioEngineHandle, AudioSoundHandle, float, float, AudioError *error)
-    { setError(error, AudioError::BackendUnavailable); return false; }
-    bool setSoundAttenuationImpl(AudioEngineHandle, AudioSoundHandle, float, float, float,
-        AudioAttenuationModel, AudioError *error)
-    { setError(error, AudioError::BackendUnavailable); return false; }
-#endif
 
-    ParticipantManifest manifest_;
-    AudioCapability capability_{};
-    script_runtime::ScriptRuntimeCapability *scriptRuntime_ = nullptr;
-    script_runtime::ScriptRuntimeInitializerHandle runtimeInitializer_ = script_runtime::invalidScriptRuntimeInitializer;
-    AudioLuaBridgeContext luaBridgeContext_{};
-
-    // Module-level defaults captured once in construct().
-    AudioConfiguration configuration_{};
-
-    // Canonicalized [audio] lua_allowed_path_roots, filled once in
-    // construct() and read-only afterwards; borrowed by the Lua bridge
-    // context to confine script-supplied sound paths (see lua_bridge.cpp).
-    std::vector<std::filesystem::path> scriptSoundRoots_;
-
-#if defined(ENGINE_AUDIO_BACKEND_MINIAUDIO)
-    // Handle-to-record index plus the lifecycle and shared-resource locks.
-    EngineRegistry registry_;
-
-    // Sound and bus handles are allocated from module-wide counters; see
-    // allocateHandle for the exhaustion rules.
-    std::atomic<std::uint64_t> nextSound_{1};
-    std::atomic<std::uint64_t> nextBus_{1};
-#endif
-};
+#endif // ENGINE_AUDIO_BACKEND_MINIAUDIO
 
 } // namespace
 } // namespace audio

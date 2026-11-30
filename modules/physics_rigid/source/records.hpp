@@ -242,7 +242,8 @@ struct SimulationSettings
     // constraint's dynamic bodies, so an important body resting on a
     // reduced-fidelity pile still solves at full quality. An entry of 0 in
     // either table derives the budget from the configured iteration counts
-    // (Full keeps them, each lower band halves, floored at one); explicit
+    // (Full keeps them, Simplified halves, Procedural quarters, and
+    // Animation/Cached keep one - the shared substep convention); explicit
     // entries clamp to [1, configured].
     engine::util::SimulationLodSettings lod{};
     std::uint32_t lodVelocityIterations[engine::util::kSimulationFidelityBandCount] = {0u, 0u, 0u, 0u, 0u};

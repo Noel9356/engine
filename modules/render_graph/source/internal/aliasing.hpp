@@ -28,7 +28,7 @@ enum class AliasingStrategy : std::uint8_t
 
 // Inputs to the allocator. A zero budgetBytes admits nothing: every
 // non-zero-size allocation reports BudgetExceeded (set aliasingEnabled off
-// to skip slot assignment entirely).
+// to give every transient resource its own slot, skipping reuse entirely).
 struct AliasingConfig
 {
     bool            aliasingEnabled             = true;

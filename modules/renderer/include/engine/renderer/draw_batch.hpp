@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <span>
 #include <type_traits>
@@ -34,10 +33,14 @@ struct RenderInstanceBatch
 };
 
 // Groups draw commands into batches. The full rebuild sorts commands by
-// (mesh, material) — commands with a null mesh/matrix are excluded — and
-// records a per-command signature so refreshTransforms can verify that the
-// caller is passing the same command list (same mesh/material/inclusion
-// pattern) before touching the cached instance stream.
+// (mesh, material) with materials compared field-by-field (the draw_sort
+// convention: value equality, a null MeshMaterial* reading as the default
+// material, so equal-valued material objects fold into one batch exactly
+// like drawMeshes' own run folding) - commands with a null mesh/matrix are
+// excluded - and records a per-command signature so refreshTransforms can
+// verify that the caller is passing the same command list (same
+// mesh/material/inclusion pattern) before touching the cached instance
+// stream.
 //
 // All methods are exception-safe: on allocation failure the cache clears
 // itself and reports false. Not thread-safe; treat as frame-local data.
@@ -72,16 +75,24 @@ public:
                 {
                     const RenderDrawCommand &lhs = commands[lhsIndex];
                     const RenderDrawCommand &rhs = commands[rhsIndex];
-                    const auto materialLess      = [](const MeshMaterial *left, const MeshMaterial *right) noexcept
-                    { return std::less<const MeshMaterial *>{}(left, right); };
+                    // Materials compare by value (the draw_sort convention:
+                    // a null pointer reads as the default material), so
+                    // equal-valued material objects are interchangeable
+                    // keys and fold into one batch.
+                    const auto materialCompare = [](const MeshMaterial *left, const MeshMaterial *right) noexcept
+                    {
+                        return compareRenderMaterialValues(
+                            effectiveRenderMaterial(left), effectiveRenderMaterial(right));
+                    };
                     if (sortMode == RenderDrawSortMode::MeshThenMaterial)
                     {
                         if (lhs.mesh != rhs.mesh)
                             return lhs.mesh < rhs.mesh;
-                        return materialLess(lhs.material, rhs.material);
+                        return materialCompare(lhs.material, rhs.material) < 0;
                     }
-                    if (lhs.material != rhs.material)
-                        return materialLess(lhs.material, rhs.material);
+                    const int materialResult = materialCompare(lhs.material, rhs.material);
+                    if (materialResult != 0)
+                        return materialResult < 0;
                     if (lhs.mesh != rhs.mesh)
                         return lhs.mesh < rhs.mesh;
                     return lhsIndex < rhsIndex;
@@ -95,8 +106,15 @@ public:
             for (const std::uint32_t index : sourceIndices_)
             {
                 const RenderDrawCommand &command   = commands[index];
+                // Same mesh + equal-valued material folds (the draw_sort
+                // convention): a null material reads as the default material,
+                // so it folds with a material whose fields equal the default
+                // just like drawMeshes' own instance runs do.
                 const bool               sameBatch = !batches_.empty() && batches_.back().mesh == command.mesh
-                                                  && batches_.back().material == command.material;
+                                                  && compareRenderMaterialValues(
+                                                         effectiveRenderMaterial(batches_.back().material),
+                                                         effectiveRenderMaterial(command.material))
+                                                         == 0;
                 if (!sameBatch)
                 {
                     batches_.push_back(

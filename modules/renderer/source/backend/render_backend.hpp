@@ -112,12 +112,16 @@ public:
     // tile-parallel pass: every item's triangles are binned into screen
     // tiles first and each tile is then rasterized by exactly one worker,
     // with per-tile record lists preserving submission order - so the
-    // per-pixel triangle order (and therefore the image) equals the
-    // sequential replay exactly, while the pixel work spreads across every
-    // worker. Many-small-draw scenes (streamed chunk meshes, instanced
-    // props) spend most of their frame in draws too small for the per-draw
-    // parallel thresholds; the batch is what lets those scenes use the
-    // whole machine.
+    // per-pixel triangle order (and therefore depth testing and alpha
+    // blending) equals the sequential replay, while the pixel work spreads
+    // across every worker. Shading that both paths compute per sample is
+    // identical; the probe-grid ambient is amortized per tile through the
+    // rasterizer's GiTileCache within its documented reuse tolerances (see
+    // pbr_shading.hpp), so a batched frame's indirect ambient can differ
+    // from a per-draw replay's by that tolerance. Many-small-draw scenes
+    // (streamed chunk meshes, instanced props) spend most of their frame in
+    // draws too small for the per-draw parallel thresholds; the batch is
+    // what lets those scenes use the whole machine.
     virtual void drawMeshBatch(const MeshBatchItem *items, std::uint32_t itemCount)
     {
         const MeshMaterial defaultMaterial;

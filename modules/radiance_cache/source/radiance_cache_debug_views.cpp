@@ -534,10 +534,13 @@ void referencePathTrace(GiPipelineState &state, TaskScheduler *scheduler, std::v
                             {
                                 hitAlbedo = surface.albedo;
                             }
-                            // Emission only: unlit surfaces show their albedo,
-                            // lit ones their emissive term (never the lit
-                            // radiance the cache stores).
-                            pathRadiance += throughput * (surface.unlit ? hitAlbedo : surface.emissive);
+                            // Emission only: unlit surfaces show their albedo
+                            // (plus their own emissive term - the renderer's
+                            // unlit semantics keep the emission add on top of
+                            // the albedo), lit ones their emissive term (never
+                            // the lit radiance the cache stores).
+                            pathRadiance += throughput
+                                * (surface.unlit ? hitAlbedo + surface.emissive : surface.emissive);
                             if (surface.unlit)
                             {
                                 if (!resumePending())

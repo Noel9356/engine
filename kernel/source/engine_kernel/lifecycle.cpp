@@ -211,13 +211,32 @@ bool EngineKernel::runConstructPhase(const DependencyResolver::ResolutionResult 
         for (const std::string &capabilityName : record->manifest.providedCapabilities)
         {
             void *capabilityPointer = nullptr;
-            if (record->moduleInstance != nullptr)
+            // capabilityPointerFor is participant code: a module providing its
+            // capability must fail the startup with a diagnostic instead of an
+            // exception escaping construct() (the construct() call above is
+            // guarded for the same reason).
+            try
             {
-                capabilityPointer = record->moduleInstance->capabilityPointerFor(capabilityName);
+                if (record->moduleInstance != nullptr)
+                {
+                    capabilityPointer = record->moduleInstance->capabilityPointerFor(capabilityName);
+                }
+                else if (record->pluginInstance != nullptr)
+                {
+                    capabilityPointer = record->pluginInstance->capabilityPointerFor(capabilityName);
+                }
             }
-            else if (record->pluginInstance != nullptr)
+            catch (const std::exception &error)
             {
-                capabilityPointer = record->pluginInstance->capabilityPointerFor(capabilityName);
+                report += "- " + describeComponentKind(record->manifest.kind) + " '" + record->name
+                        + "' threw while providing capability '" + capabilityName + "': " + error.what() + "\n";
+                return false;
+            }
+            catch (...)
+            {
+                report += "- " + describeComponentKind(record->manifest.kind) + " '" + record->name
+                        + "' threw while providing capability '" + capabilityName + "'\n";
+                return false;
             }
             if (capabilityPointer == nullptr)
             {
@@ -329,12 +348,15 @@ bool EngineKernel::construct(std::string &report)
     }
     taskScheduler_.start();
 
-    // Records gathered by validate (no native code) must be rebuilt for a real
-    // construct. Only the gather state is dropped here: stopping the scheduler
-    // and releasing the bus channels would reject tasks and deferred publishes
-    // submitted by participant construct() until the start() below restarts
-    // them, and nothing constructed exists to tear down at this point.
-    if (participantsGathered && !nativePluginLibrariesLoaded_)
+    // Stale records from a validate pass (or any staging change after one)
+    // are descriptor-only: no instance was constructed and no module library
+    // was loaded for them, so they are dropped in place. A full stop() here
+    // would tear down the scheduler this construct just started - and with
+    // it every task a participant construct() submits - so the teardown-only
+    // path is reserved for records that actually own instances (gather's
+    // own !records_.empty() guard). Records that own instances cannot reach
+    // this point: every construct failure path and stop() itself clear them.
+    if (!records_.empty())
     {
         records_.clear();
         participantStartOrder_.clear();
@@ -348,6 +370,10 @@ bool EngineKernel::construct(std::string &report)
         // construct: a retry would reach setOptions with workers held and
         // throw out of this bool API instead of taking the full path again.
         stop();
+        // Startup warnings carry the gather diagnostics (a modules directory
+        // that cannot be scanned lands here); validate() reports them, so a
+        // failed construct() must not swallow them.
+        report += startupWarnings_;
         report = "engine startup failed:\n" + report;
         return false;
     }

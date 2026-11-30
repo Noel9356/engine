@@ -67,8 +67,9 @@ inline constexpr std::uint32_t historyLengthCap = 1024u;
 // history survives it and the running mean converges instead of restarting
 // every time a rare bright draw lands. A real relight moves the whole
 // neighborhood together: the mean travels while its spread stays small, so
-// the standard-error bound catches it within a few frames.
-inline constexpr float historyChangeSigma   = 2.5f;
+// the standard-error bound catches it within a few frames. The sigma itself
+// is the configured temporal.change_sigma; the floor is its absolute
+// companion for near-uniform neighborhoods.
 inline constexpr float historyChangeFloor    = 0.02f;
 
 } // namespace
@@ -86,7 +87,7 @@ void rfSpatialReuse(RfPipelineState &state, TaskScheduler *scheduler)
     }
 
     const std::uint32_t radius    = state.settings.spatialReuseRadius;
-    const float         planeTolerance = 0.1f; // same-surface plane distance gate (m)
+    const float         planeTolerance = state.settings.filterPlaneTolerance; // same-surface plane distance gate (m)
     const float         roughnessTolerance = 0.15f;
 
     // Luminance of this frame's raw field, once per texel (the spatial pass
@@ -168,7 +169,7 @@ void rfSpatialReuse(RfPipelineState &state, TaskScheduler *scheduler)
                             {
                                 continue;
                             }
-                            if (glm::dot(normal, sampledNormal) < 0.75f)
+                            if (glm::dot(normal, sampledNormal) < state.settings.filterNormalSimilarity)
                             {
                                 continue;
                             }
@@ -283,10 +284,14 @@ void rfTemporalAccumulate(RfPipelineState &state, TaskScheduler *scheduler)
                                     const float historyDepth = state.historyDepth[hIndex];
                                     if (!rfIsBackground(historyDepth)
                                         && std::fabs(historyDepth - currentDepth)
-                                            < 0.1f * std::max(currentDepth, 1.0f))
+                                            < state.settings.reprojectionDepthTolerance
+                                                * std::max(currentDepth, 1.0f))
                                     {
                                         carried  = state.historyField[hIndex];
-                                        state.historyLength[index] += 1u;
+                                        // The same cap the traced path applies: the
+                                        // counter only needs to say "converged".
+                                        state.historyLength[index] = std::min(state.historyLength[index] + 1u,
+                                            historyLengthCap);
                                     }
                                 }
                             }
@@ -357,7 +362,8 @@ void rfTemporalAccumulate(RfPipelineState &state, TaskScheduler *scheduler)
                                     const float historyDepth = state.historyDepth[hIndex];
                                     if (rfIsBackground(historyDepth)
                                         || std::fabs(historyDepth - currentDepth)
-                                            >= 0.1f * std::max(currentDepth, 1.0f))
+                                            >= state.settings.reprojectionDepthTolerance
+                                                * std::max(currentDepth, 1.0f))
                                     {
                                         continue;
                                     }
@@ -453,7 +459,7 @@ void rfTemporalAccumulate(RfPipelineState &state, TaskScheduler *scheduler)
                         boundHigh = glm::max(mean + sigma * sigmaScale, neighborhoodMax);
                         clamped = glm::clamp(history, boundLow, boundHigh);
                         const glm::vec3 standardError = sigma / glm::vec3(glm::sqrt(count));
-                        const glm::vec3 changeBound = standardError * historyChangeSigma
+                        const glm::vec3 changeBound = standardError * state.settings.temporalChangeSigma
                             + glm::vec3(historyChangeFloor);
                         changed = glm::any(glm::greaterThan(glm::abs(mean - history), changeBound));
                     }
@@ -485,7 +491,9 @@ void rfTemporalAccumulate(RfPipelineState &state, TaskScheduler *scheduler)
                     const bool texelDynamic = state.gbufferSurface[index] != noSurface
                         && static_cast<std::size_t>(state.gbufferSurface[index]) < state.surfaces.size()
                         && state.surfaces[state.gbufferSurface[index]].dynamic;
-                    const float texelStrength = texelDynamic ? std::min(strength, 0.55f) : strength;
+                    const float texelStrength = texelDynamic
+                        ? std::min(strength, state.settings.temporalDynamicStrengthCap)
+                        : strength;
                     const float historyWeight = std::min(texelStrength,
                         static_cast<float>(historyAge) / (static_cast<float>(historyAge) + 1.0f));
                     state.fieldFiltered[index] = glm::mix(blendedSample, clamped, historyWeight);

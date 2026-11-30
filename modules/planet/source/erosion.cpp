@@ -4,9 +4,9 @@
 // marked thread-local cache; caches only ever hold recomputable values.
 
 #include <engine/planet/erosion.hpp>
-
 #include <engine/planet/fbm.hpp>
 #include <engine/planet/flat_key_map.hpp>
+#include "lattice_math.hpp"
 
 #include <atomic>
 #include <bit>
@@ -205,22 +205,6 @@ PhacelleResult phacelleNoise(
 namespace
 {
 
-// Packed lattice cell index: three signed 20-bit axes (the stride floor in
-// the constructor keeps every supported radius inside the range, the same
-// packing the mesher's macro-climate grid uses).
-struct ErosionCellKeyPacker
-{
-    static constexpr std::int64_t kOffset = static_cast<std::int64_t>(1) << 19;
-
-    [[nodiscard]] static std::uint64_t pack(std::int64_t ix, std::int64_t iy, std::int64_t iz)
-    {
-        const std::uint64_t x = static_cast<std::uint64_t>(ix + kOffset);
-        const std::uint64_t y = static_cast<std::uint64_t>(iy + kOffset);
-        const std::uint64_t z = static_cast<std::uint64_t>(iz + kOffset);
-        return (x << 40u) | (y << 20u) | z;
-    }
-};
-
 struct ErosionCornerEntry
 {
     std::uint64_t fieldId = 0;      // which field computed the value
@@ -236,7 +220,12 @@ MountainErosionField::MountainErosionField(const PlanetGenerationParams &params,
     : params_(&params)
     , seed_(seed)
     , fieldId_(nextErosionFieldId.fetch_add(1, std::memory_order_relaxed))
-    , latticeStrideFloorMeters_(std::max(1.0, params.radiusMeters / 600000.0))
+    // The stride floor keeps every lattice index inside the 20-bit signed
+    // range the packed lattice cell key covers (radius / 2^18 bounds the
+    // per-axis index by 2^18, the same guarantee the mesher's macro-climate
+    // grid documents for the shared packing); a finer floor would let polar
+    // samples overflow the packed fields and alias lattice cells.
+    , latticeStrideFloorMeters_(std::max(1.0, params.radiusMeters / detail::latticeStrideRadiusDivisor))
     // The filter's length unit is METRIC by default (see mountainErosionUnit
     // - meters in params.hpp): the gully/valley scale is an absolute real-
     // world size, independent of the belt-placement wavelength the mountain
@@ -591,7 +580,7 @@ MountainErosionSample MountainErosionField::sample(
     {
         const auto cornerAt = [&](std::int64_t cx, std::int64_t cy, std::int64_t cz)
         {
-            const std::uint64_t key = ErosionCellKeyPacker::pack(cx, cy, cz);
+            const std::uint64_t key = detail::packLatticeCellKey(cx, cy, cz);
             if (const ErosionCornerEntry *cached = cornerCache.find(key))
             {
                 if (cached->fieldId == fieldId && cached->cutoffBits == cutoffBits)

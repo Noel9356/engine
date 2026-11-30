@@ -1,5 +1,14 @@
 [ui]
-save_window_layout = false
-ini_filename      = ""
-default_style     = "dark"
-default_font_size = 0.0
+default_font_size   = 0.0
+default_style       = "dark"
+gamepad_navigation  = false
+global_scale        = 1.0
+ini_filename        = ""
+keyboard_navigation = true
+maximum_commands    = 65536
+maximum_indices     = 2097152
+maximum_vertices    = 1048576
+reserve_commands    = 256
+reserve_indices     = 8192
+reserve_vertices    = 4096
+save_window_layout  = false

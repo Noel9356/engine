@@ -18,6 +18,7 @@
 #include "pbr_shading.hpp"
 #include "reflection_field_sampling.hpp"
 #include "render_errors.hpp"
+#include "shading_constants.hpp"
 #include "shading_inline.hpp"
 
 #include <engine/direct_lighting/capabilities.hpp>
@@ -180,6 +181,28 @@ struct ByteEncodeTable
 inline const ByteEncodeTable byteEncode;
 } // namespace srgb_tables
 
+// The decode twin of srgb_tables::byteEncode: the linear value of a committed
+// byte under the tables' 2.2-gamma convention (pow(index / 255, 2.2)). The
+// presentation passes (bloom bright pass, camera response) decode the surface
+// bytes they read with this one table; the per-file static lambdas it replaces
+// each built their own identical copy.
+namespace srgb_tables
+{
+struct ByteDecodeTable
+{
+    float values[256];
+    ByteDecodeTable()
+    {
+        for (std::uint32_t index = 0; index < 256; ++index)
+        {
+            values[index] = std::pow(static_cast<float>(index) / 255.0f, 2.2f);
+        }
+    }
+};
+
+inline const ByteDecodeTable byteDecode;
+} // namespace srgb_tables
+
 // Encodes a tone-mapped linear color as the packed little-endian RGBA word
 // the rasterizer commits (R at the lowest address, alpha 255). Channels at or
 // outside [0, 1] clamp exactly like the two-stage encode does.
@@ -211,7 +234,10 @@ ENGINE_SHADING_INLINE glm::vec3 toneMapColor(glm::vec3 color, float exposure, pb
         color = color / (1.0f + color);
         break;
     case pbr::ToneMapping::AcesFilmic:
-        color = glm::clamp((color * (2.51f * color + 0.03f)) / (color * (2.43f * color + 0.59f) + 0.14f), 0.0f, 1.0f);
+        color = glm::clamp((color * (shading::acesA * color + shading::acesB))
+                / (color * (shading::acesC * color + shading::acesD) + shading::acesE),
+            0.0f,
+            1.0f);
         break;
     }
     return color;

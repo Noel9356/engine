@@ -11,7 +11,8 @@ lod_interval_animation       = 8
 lod_interval_cached          = 0
 # Per-band solver iteration budgets (Cached, Animation, Procedural,
 # Simplified, Full). A 0 entry derives the budget: Full keeps the
-# configured iteration count, each lower band halves it, floored at one.
+# configured iteration count, Simplified halves it, Procedural quarters it,
+# and Animation/Cached keep one (the shared substep convention).
 lod_velocity_iterations      = [0, 0, 0, 0, 0]
 lod_position_iterations      = [0, 0, 0, 0, 0]
 angular_sleep_tolerance       = 0.14

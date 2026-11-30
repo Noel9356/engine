@@ -223,9 +223,25 @@ bool VulkanFrameScheduler::waitForFrameSlot()
             VK_QUERY_RESULT_64_BIT);
         if (result == VK_SUCCESS)
         {
-            std::uint64_t elapsed = timestamps[1] - timestamps[0];
+            // Mask each counter to the timestamp's valid bits BEFORE the
+            // delta: the spec leaves the bits outside timestampValidBits
+            // undefined in the returned value, so subtracting the raw reads
+            // could mix two different undefined upper halves. Masked values
+            // wrap cleanly - the counter cycles through 2^validBits, so an
+            // end below start is a wrap and adding the cycle length makes
+            // the delta exact.
+            std::uint64_t start = timestamps[0];
+            std::uint64_t end   = timestamps[1];
             if (timestampValidBits_ < 64u)
-                elapsed &= (std::uint64_t{1} << timestampValidBits_) - 1u;
+            {
+                const std::uint64_t cycle = std::uint64_t{1} << timestampValidBits_;
+                const std::uint64_t mask  = cycle - 1u;
+                start &= mask;
+                end &= mask;
+                if (end < start)
+                    end += cycle;
+            }
+            const std::uint64_t elapsed = end - start;
             gpuMilliseconds_[currentFrame_]
                 = static_cast<double>(elapsed) * static_cast<double>(timestampPeriodNanoseconds_) / 1'000'000.0;
             lastCompletedGpuMilliseconds_ = gpuMilliseconds_[currentFrame_];
@@ -333,11 +349,27 @@ void VulkanFrameScheduler::resetImageAvailableSemaphore()
 }
 
 // One fence wait per slot; used at destruction so teardown cannot race the
-// GPU.
+// GPU. The timeline path proves the same retirement through the per-slot
+// timeline values instead: its submissions signal the timeline semaphore
+// alone, so the slot fences sit at their initial signaled state and a fence
+// wait would return immediately while work is still in flight (and a reset
+// would never be re-signaled).
 void VulkanFrameScheduler::waitForAll()
 {
     if (device_ == nullptr)
     {
+        return;
+    }
+    if (device_->timelineSemaphore() != VK_NULL_HANDLE)
+    {
+        for (std::size_t slot = 0; slot < frameTimelineValues_.size(); ++slot)
+        {
+            const std::uint64_t waitValue = frameTimelineValues_[slot];
+            if (waitValue != 0)
+            {
+                device_->waitTimelineFor(waitValue, UINT64_MAX);
+            }
+        }
         return;
     }
     for (VkFence fence : inFlight_)

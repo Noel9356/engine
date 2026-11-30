@@ -311,6 +311,11 @@ private:
     // Scene claims from active plugins (see PluginSceneClaim).
     std::vector<PluginSceneClaim> pluginSceneClaims;
 
+    // Removes a dropped package's scene claim: a plugin that stops
+    // participating (its library failed to load or its manifest disagreed
+    // with plugin.toml) must not contribute a world.
+    void dropPluginSceneClaim(const std::string &ownerId);
+
     // Plugin config.toml files merged as the PluginDefaults layer; kept for reload.
     std::vector<std::pair<std::filesystem::path, std::string>> pluginDefaultsFiles;
 

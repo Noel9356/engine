@@ -1,4 +1,5 @@
 #include <engine/input_actions/capabilities.hpp>
+#include <engine/script_runtime/bridge_registration.hpp>
 #include <engine/script_runtime/capabilities.hpp>
 #include "lua_bridge.hpp"
 
@@ -28,62 +29,109 @@ using script_runtime::native::stringValue;
 using script_runtime::native::uint32Value;
 using Bridge = InputActionsLuaBridgeContext;
 
+// One (Lua name, enum value) row. The parse helpers and the binding
+// serializer share the control table, so the Lua-facing names cannot drift
+// apart between "bind_action" and "binding_at".
+template <typename Enum>
+struct NamedValue
+{
+    std::string_view name;
+    Enum             value;
+};
+
+template <typename Enum, std::size_t Size>
+bool parseNamed(const NamedValue<Enum> (&table)[Size], std::string_view value, Enum &out)
+{
+    for (const NamedValue<Enum> &row : table)
+    {
+        if (row.name == value)
+        {
+            out = row.value;
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr NamedValue<InputActionType> actionTypes[] = {
+    {"button", InputActionType::Button},
+    {"axis1d", InputActionType::Axis1D},
+    {"axis2d", InputActionType::Axis2D},
+};
+
+constexpr NamedValue<InputActionCombineMode> combineModes[] = {
+    {"sum", InputActionCombineMode::Sum},
+    {"maximum", InputActionCombineMode::MaximumMagnitude},
+    {"last", InputActionCombineMode::LastNonZero},
+};
+
+constexpr NamedValue<InputControlKind> controlKinds[] = {
+    {"key", InputControlKind::Key},
+    {"mouse_button", InputControlKind::MouseButton},
+    {"gamepad_button", InputControlKind::GamepadButton},
+    {"gamepad_axis", InputControlKind::GamepadAxis},
+    {"mouse_delta_x", InputControlKind::MouseDeltaX},
+    {"mouse_delta_y", InputControlKind::MouseDeltaY},
+    {"mouse_wheel_x", InputControlKind::MouseWheelX},
+    {"mouse_wheel_y", InputControlKind::MouseWheelY},
+    {"touch_contact", InputControlKind::TouchContact},
+    {"touch_position_x", InputControlKind::TouchPositionX},
+    {"touch_position_y", InputControlKind::TouchPositionY},
+    {"touch_delta_x", InputControlKind::TouchDeltaX},
+    {"touch_delta_y", InputControlKind::TouchDeltaY},
+    {"touch_pressure", InputControlKind::TouchPressure},
+    {"mouse_position_x", InputControlKind::MousePositionX},
+    {"mouse_position_y", InputControlKind::MousePositionY},
+};
+
+constexpr NamedValue<InputEventKind> eventKinds[] = {
+    {"key", InputEventKind::Key},
+    {"mouse_button", InputEventKind::MouseButton},
+    {"gamepad_button", InputEventKind::GamepadButton},
+    {"gamepad_axis", InputEventKind::GamepadAxis},
+    {"mouse_delta", InputEventKind::MouseDelta},
+    {"mouse_wheel", InputEventKind::MouseWheel},
+    {"focus_lost", InputEventKind::FocusLost},
+    {"touch_began", InputEventKind::TouchBegan},
+    {"touch_moved", InputEventKind::TouchMoved},
+    {"touch_ended", InputEventKind::TouchEnded},
+    {"touch_cancelled", InputEventKind::TouchCancelled},
+    {"mouse_position", InputEventKind::MousePosition},
+};
+
 bool parseActionType(std::string_view value, InputActionType &out)
 {
-    if (value == "button") out = InputActionType::Button;
-    else if (value == "axis1d") out = InputActionType::Axis1D;
-    else if (value == "axis2d") out = InputActionType::Axis2D;
-    else return false;
-    return true;
+    return parseNamed(actionTypes, value, out);
 }
 
 bool parseCombineMode(std::string_view value, InputActionCombineMode &out)
 {
-    if (value == "sum") out = InputActionCombineMode::Sum;
-    else if (value == "maximum") out = InputActionCombineMode::MaximumMagnitude;
-    else if (value == "last") out = InputActionCombineMode::LastNonZero;
-    else return false;
-    return true;
+    return parseNamed(combineModes, value, out);
 }
 
 bool parseControl(std::string_view value, InputControlKind &out)
 {
-    if (value == "key") out = InputControlKind::Key;
-    else if (value == "mouse_button") out = InputControlKind::MouseButton;
-    else if (value == "gamepad_button") out = InputControlKind::GamepadButton;
-    else if (value == "gamepad_axis") out = InputControlKind::GamepadAxis;
-    else if (value == "mouse_delta_x") out = InputControlKind::MouseDeltaX;
-    else if (value == "mouse_delta_y") out = InputControlKind::MouseDeltaY;
-    else if (value == "mouse_wheel_x") out = InputControlKind::MouseWheelX;
-    else if (value == "mouse_wheel_y") out = InputControlKind::MouseWheelY;
-    else if (value == "touch_contact") out = InputControlKind::TouchContact;
-    else if (value == "touch_position_x") out = InputControlKind::TouchPositionX;
-    else if (value == "touch_position_y") out = InputControlKind::TouchPositionY;
-    else if (value == "touch_delta_x") out = InputControlKind::TouchDeltaX;
-    else if (value == "touch_delta_y") out = InputControlKind::TouchDeltaY;
-    else if (value == "touch_pressure") out = InputControlKind::TouchPressure;
-    else if (value == "mouse_position_x") out = InputControlKind::MousePositionX;
-    else if (value == "mouse_position_y") out = InputControlKind::MousePositionY;
-    else return false;
-    return true;
+    return parseNamed(controlKinds, value, out);
 }
 
 bool parseEventKind(std::string_view value, InputEventKind &out)
 {
-    if (value == "key") out = InputEventKind::Key;
-    else if (value == "mouse_button") out = InputEventKind::MouseButton;
-    else if (value == "gamepad_button") out = InputEventKind::GamepadButton;
-    else if (value == "gamepad_axis") out = InputEventKind::GamepadAxis;
-    else if (value == "mouse_delta") out = InputEventKind::MouseDelta;
-    else if (value == "mouse_wheel") out = InputEventKind::MouseWheel;
-    else if (value == "focus_lost") out = InputEventKind::FocusLost;
-    else if (value == "touch_began") out = InputEventKind::TouchBegan;
-    else if (value == "touch_moved") out = InputEventKind::TouchMoved;
-    else if (value == "touch_ended") out = InputEventKind::TouchEnded;
-    else if (value == "touch_cancelled") out = InputEventKind::TouchCancelled;
-    else if (value == "mouse_position") out = InputEventKind::MousePosition;
-    else return false;
-    return true;
+    return parseNamed(eventKinds, value, out);
+}
+
+// Reverse lookup for binding_at: the Lua-facing name of a control kind, empty
+// when the kind has no row (unreachable for values bindAction accepted, kept
+// as a bounds guard).
+std::string_view controlName(InputControlKind control)
+{
+    for (const NamedValue<InputControlKind> &row : controlKinds)
+    {
+        if (row.value == control)
+        {
+            return row.name;
+        }
+    }
+    return {};
 }
 
 bool createContext(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
@@ -301,18 +349,13 @@ bool bindingAt(void *userData, const ScriptValue *args, std::uint32_t count, Scr
             bridge.inputActions->self, context, action, bindings.data(), bindingCount, &required)
         || index >= required)
         return false;
-    static constexpr const char *controlNames[] = {
-        "key", "mouse_button", "gamepad_button", "gamepad_axis", "mouse_delta_x", "mouse_delta_y",
-        "mouse_wheel_x", "mouse_wheel_y", "touch_contact", "touch_position_x", "touch_position_y",
-        "touch_delta_x", "touch_delta_y", "touch_pressure", "mouse_position_x", "mouse_position_y"};
-    const InputBinding &binding = bindings[index];
-    const std::uint32_t control = static_cast<std::uint32_t>(binding.control);
-    if (control >= sizeof(controlNames) / sizeof(controlNames[0]))
+    const std::string_view control = controlName(bindings[index].control);
+    if (control.empty())
         return false;
-    const char *controlName = controlNames[control];
+    const InputBinding &binding = bindings[index];
     results[0].type = ScriptValueType::String;
-    results[0].stringData = controlName;
-    results[0].stringSize = static_cast<std::uint32_t>(std::char_traits<char>::length(controlName));
+    results[0].stringData = control.data();
+    results[0].stringSize = static_cast<std::uint32_t>(control.size());
     resultNumber(results, 1, binding.device);
     resultNumber(results, 2, binding.code);
     resultNumber(results, 3, binding.component);
@@ -402,13 +445,8 @@ bool resetDevice(void *userData, const ScriptValue *args, std::uint32_t count, S
     return true;
 }
 
-struct Binding
-{
-    const char *name;
-    ScriptNativeFunction function;
-};
 
-constexpr Binding bindings[] = {
+constexpr script_runtime::bridge::NamedFunction bindings[] = {
     {"input_actions.create_context", createContext},
     {"input_actions.destroy_context", destroyContext},
     {"input_actions.set_context_enabled", setContextEnabled},
@@ -429,15 +467,19 @@ constexpr Binding bindings[] = {
 bool initializeInputActionsLuaRuntime(void *userData, ScriptRuntimeHandle runtime) noexcept
 {
     auto *context = static_cast<InputActionsLuaBridgeContext *>(userData);
-    if (context == nullptr || context->scriptRuntime == nullptr || context->inputActions == nullptr)
+    if (context == nullptr)
+        return false;
+    // The module's stop() nulls scriptRuntime/inputActions under apiMutex;
+    // read them under the same mutex so a concurrent stop cannot race this
+    // initializer (script_runtime invokes initializers outside its own locks,
+    // so this is the only serialization point).
+    std::lock_guard lock(context->apiMutex);
+    if (context->scriptRuntime == nullptr || context->inputActions == nullptr)
         return false;
     try
     {
-        for (const Binding &binding : bindings)
-            if (!context->scriptRuntime->registerNativeFunction(
-                    context->scriptRuntime->self, runtime, binding.name, binding.function, context))
-                return false;
-        return true;
+        return script_runtime::bridge::registerNamedFunctions(
+            *context->scriptRuntime, runtime, bindings, context);
     }
     catch (...)
     {

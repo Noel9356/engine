@@ -37,6 +37,28 @@ namespace
 
 namespace math = engine::physics_rigid::math;
 
+// Current-speed ceiling accepted from descriptions and setCurrentVelocity
+// (meters per second): the drag law squares the current-relative speed, so
+// the bound keeps every drag magnitude finite through the rigid module's
+// force entry points. Far beyond any ocean current.
+inline constexpr double kMaximumCurrentSpeed = 1000.0;
+
+// Wave-amplitude and ripple-strength ceiling accepted from descriptions and
+// addRipple: the surface height sums these contributions and the normal
+// differentiates the sampled heights, so the bound keeps every displacement
+// and every surface normal finite.
+inline constexpr double kMaximumWaveAmplitude = 1.0e6;
+
+// Slope-factor ceiling for the Gerstner set: the per-wave factors sum to at
+// most this multiple of the wave count, strictly below the fold at 1.0 where
+// crests self-intersect and the inverse iteration stops contracting.
+inline constexpr double kMaximumSlopeFactorSum = 0.98;
+
+double length3(const double vector[3])
+{
+    return std::sqrt(vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]);
+}
+
 class WaterModule final : public ModuleInterface
 {
 public:
@@ -226,13 +248,18 @@ private:
             if (!std::isfinite(candidate.directionX) || !std::isfinite(candidate.directionZ)
                 || !std::isfinite(candidate.wavelength) || candidate.wavelength <= 1.0e-4
                 || !std::isfinite(candidate.amplitude) || candidate.amplitude < 0.0
-                || candidate.amplitude > 1.0e6 || !std::isfinite(candidate.steepness))
+                || candidate.amplitude > kMaximumWaveAmplitude || !std::isfinite(candidate.steepness))
             {
                 return false;
             }
         }
+        // The current magnitude is bounded like the wave amplitudes: the
+        // drag law squares the current-relative speed, and a finite but
+        // extreme current would overflow that square into a non-finite
+        // force the rigid module rejects on every pass - drag would
+        // silently vanish while buoyancy kept applying.
         return std::isfinite(description.current[0]) && std::isfinite(description.current[1])
-               && std::isfinite(description.current[2]);
+               && std::isfinite(description.current[2]) && length3(description.current) <= kMaximumCurrentSpeed;
     }
 
     void prepareWaves(OceanRecord &ocean)
@@ -244,8 +271,19 @@ private:
         // waveCount per wave and the sum over the set stays <= 1 (no looping
         // crests). The per-wave horizontal displacement amplitude is
         // Q_i * amplitude_i = steepness / (k_i * waveCount); zero-amplitude
-        // components contribute no displacement at all.
+        // components contribute no displacement at all. The slope-factor
+        // sum is capped strictly BELOW one: at exactly one the Gerstner map
+        // folds at the crests and the inverse iteration loses its
+        // contraction guarantee, so the sum is scaled onto the safe side of
+        // the fold whenever the per-wave steepness values would reach it.
         const double waveCount = static_cast<double>(ocean.description.waveCount);
+        double       steepnessSum = 0.0;
+        for (std::uint32_t wave = 0; wave < ocean.description.waveCount; ++wave)
+        {
+            steepnessSum += std::clamp(ocean.description.waves[wave].steepness, 0.0, 1.0);
+        }
+        const double steepnessScale
+            = steepnessSum > kMaximumSlopeFactorSum * waveCount ? kMaximumSlopeFactorSum * waveCount / steepnessSum : 1.0;
         for (std::uint32_t wave = 0; wave < ocean.description.waveCount; ++wave)
         {
             const WaveDescription &candidate = ocean.description.waves[wave];
@@ -262,7 +300,7 @@ private:
             }
             prepared.waveNumber = 2.0 * math::kPi / candidate.wavelength;
             prepared.amplitude  = candidate.amplitude;
-            const double steepness = std::clamp(candidate.steepness, 0.0, 1.0);
+            const double steepness = std::clamp(candidate.steepness, 0.0, 1.0) * steepnessScale;
             prepared.horizontalAmplitude = steepness > 0.0 && candidate.amplitude > 0.0
                                                ? steepness / (prepared.waveNumber * waveCount)
                                                : 0.0;
@@ -361,8 +399,11 @@ private:
 
     double bodyMassOf(const engine::physics_rigid::BodyDescription &description) const
     {
-        return description.density > 0.0 ? description.density * engine::util::colliderVolume(description.shape)
-                                         : description.mass;
+        // The shared collider-mass vocabulary (dynamic bodies only, density
+        // over explicit mass, zero otherwise) so the buoyancy pass scales
+        // forces exactly like the rigid world and every other force-applier
+        // module does.
+        return engine::util::colliderMass(description);
     }
 
     // ---- capability implementations ---------------------------------------
@@ -523,7 +564,13 @@ private:
     bool addRippleImpl(OceanHandle handle, const double center[3], double strength)
     {
         OceanRecord *ocean = findOcean(handle);
-        if (ocean == nullptr || center == nullptr || !std::isfinite(strength) || strength == 0.0)
+        // The strength is bounded like the wave amplitudes: the envelope
+        // keeps each ring's height contribution within +-strength, and the
+        // surface normal differentiates the sampled heights, so a finite
+        // but extreme strength would overflow the slope into a non-finite
+        // normal written straight to the query's output.
+        if (ocean == nullptr || center == nullptr || !std::isfinite(strength) || strength == 0.0
+            || std::abs(strength) > kMaximumWaveAmplitude)
         {
             return false;
         }
@@ -751,6 +798,18 @@ private:
             setError(error, WaterError::InvalidHandle);
             return false;
         }
+        // Buoyancy registration is a dynamic-body surface (the documented
+        // contract): the pass applies forces through the rigid module,
+        // which rejects them for static and kinematic bodies anyway, so a
+        // non-dynamic registration would only consume a slot and pay the
+        // per-pass sampling for a body that can never respond.
+        engine::physics_rigid::BodyDescription bodyDescription;
+        if (!rigid_->copyBodyDescription(rigid_->self, ocean->world, body, &bodyDescription)
+            || bodyDescription.kind != engine::physics_rigid::BodyKind::Dynamic)
+        {
+            setError(error, WaterError::InvalidDescription);
+            return false;
+        }
         if (ocean->registeredBodies.size() >= settings_.maximumRegisteredBodies)
         {
             setError(error, WaterError::CapacityExceeded);
@@ -974,11 +1033,14 @@ private:
                 rigid_->applyForceAtPoint(rigid_->self, ocean->world, body, dragForce, centroidPoint);
             }
 
-            // Angular damping torque proportional to the submerged fraction.
+            // Angular damping torque proportional to the submerged fraction,
+            // scaled by the pass interval like the buoyancy and drag forces
+            // so the impulse per wall time matches the full-rate schedule.
             const double angularSpeed = math::length(state.angularVelocity);
             if (angularSpeed > 1.0e-6 && settings_.angularDragCoefficient > 0.0)
             {
-                const double torqueMagnitude = settings_.angularDragCoefficient * fraction * mass * angularSpeed * 0.01;
+                const double torqueMagnitude
+                    = settings_.angularDragCoefficient * fraction * mass * angularSpeed * 0.01 * forceScale;
                 const math::Vec3 torque      = state.angularVelocity * (-torqueMagnitude / angularSpeed);
                 const double torqueVector[3] = {torque.x, torque.y, torque.z};
                 rigid_->applyTorque(rigid_->self, ocean->world, body, torqueVector);
@@ -1027,7 +1089,12 @@ private:
     {
         OceanRecord *ocean = findOcean(handle);
         if (ocean == nullptr || current == nullptr || !std::isfinite(current[0]) || !std::isfinite(current[1])
-            || !std::isfinite(current[2]))
+            || !std::isfinite(current[2])
+            // The same magnitude bound the description enforces: the drag
+            // law squares the current-relative speed, and an extreme finite
+            // current would overflow that square into a force the rigid
+            // module rejects (drag silently vanishing).
+            || length3(current) > kMaximumCurrentSpeed)
         {
             return false;
         }

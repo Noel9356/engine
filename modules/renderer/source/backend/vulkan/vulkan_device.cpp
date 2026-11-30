@@ -210,8 +210,8 @@ void VulkanDeviceContext::destroy()
 // memory budget (when present, enables VMA budget tracking), conservative
 // rasterization (when present). Returns null with *error on any failure.
 std::unique_ptr<VulkanDeviceContext> VulkanDeviceContext::create(window::WindowHandle surface, bool validation,
-    DevicePreference preference, std::uint32_t maxPendingUploads, window::VulkanSurfaceCapability *vulkanSurface,
-    RenderError *error)
+    DevicePreference preference, std::uint32_t maxPendingUploads, std::uint64_t stagingBlockBytes,
+    std::uint64_t stagingPoolBytes, window::VulkanSurfaceCapability *vulkanSurface, RenderError *error)
 {
     auto context                    = std::unique_ptr<VulkanDeviceContext>(new VulkanDeviceContext());
     context->maximumPendingUploads_ = std::clamp(maxPendingUploads, 1u, 4096u);
@@ -698,10 +698,12 @@ std::unique_ptr<VulkanDeviceContext> VulkanDeviceContext::create(window::WindowH
         // Re-create the staging pool with the device's non-coherent atom
         // size as the span alignment (no uploads have happened yet, so no
         // state is lost). Span offsets and flush ranges aligned to it keep
-        // vmaFlushAllocation ranges valid on non-coherent host memory.
+        // vmaFlushAllocation ranges valid on non-coherent host memory. The
+        // block/pool ceilings come from the [renderer] staging_block_mb /
+        // staging_pool_mb keys (clamped at the reader).
         context->stagingPool_ = StagingPool(context->nonCoherentAtomSize_,
-            kMaxPooledStagingBlockBytes,
-            kMaxPooledStagingBytes);
+            stagingBlockBytes,
+            stagingPoolBytes);
 
         // DeviceProfile snapshot for capability consumers (limits, features,
         // extension availability, device-local heap total).

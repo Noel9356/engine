@@ -178,7 +178,7 @@ bool VulkanSwapchain::createObjects(VkRenderPass renderPass, std::uint32_t viewp
     transferSourceSupported_ = (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u;
     extent_ = resolvedExtent;
 
-    std::uint32_t imageCount = capabilities.minImageCount + 1; // one extra image for low-latency presentation
+    std::uint32_t imageCount = capabilities.minImageCount + extraImages_; // extra images for low-latency presentation
     if (capabilities.maxImageCount > 0 && imageCount > capabilities.maxImageCount)
     {
         imageCount = capabilities.maxImageCount;
@@ -639,20 +639,18 @@ bool VulkanSwapchain::extentWouldChange(std::uint32_t viewportWidth, std::uint32
     return resolved.width != extent_.width || resolved.height != extent_.height;
 }
 
-namespace
-{
 // Upper bound on how long vkAcquireNextImageKHR may block waiting for a free
 // swapchain image. A finite timeout keeps a stalled presentation engine (a
 // minimized or fully occluded window on some compositors) from freezing the
 // frame loop: the caller treats VK_TIMEOUT as "skip this frame", so window
 // events keep being pumped and the OS never flags the window as unresponsive.
-constexpr std::uint64_t acquireTimeoutNanoseconds = 250ULL * 1000ULL * 1000ULL;
-} // namespace
-
+// The bound itself is the acquireTimeoutNanoseconds_ member, configured
+// through setAcquireTimeoutMilliseconds from the [renderer]
+// acquire_timeout_milliseconds key.
 VkResult VulkanSwapchain::acquire(VkSemaphore imageAvailable, std::uint32_t *outImageIndex)
 {
     return vkAcquireNextImageKHR(
-        device_.device(), swapchain_, acquireTimeoutNanoseconds, imageAvailable, VK_NULL_HANDLE, outImageIndex);
+        device_.device(), swapchain_, acquireTimeoutNanoseconds_, imageAvailable, VK_NULL_HANDLE, outImageIndex);
 }
 
 // Present is serialized on the queue mutex like every other queue op;

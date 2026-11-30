@@ -59,7 +59,7 @@ using sandbox::RuntimeInitializerRecord;
 using sandbox::setError;
 
 #if defined(ENGINE_SCRIPT_RUNTIME_BACKEND_LUA)
-using sandbox::classifyError;
+using sandbox::finishProtectedCall;
 using sandbox::instructionHook;
 using sandbox::invokeNativeFunction;
 using sandbox::luaAllocator;
@@ -435,12 +435,17 @@ private:
         setGlobalStringImpl(runtime, "engine_plugin_id", description.pluginId.c_str());
         setGlobalStringImpl(runtime, "engine_plugin_version", description.version.c_str());
         setGlobalStringImpl(runtime, "engine_plugin_path", description.scriptPath.string().c_str());
+        // The boolean return of executeFileImpl only reports usage problems;
+        // the ScriptError out-parameter reports compilation and runtime
+        // failures (see the capability's error convention), so both are
+        // checked before the plugin counts as hosted.
         if (!executeFileImpl(runtime,
                 description.scriptPath.string().c_str(),
                 &error,
                 errorBuffer.data(),
                 static_cast<std::uint32_t>(errorBuffer.size()),
-                nullptr))
+                nullptr)
+            || error != ScriptError::None)
         {
             destroyRuntimeImpl(runtime);
             throw std::runtime_error("script plugin '" + description.pluginId + "' failed to run '"
@@ -495,27 +500,34 @@ private:
         if (initializer == nullptr)
             return invalidScriptRuntimeInitializer;
 
-        std::lock_guard initializerLock(initializersMutex_);
-        if (initializers_.size() >= maximumRuntimeInitializers_ || nextInitializer_ == invalidScriptRuntimeInitializer
-            || nextInitializer_ == std::numeric_limits<ScriptRuntimeInitializerHandle>::max())
-            return invalidScriptRuntimeInitializer;
-
-        const ScriptRuntimeInitializerHandle handle = nextInitializer_++;
-        try
+        // Reserve the handle and the list slot under the mutex, then release
+        // it before invoking any callback: initializers may register further
+        // initializers or create runtimes of their own, and both lock this
+        // mutex again on the same thread (createRuntimeImpl documents the same
+        // discipline). Holding the lock across the callback would deadlock the
+        // initializers that the contract allows.
+        ScriptRuntimeInitializerHandle handle = invalidScriptRuntimeInitializer;
         {
-            initializers_.push_back(RuntimeInitializerRecord{handle, initializer, userData});
-        }
-        catch (...)
-        {
-            return invalidScriptRuntimeInitializer;
+            std::lock_guard initializerLock(initializersMutex_);
+            if (initializers_.size() >= maximumRuntimeInitializers_
+                || nextInitializer_ == invalidScriptRuntimeInitializer
+                || nextInitializer_ == std::numeric_limits<ScriptRuntimeInitializerHandle>::max())
+                return invalidScriptRuntimeInitializer;
+            handle = nextInitializer_++;
+            try
+            {
+                initializers_.push_back(RuntimeInitializerRecord{handle, initializer, userData});
+            }
+            catch (...)
+            {
+                return invalidScriptRuntimeInitializer;
+            }
         }
 
-        // Apply newly registered bridges to existing runtimes as well. The
-        // initializer mutex serializes this with createRuntimeImpl so a
-        // runtime cannot miss an initializer or receive it twice. A runtime
-        // that has been destroyed between collecting the handle and invoking
-        // the initializer is skipped (findRuntime returns null inside the
-        // callback) rather than failing the whole registration.
+        // Apply the new bridge to existing runtimes as well. A runtime that
+        // has been destroyed between collecting the handle and invoking the
+        // initializer is skipped (findRuntime returns null inside the callback)
+        // rather than failing the whole registration.
         std::vector<ScriptRuntimeHandle> handles;
         try
         {
@@ -529,7 +541,7 @@ private:
         }
         catch (...)
         {
-            initializers_.pop_back();
+            rollbackInitializerRegistration(handle);
             return invalidScriptRuntimeInitializer;
         }
 
@@ -549,15 +561,31 @@ private:
                 // The runtime may have been destroyed concurrently; verify
                 // before rolling back so a transient target does not undo an
                 // otherwise valid registration.
-                std::lock_guard runtimeLock(runtimesMutex_);
-                if (runtimes_.find(runtime) != runtimes_.end())
+                bool runtimeAlive = false;
                 {
-                    initializers_.pop_back();
+                    std::lock_guard runtimeLock(runtimesMutex_);
+                    runtimeAlive = runtimes_.find(runtime) != runtimes_.end();
+                }
+                if (runtimeAlive)
+                {
+                    rollbackInitializerRegistration(handle);
                     return invalidScriptRuntimeInitializer;
                 }
             }
         }
         return handle;
+    }
+
+    // Removes one pending registration by handle (never by position: other
+    // threads may have appended their own records while the callbacks ran).
+    void rollbackInitializerRegistration(ScriptRuntimeInitializerHandle handle)
+    {
+        std::lock_guard initializerLock(initializersMutex_);
+        const auto found = std::find_if(initializers_.begin(),
+            initializers_.end(),
+            [handle](const RuntimeInitializerRecord &record) { return record.handle == handle; });
+        if (found != initializers_.end())
+            initializers_.erase(found);
     }
 
     bool unregisterRuntimeInitializerImpl(ScriptRuntimeInitializerHandle handle)
@@ -720,13 +748,15 @@ private:
         if (source == nullptr)
         {
             setError(error, ScriptError::InvalidArgument);
-            return copyText("source is null", errorText, errorCapacity, errorRequired);
+            copyText("source is null", errorText, errorCapacity, errorRequired);
+            return false;
         }
         auto runtime = findRuntime(handle);
         if (!runtime)
         {
             setError(error, ScriptError::InvalidHandle);
-            return copyText("invalid script runtime", errorText, errorCapacity, errorRequired);
+            copyText("invalid script runtime", errorText, errorCapacity, errorRequired);
+            return false;
         }
         std::lock_guard   lock(runtime->mutex);
         const std::size_t maximumBytes = static_cast<std::size_t>(runtime->description.maximumScriptBytes);
@@ -734,45 +764,27 @@ private:
         if (terminator == nullptr)
         {
             setError(error, ScriptError::CapacityExceeded);
-            return copyText("script exceeds configured size limit", errorText, errorCapacity, errorRequired);
+            copyText("script exceeds configured size limit", errorText, errorCapacity, errorRequired);
+            return false;
         }
         const std::size_t     length                = static_cast<std::size_t>(terminator - source);
         constexpr std::size_t maximumChunkNameBytes = 16384;
         if (chunkName != nullptr && std::memchr(chunkName, '\0', maximumChunkNameBytes + 1u) == nullptr)
         {
             setError(error, ScriptError::InvalidArgument);
-            return copyText("chunk name exceeds configured size limit", errorText, errorCapacity, errorRequired);
+            copyText("chunk name exceeds configured size limit", errorText, errorCapacity, errorRequired);
+            return false;
         }
         lua_State *state = runtime->state;
         resetLastError(*runtime);
         setExecutionBudget(*runtime);
         const int loaded = luaL_loadbufferx(state, source, length, chunkName != nullptr ? chunkName : "=(engine)", "t");
         if (loaded != LUA_OK)
-        {
-            const std::string_view message = stackError(state);
-            const ScriptError      code    = classifyError(*runtime, ScriptError::CompilationFailed);
-            setError(error, code);
-            lua_sethook(state, nullptr, 0, 0);
-            const bool copied = copyText(message, errorText, errorCapacity, errorRequired);
-            lua_pop(state, 1);
-            return copied;
-        }
+            return finishProtectedCall(
+                *runtime, loaded, ScriptError::CompilationFailed, error, errorText, errorCapacity, errorRequired);
         const int executed = lua_pcall(state, 0, 0, 0);
-        lua_sethook(state, nullptr, 0, 0);
-        if (executed != LUA_OK)
-        {
-            const std::string_view message = stackError(state);
-            const ScriptError      code    = classifyError(*runtime, ScriptError::RuntimeFailed);
-            setError(error, code);
-            const bool copied = copyText(message, errorText, errorCapacity, errorRequired);
-            lua_pop(state, 1);
-            return copied;
-        }
-        if (errorRequired != nullptr)
-            *errorRequired = 1;
-        if (errorText != nullptr && errorCapacity != 0)
-            errorText[0] = '\0';
-        return true;
+        return finishProtectedCall(
+            *runtime, executed, ScriptError::RuntimeFailed, error, errorText, errorCapacity, errorRequired);
     }
 
     bool executeFileImpl(ScriptRuntimeHandle handle, const char *filePath, ScriptError *error, char *errorText,
@@ -783,39 +795,45 @@ private:
         if (filePath == nullptr)
         {
             setError(error, ScriptError::InvalidArgument);
-            return copyText("file path is empty", errorText, errorCapacity, errorRequired);
+            copyText("file path is empty", errorText, errorCapacity, errorRequired);
+            return false;
         }
         const auto *pathTerminator = static_cast<const char *>(std::memchr(filePath, '\0', maximumPathBytes + 1u));
         if (pathTerminator == nullptr || pathTerminator == filePath)
         {
             setError(error, ScriptError::InvalidArgument);
-            return copyText("file path is empty or too long", errorText, errorCapacity, errorRequired);
+            copyText("file path is empty or too long", errorText, errorCapacity, errorRequired);
+            return false;
         }
         auto runtime = findRuntime(handle);
         if (!runtime)
         {
             setError(error, ScriptError::InvalidHandle);
-            return copyText("invalid script runtime", errorText, errorCapacity, errorRequired);
+            copyText("invalid script runtime", errorText, errorCapacity, errorRequired);
+            return false;
         }
         std::error_code filesystemError;
         const auto      fileSize = std::filesystem::file_size(filePath, filesystemError);
         if (filesystemError)
         {
             setError(error, ScriptError::IoFailed);
-            return copyText("unable to read script file size", errorText, errorCapacity, errorRequired);
+            copyText("unable to read script file size", errorText, errorCapacity, errorRequired);
+            return false;
         }
         if (fileSize > runtime->description.maximumScriptBytes
             || fileSize > static_cast<std::uintmax_t>(std::numeric_limits<std::size_t>::max())
             || fileSize > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()))
         {
             setError(error, ScriptError::CapacityExceeded);
-            return copyText("script exceeds configured size limit", errorText, errorCapacity, errorRequired);
+            copyText("script exceeds configured size limit", errorText, errorCapacity, errorRequired);
+            return false;
         }
         std::ifstream stream(std::filesystem::path(filePath), std::ios::binary);
         if (!stream)
         {
             setError(error, ScriptError::IoFailed);
-            return copyText("unable to open script file", errorText, errorCapacity, errorRequired);
+            copyText("unable to open script file", errorText, errorCapacity, errorRequired);
+            return false;
         }
         std::string source(static_cast<std::size_t>(fileSize), '\0');
         if (!source.empty())
@@ -824,24 +842,28 @@ private:
             if (stream.gcount() != static_cast<std::streamsize>(source.size()))
             {
                 setError(error, ScriptError::IoFailed);
-                return copyText("unable to read complete script file", errorText, errorCapacity, errorRequired);
+                copyText("unable to read complete script file", errorText, errorCapacity, errorRequired);
+                return false;
             }
         }
         char trailingByte = 0;
         if (stream.get(trailingByte))
         {
             setError(error, ScriptError::IoFailed);
-            return copyText("script file changed while being read", errorText, errorCapacity, errorRequired);
+            copyText("script file changed while being read", errorText, errorCapacity, errorRequired);
+            return false;
         }
         if (!stream.eof())
         {
             setError(error, ScriptError::IoFailed);
-            return copyText("unable to finish reading script file", errorText, errorCapacity, errorRequired);
+            copyText("unable to finish reading script file", errorText, errorCapacity, errorRequired);
+            return false;
         }
         if (source.find('\0') != std::string::npos)
         {
             setError(error, ScriptError::CompilationFailed);
-            return copyText("script file contains a null byte", errorText, errorCapacity, errorRequired);
+            copyText("script file contains a null byte", errorText, errorCapacity, errorRequired);
+            return false;
         }
         // Lua prefixes every error message with the chunk name, so passing
         // the host path here would leak the installation layout (absolute
@@ -866,45 +888,36 @@ private:
         if (functionName == nullptr || functionName[0] == '\0')
         {
             setError(error, ScriptError::InvalidArgument);
-            return copyText("function name is empty", errorText, errorCapacity, errorRequired);
+            copyText("function name is empty", errorText, errorCapacity, errorRequired);
+            return false;
         }
         auto runtime = findRuntime(handle);
         if (!runtime)
         {
             setError(error, ScriptError::InvalidHandle);
-            return copyText("invalid script runtime", errorText, errorCapacity, errorRequired);
+            copyText("invalid script runtime", errorText, errorCapacity, errorRequired);
+            return false;
         }
         std::lock_guard lock(runtime->mutex);
         lua_State      *state = runtime->state;
         if (!pushGlobalPath(state, functionName))
         {
             setError(error, ScriptError::TypeMismatch);
-            return copyText("global value is not a function", errorText, errorCapacity, errorRequired);
+            copyText("global value is not a function", errorText, errorCapacity, errorRequired);
+            return false;
         }
         if (!lua_isfunction(state, -1))
         {
             lua_pop(state, 1);
             setError(error, ScriptError::TypeMismatch);
-            return copyText("global value is not a function", errorText, errorCapacity, errorRequired);
+            copyText("global value is not a function", errorText, errorCapacity, errorRequired);
+            return false;
         }
         resetLastError(*runtime);
         setExecutionBudget(*runtime);
         const int result = lua_pcall(state, 0, 0, 0);
-        lua_sethook(state, nullptr, 0, 0);
-        if (result != LUA_OK)
-        {
-            const std::string_view message = stackError(state);
-            const ScriptError      code    = classifyError(*runtime, ScriptError::RuntimeFailed);
-            setError(error, code);
-            const bool copied = copyText(message, errorText, errorCapacity, errorRequired);
-            lua_pop(state, 1);
-            return copied;
-        }
-        if (errorRequired != nullptr)
-            *errorRequired = 1;
-        if (errorText != nullptr && errorCapacity != 0)
-            errorText[0] = '\0';
-        return true;
+        return finishProtectedCall(
+            *runtime, result, ScriptError::RuntimeFailed, error, errorText, errorCapacity, errorRequired);
     }
 
     bool registerNativeFunctionImpl(

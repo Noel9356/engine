@@ -122,6 +122,24 @@ public:
         return sampleCount_;
     }
 
+    // Swapchain images requested beyond the surface's minimum
+    // (renderer.swapchain_extra_images, 0..2; the surface's maxImageCount
+    // clamps the result at every (re)creation). Called before the first
+    // createObjects.
+    void setExtraImages(std::uint32_t extraImages) noexcept
+    {
+        extraImages_ = extraImages;
+    }
+
+    // Bounded vkAcquireNextImageKHR wait (renderer.acquire_timeout_milliseconds).
+    // A timeout skips the frame (the presentation engine holds no free image,
+    // typically a minimized or fully occluded window) instead of blocking the
+    // main loop. Called before the first acquire.
+    void setAcquireTimeoutMilliseconds(std::uint32_t milliseconds) noexcept
+    {
+        acquireTimeoutNanoseconds_ = static_cast<std::uint64_t>(milliseconds) * 1000000ull;
+    }
+
     // With MSAA, colorView() is the slot's multisample attachment and
     // resolveView() the per-image resolve target; without MSAA the color
     // target is views_[imageIndex] for any slot.
@@ -227,6 +245,13 @@ private:
     // configuration rather than left to driver defaults.
     SwapchainPresentMode       presentMode_       = SwapchainPresentMode::Auto;
     VkPresentModeKHR           chosenPresentMode_ = VK_PRESENT_MODE_FIFO_KHR;
+
+    // Swapchain images requested beyond the surface's minimum
+    // (renderer.swapchain_extra_images).
+    std::uint32_t              extraImages_ = 1;
+    // Bounded vkAcquireNextImageKHR wait (renderer.
+    // acquire_timeout_milliseconds); a timeout skips the frame.
+    std::uint64_t              acquireTimeoutNanoseconds_ = 250ull * 1000000ull;
 
     VkFormat                   colorFormat_  = VK_FORMAT_UNDEFINED;
     VkColorSpaceKHR            colorSpace_   = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;

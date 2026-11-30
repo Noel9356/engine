@@ -29,12 +29,6 @@ constexpr std::uint32_t kGroundBisectSteps = 24;
 // comparisons do not flap on floating-point noise.
 constexpr double kGroundTouchMeters = 0.02;
 
-// Slack added to every move/snap/landing probe window on top of the
-// configured step-up and snap distances: the same margin the ride and
-// candidate probes share, so a move accepted by one window is always visible
-// to the others (the three windows must agree or a move can straddle them).
-constexpr double kProbeSlackMeters = 1.0;
-
 // Deepest spacing between consecutive march samples of a ground probe: a
 // floor thinner than this cannot hide between two samples, so a fall or a
 // pop-out never steps over a ledge the character should land on. Probes
@@ -239,6 +233,28 @@ void SurfaceWalker::update(double deltaSeconds, const WalkIntent &intent)
 
 void SurfaceWalker::step(double deltaSeconds, const WalkIntent &intent)
 {
+    // Deep-burial recovery: a teleport into a mountain (or terrain that rose
+    // past every probe window) leaves the feet inside rock deeper than the
+    // ordinary pop-out search reaches; the whole-band outward scan places
+    // them on the first surface above (see topSurfaceRadius). Without it the
+    // character keeps falling inside solid rock with no surface above the
+    // probe window ever found.
+    if (field_.densityAt(state_.positionMeters) > 0.0)
+    {
+        double popOutRadius = 0.0;
+        if (!groundRadiusWithin(state_.positionMeters, probeWindowMeters(), popOutRadius))
+        {
+            const double buriedRadius = std::max(1.0e-9, length(state_.positionMeters));
+            const Vec3   direction     = state_.positionMeters * (1.0 / buriedRadius);
+            const double surfaceRadius = topSurfaceRadius(direction);
+            state_.positionMeters = direction * surfaceRadius;
+            state_.groundRadius   = surfaceRadius;
+            state_.grounded       = true;
+            state_.swimming       = false;
+            verticalSpeed_        = 0.0;
+        }
+    }
+
     const Vec3  feet   = state_.positionMeters;
     const double radius = std::max(1.0e-9, length(feet));
     const Vec3  up     = feet * (1.0 / radius);
@@ -271,7 +287,7 @@ void SurfaceWalker::step(double deltaSeconds, const WalkIntent &intent)
     // fall distance while airborne.
     const double fallThisFrame = std::abs(verticalSpeed_) * deltaSeconds + 4.0 * kGroundTouchMeters;
     const double probeDepth
-        = std::max(params_.walkMaxStepUpMeters + params_.walkGroundSnapMeters + kProbeSlackMeters, fallThisFrame);
+        = std::max(probeWindowMeters(), fallThisFrame);
     double     groundRadius = state_.groundRadius;
     const bool haveGround   = groundRadiusWithin(feet, probeDepth, groundRadius);
 
@@ -356,7 +372,12 @@ void SurfaceWalker::step(double deltaSeconds, const WalkIntent &intent)
         // step within the step-up limit on a slope inside the grade limit);
         // a drop beyond the snap window is accepted as a walk off the edge
         // (the airborne branch below carries the fall); open sky below is
-        // accepted the same way.
+        // accepted the same way. The horizontal path is swept at the same
+        // spacing the ground probes march at: a wall narrower than the move
+        // distance cannot let the candidate land beyond it (the candidate
+        // probe alone would miss it), and a climbable step stays passable
+        // because its flank pops each interior sample out onto its top with
+        // the rise inside the step-up limit.
         const auto tryMove = [&](const Vec3 &delta)
         {
             const double attemptLength = length(delta);
@@ -364,9 +385,30 @@ void SurfaceWalker::step(double deltaSeconds, const WalkIntent &intent)
             {
                 return true;
             }
+            const double candidateProbe = probeWindowMeters();
+            const std::uint32_t sweepSteps = static_cast<std::uint32_t>(
+                std::ceil(attemptLength / kMaxMarchSpacingMeters));
+            for (std::uint32_t sweep = 1; sweep < sweepSteps; ++sweep)
+            {
+                const Vec3 sample = state_.positionMeters
+                    + delta * (static_cast<double>(sweep) / static_cast<double>(sweepSteps));
+                if (field_.densityAt(sample) <= 0.0)
+                {
+                    continue; // open air over ground: the candidate probe below covers it
+                }
+                double sampleGround = 0.0;
+                if (!groundRadiusWithin(sample, candidateProbe, sampleGround))
+                {
+                    return false; // inside rock past the window: a wall, not a step
+                }
+                const double rise = sampleGround - radius;
+                if (rise > params_.walkMaxStepUpMeters)
+                {
+                    return false; // the surface above this sample is too tall to climb
+                }
+            }
             const Vec3 candidate   = state_.positionMeters + delta;
             double     candidateGround = 0.0;
-            const double candidateProbe = params_.walkMaxStepUpMeters + params_.walkGroundSnapMeters + kProbeSlackMeters;
             if (!groundRadiusWithin(candidate, candidateProbe, candidateGround))
             {
                 if (field_.densityAt(candidate) > 0.0)
@@ -416,11 +458,6 @@ void SurfaceWalker::step(double deltaSeconds, const WalkIntent &intent)
     // ---- vertical integration ------------------------------------------------------
     if (state_.grounded)
     {
-        // The feet ride the ground probed THIS frame (groundRadius above),
-        // not a radius carried over from an earlier frame: after a blocked
-        // attempt or a slide the carried radius can sit above or below the
-        // real surface, and snapping to it would hold the character in the
-        // air or bury the feet while grounded stays true.
         if (intent.jump && params_.jumpSpeedMetersPerSecond > 0.0)
         {
             verticalSpeed_  = params_.jumpSpeedMetersPerSecond;
@@ -428,11 +465,22 @@ void SurfaceWalker::step(double deltaSeconds, const WalkIntent &intent)
         }
         else
         {
-            const double currentRadius = length(state_.positionMeters);
-            if (haveGround && std::abs(groundRadius - currentRadius) < params_.walkGroundSnapMeters + params_.walkMaxStepUpMeters + kProbeSlackMeters)
+            // The feet ride the ground probed THIS frame under the POST-move
+            // position: the pre-move probe (and any radius carried over from
+            // an earlier frame) describes the old column, and snapping to it
+            // would bury the feet on an ascent or hover them on a descent.
+            // The window matches the move acceptance, so a climb the move
+            // logic allowed always snaps and a drop beyond it falls.
+            double freshGround = 0.0;
+            const double snapWindow = probeWindowMeters();
+            if (groundRadiusWithin(state_.positionMeters, snapWindow, freshGround))
             {
-                state_.positionMeters = state_.positionMeters * (groundRadius / currentRadius);
-                state_.groundRadius   = groundRadius;
+                const double currentRadius = length(state_.positionMeters);
+                if (std::abs(freshGround - currentRadius) < snapWindow)
+                {
+                    state_.positionMeters = state_.positionMeters * (freshGround / currentRadius);
+                    state_.groundRadius   = freshGround;
+                }
             }
             verticalSpeed_ = 0.0;
         }
@@ -477,10 +525,14 @@ void SurfaceWalker::step(double deltaSeconds, const WalkIntent &intent)
     const Vec3 displacement = state_.positionMeters - feet;
     state_.up          = normalized(state_.positionMeters);
     state_.eyePosition = state_.positionMeters + state_.up * params_.eyeHeightMeters;
-    // Reported speed is the ACTUAL displacement over the step (blocked
-    // attempts and slide-offs report the ground truly covered, not the
-    // intended sprint speed).
-    state_.speed       = deltaSeconds > 0.0 ? length(displacement) / deltaSeconds : 0.0;
+    // Reported speed is the ACTUAL horizontal displacement over the step: the
+    // radial component is projected out so falls and climbs report zero
+    // walking speed (the swim branch reports the swim speed itself), while
+    // blocked attempts and slide-offs still report the ground truly covered.
+    const Vec3 radialDirection = state_.up;
+    const Vec3 horizontalDisplacement = displacement
+        - radialDirection * dot(displacement, radialDirection);
+    state_.speed       = deltaSeconds > 0.0 ? length(horizontalDisplacement) / deltaSeconds : 0.0;
 }
 
 } // namespace planet

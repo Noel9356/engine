@@ -59,7 +59,8 @@ struct FluidDescription
     double particleMass = 7.2; // kilograms
 
     // Rest density (kilograms per cubic meter) and gas stiffness k of the
-    // equation of state p = k * (density - restDensity).
+    // equation of state p = k * (density - restDensity), clamped at zero so
+    // compressed regions push apart and the fluid never pulls.
     double restDensity  = 1000.0;
     double gasStiffness = 8.0;
 

@@ -22,30 +22,27 @@ namespace backend
 
 void addMousePosition(UiModuleState &state, UiContextHandle handle, float x, float y)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     if (record == nullptr || !std::isfinite(x) || !std::isfinite(y))
         return;
-    makeCurrent(*record);
     ImGui::GetIO().AddMousePosEvent(x, y);
 }
 
 void addMouseButton(UiModuleState &state, UiContextHandle handle, std::uint32_t button, bool down)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     if (record == nullptr || button >= ImGuiMouseButton_COUNT)
         return;
-    makeCurrent(*record);
     ImGui::GetIO().AddMouseButtonEvent(static_cast<int>(button), down);
 }
 
 void addTouch(UiModuleState &state, UiContextHandle handle, std::uint32_t touchId, UiTouchPhase phase,
     float x, float y)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     if (record == nullptr || static_cast<std::uint32_t>(phase) > static_cast<std::uint32_t>(UiTouchPhase::Cancelled)
         || !std::isfinite(x) || !std::isfinite(y))
         return;
-    makeCurrent(*record);
     ImGuiIO &io = ImGui::GetIO();
     switch (phase)
     {
@@ -75,30 +72,45 @@ void addTouch(UiModuleState &state, UiContextHandle handle, std::uint32_t touchI
 
 void addMouseWheel(UiModuleState &state, UiContextHandle handle, float horizontal, float vertical)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     if (record == nullptr || !std::isfinite(horizontal) || !std::isfinite(vertical))
         return;
-    makeCurrent(*record);
     ImGui::GetIO().AddMouseWheelEvent(horizontal, vertical);
 }
 
 void addKey(UiModuleState &state, UiContextHandle handle, UiKey key, bool down)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     const ImGuiKey   mapped = nativeKey(key);
     if (record == nullptr || mapped == ImGuiKey_None)
         return;
-    makeCurrent(*record);
-    ImGui::GetIO().AddKeyEvent(mapped, down);
+    ImGuiIO &io = ImGui::GetIO();
+    io.AddKeyEvent(mapped, down);
+    // ImGui derives io.KeyCtrl/KeyShift/KeyAlt/KeySuper (and io.KeyMods) only
+    // from the ImGuiMod_* keys, never from the named Left/Right keys: every
+    // official backend submits the merged modifier alongside the named key.
+    // Without it, chord handling (Ctrl+A, Ctrl+Backspace, Ctrl+Tab window
+    // cycling, every Shortcut()) sees no modifier at all.
+    switch (mapped)
+    {
+    case ImGuiKey_LeftCtrl:
+    case ImGuiKey_RightCtrl: io.AddKeyEvent(ImGuiMod_Ctrl, down); break;
+    case ImGuiKey_LeftShift:
+    case ImGuiKey_RightShift: io.AddKeyEvent(ImGuiMod_Shift, down); break;
+    case ImGuiKey_LeftAlt:
+    case ImGuiKey_RightAlt: io.AddKeyEvent(ImGuiMod_Alt, down); break;
+    case ImGuiKey_LeftSuper:
+    case ImGuiKey_RightSuper: io.AddKeyEvent(ImGuiMod_Super, down); break;
+    default: break;
+    }
 }
 
 void addGamepadButton(UiModuleState &state, UiContextHandle handle, UiGamepadButton button, bool down)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     const ImGuiKey   mapped = nativeGamepadButton(button);
     if (record == nullptr || mapped == ImGuiKey_None)
         return;
-    makeCurrent(*record);
     ImGui::GetIO().AddKeyEvent(mapped, down);
 }
 
@@ -106,10 +118,9 @@ void addGamepadButton(UiModuleState &state, UiContextHandle handle, UiGamepadBut
 // the value is clamped to [-1, 1] and triggers only drive the positive key.
 void addGamepadAxis(UiModuleState &state, UiContextHandle handle, UiGamepadAxis axis, float value)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     if (record == nullptr || !std::isfinite(value))
         return;
-    makeCurrent(*record);
     ImGuiIO    &io       = ImGui::GetIO();
     const float amount   = std::clamp(value, -1.0f, 1.0f);
     const auto  sendAxis = [&io](ImGuiKey positive, ImGuiKey negative, float position)
@@ -144,20 +155,18 @@ void addGamepadAxis(UiModuleState &state, UiContextHandle handle, UiGamepadAxis 
 // are rejected.
 void addText(UiModuleState &state, UiContextHandle handle, std::uint32_t codepoint)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     if (record == nullptr || codepoint == 0 || codepoint > 0x10FFFFu
         || (codepoint >= 0xD800u && codepoint <= 0xDFFFu))
         return;
-    makeCurrent(*record);
     ImGui::GetIO().AddInputCharacter(codepoint);
 }
 
 void addFocus(UiModuleState &state, UiContextHandle handle, bool focused)
 {
-    UiContextRecord *record = findContext(state, handle);
+    UiContextRecord *record = resolveContext(state, handle);
     if (record == nullptr)
         return;
-    makeCurrent(*record);
     ImGuiIO &io = ImGui::GetIO();
     if (!focused && record->touchPointerActive)
     {

@@ -69,8 +69,20 @@ void main()
     // common case) the result is identical up to a scalar; the fragment
     // stage renormalizes so only direction matters. Zero regression risk —
     // identical output for uniform scale, correct output for non-uniform.
+    // A SINGULAR model matrix (a zero axis scale - a hide/billboard idiom)
+    // turns the inverse into Inf/NaN, which would shade NaN into the
+    // fragment stage's lighting chain; the headless rasterizer's per-vertex
+    // transform replaces such normals with the up vector (see the setup's
+    // modelNormalMatrix twin), so the vertex stage carries the same
+    // fallback and both backends shade a degenerate draw identically.
     const mat3 inverseTransposeModel = transpose(inverse(mat3(model)));
-    vNormal        = inverseTransposeModel * aNormal;
+    const vec3 transformedNormal     = inverseTransposeModel * aNormal;
+    // isnan/isinf spell the finiteness test: the Vulkan GLSL profile has no
+    // isfinite overload (SPIR-V carries OpIsNan/OpIsInf, not OpIsFinite).
+    vNormal        = !any(isnan(transformedNormal)) && !any(isinf(transformedNormal))
+            && dot(transformedNormal, transformedNormal) > 0.0
+        ? transformedNormal
+        : vec3(0.0, 1.0, 0.0);
     vColor         = aColor;
     vUv            = aUv;
     vWorldPosition = (model * vec4(aPosition, 1.0)).xyz;

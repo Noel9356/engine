@@ -1,0 +1,36 @@
+# demo_physics_sandbox: the deterministic rigid-body sandbox configuration.
+#
+# The window and renderer backends are chosen from the hardware: machines
+# with a display and a Vulkan-capable GPU run the windowed GLFW + Vulkan
+# path, and machines without fall back to the CPU backends (the automatic
+# selection prints which one is active). Force a specific backend by setting
+# [window] backend / [renderer] backend here.
+
+[engine]
+active_plugins        = []
+max_fps               = 60
+max_frame_delta_seconds = 0.25
+max_worker_count      = 8
+priority_aging_ms     = 500
+queue_source_fairness = true
+worker_count          = 0
+
+[trust]
+# The renderer acquires the window surface capability on top of its own
+# set, which the trust gate flags as "broad"; first-party modules are
+# trusted by name (the same binding every first-party application carries).
+trustModules = ["renderer"]
+
+[window]
+width  = 1280
+height = 720
+
+[physics_rigid]
+# The sandbox advances the world through simulate(), which accumulates the
+# frame's elapsed time and steps the world in whole fixed steps at the
+# configured rate (60 Hz by default). The remaining solver budgets keep the
+# module's documented defaults; a heavier scene can raise the iteration
+# counts here.
+# fixed_rate_hz             = 60.0
+# solver_velocity_iterations = 8
+# solver_position_iterations = 3

@@ -47,11 +47,17 @@ inline bool uint32Value(const ScriptValue *arguments, std::uint32_t argumentCoun
 }
 
 inline bool int32Value(const ScriptValue *arguments, std::uint32_t argumentCount, std::uint32_t index,
-    std::int32_t &output) noexcept
+    std::int32_t &output, std::int32_t fallback = 0, bool required = true) noexcept
 {
-    double value = 0.0;
-    if (!number(arguments, argumentCount, index, value)
-        || value < static_cast<double>(std::numeric_limits<std::int32_t>::min())
+    double value = static_cast<double>(fallback);
+    if (!number(arguments, argumentCount, index, value, required))
+        return false;
+    if (index >= argumentCount || arguments[index].type == ScriptValueType::Nil)
+    {
+        output = fallback;
+        return true;
+    }
+    if (value < static_cast<double>(std::numeric_limits<std::int32_t>::min())
         || value > static_cast<double>(std::numeric_limits<std::int32_t>::max()) || std::floor(value) != value)
         return false;
     output = static_cast<std::int32_t>(value);

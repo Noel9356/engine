@@ -34,6 +34,15 @@ struct AssetCookStatistics
     std::uint64_t storedBytes    = 0;
 };
 
+// Reader/writer caps for the binary catalog: the file size and entry count a
+// catalog may reach before the operation refuses it. Defaults match the
+// module's built-in budget and the cook tool's limits.
+struct AssetCatalogLimits
+{
+    std::uint64_t maximumCatalogBytes = 256ull * 1024ull * 1024ull;
+    std::uint32_t maximumEntries      = 4'000'000u;
+};
+
 // Canonicalizes a logical asset key: backslashes become '/', empty and "."
 // segments are dropped, and "..", absolute paths, ':', NUL, or results over
 // 64,000 bytes are rejected. Returns false unless output is the canonical
@@ -41,12 +50,12 @@ struct AssetCookStatistics
 bool normalizeAssetKey(const std::string &input, std::string &output);
 // Parses a binary catalog (magic + version + count + entries). On any
 // problem clears outEntries, sets error, and returns false.
-bool readAssetCatalog(
-    const std::filesystem::path &path, std::vector<AssetCatalogEntry> &outEntries, std::string &error);
+bool readAssetCatalog(const std::filesystem::path &path, std::vector<AssetCatalogEntry> &outEntries,
+    std::string &error, const AssetCatalogLimits &limits = AssetCatalogLimits{});
 // Serializes entries sorted by logical path (deterministic output) after
 // validating each one; installs the file atomically via temp file + rename.
-bool writeAssetCatalog(
-    const std::filesystem::path &path, const std::vector<AssetCatalogEntry> &entries, std::string &error);
+bool writeAssetCatalog(const std::filesystem::path &path, const std::vector<AssetCatalogEntry> &entries,
+    std::string &error, const AssetCatalogLimits &limits = AssetCatalogLimits{});
 // Content-addressed layout: <objectDirectory>/<first 2 digest chars>/<full
 // lowercase digest>. Returns an empty path for an invalid digest.
 std::filesystem::path assetObjectPath(const std::filesystem::path &objectDirectory, const std::string &sha256);

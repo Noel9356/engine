@@ -44,6 +44,7 @@ using detail::ModelMaterialRecord;
 using detail::ModelPart;
 using detail::ModelRecord;
 using detail::ModelTransform;
+using detail::normalizedRotation;
 using detail::reportError;
 
 constexpr std::size_t maximumModelPathLength = 16384;
@@ -197,19 +198,13 @@ private:
         const std::vector<double> rotation = context.configurationFloatingArrayInSection("models", "rotation");
         if (rotation.size() >= 4)
         {
-            bool validRotation = true;
-            for (std::size_t component = 0; component < 4; ++component)
-            {
-                validRotation = validRotation && std::isfinite(rotation[component])
-                             && std::abs(rotation[component]) <= std::numeric_limits<float>::max();
-            }
-            const double rotationLength
-                = std::hypot(std::hypot(rotation[0], rotation[1]), std::hypot(rotation[2], rotation[3]));
-            if (validRotation && std::isfinite(rotationLength) && rotationLength > 1e-8)
+            float parsed[4] = {static_cast<float>(rotation[0]), static_cast<float>(rotation[1]),
+                static_cast<float>(rotation[2]), static_cast<float>(rotation[3])};
+            if (normalizedRotation(parsed))
             {
                 for (std::size_t component = 0; component < 4; ++component)
                 {
-                    defaultOptions_.rotation[component] = static_cast<float>(rotation[component] / rotationLength);
+                    defaultOptions_.rotation[component] = parsed[component];
                 }
             }
         }
@@ -506,12 +501,15 @@ private:
             extension.begin(),
             [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
         // Auto format: choose the importer from the lowercased file extension.
+        // ".coff" shares the OFF importer: the marker lives in the file's magic
+        // line, but files carrying the colored flavor's own extension map to it
+        // as well.
         const ModelFormat format = selectedOptions.format != ModelFormat::Auto
                                      ? selectedOptions.format
                                      : (extension == ".obj"                                ? ModelFormat::Obj
                                            : extension == ".stl"                           ? ModelFormat::Stl
                                            : extension == ".ply"                           ? ModelFormat::Ply
-                                           : extension == ".off"                           ? ModelFormat::Off
+                                           : (extension == ".off" || extension == ".coff") ? ModelFormat::Off
                                            : (extension == ".gltf" || extension == ".glb") ? ModelFormat::Gltf
                                                                                            : ModelFormat::Auto);
         if (format == ModelFormat::Obj)
@@ -563,6 +561,16 @@ private:
         if (selectedOptions.optimizeMesh)
         {
             detail::optimizeModelRecord(record, optimizationOptions_);
+            // The vertex-fetch pass reclaims vertices no triangle references
+            // (and simplification drops triangles), so the imported bounds
+            // can describe vertices the optimized record no longer carries.
+            // Re-accumulate over the optimized geometry - the same helper the
+            // importers ran, seeded from scratch.
+            record.minimum[0] = record.minimum[1] = record.minimum[2] = 0.0f;
+            record.maximum[0] = record.maximum[1] = record.maximum[2] = 0.0f;
+            record.haveBounds = false;
+            for (const ModelPart &part : record.parts)
+                detail::accumulateBounds(part, record);
         }
 
         // Statistics describe the post-optimization geometry.
@@ -647,18 +655,7 @@ private:
                 return false;
             }
         }
-        const double rotationLength
-            = std::hypot(std::hypot(static_cast<double>(options.rotation[0]), static_cast<double>(options.rotation[1])),
-                std::hypot(static_cast<double>(options.rotation[2]), static_cast<double>(options.rotation[3])));
-        if (!std::isfinite(rotationLength) || rotationLength <= 1e-8)
-        {
-            return false;
-        }
-        for (float &component : options.rotation)
-        {
-            component = static_cast<float>(component / rotationLength);
-        }
-        return true;
+        return normalizedRotation(options.rotation);
     }
 
     void destroyModelImpl(ModelHandle model)

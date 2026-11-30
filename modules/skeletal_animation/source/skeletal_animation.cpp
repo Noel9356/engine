@@ -10,7 +10,6 @@
 #include <engine/kernel/module_api.hpp>
 #include <engine/kernel/participant_interface.hpp>
 #include <engine/kernel/participant_manifest.hpp>
-#include <engine/math/quaternion.hpp>
 #include <engine/script_runtime/capabilities.hpp>
 #include <engine/skeletal_animation/capabilities.hpp>
 #include "event_collector.hpp"
@@ -23,7 +22,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <limits>
 #include <new>
 #include <string>
@@ -35,8 +33,6 @@ namespace engine::skeletal_animation
 {
 namespace
 {
-
-inline constexpr std::uint32_t invalidKeyframeCursorLocal = invalidKeyframeCursor;
 
 bool takeHandle(std::uint32_t &nextHandle, std::uint32_t &output) noexcept
 {
@@ -50,32 +46,32 @@ bool takeHandle(std::uint32_t &nextHandle, std::uint32_t &output) noexcept
 // Populates `record.inverseBindMatrices` when `cacheInverseBindPose` is true.
 // Returns true on success, false if any joint's bind pose is non-invertible
 // (the cache is left empty in that case so the public API can still report a
-// deterministic error).
+// deterministic error). Allocation pressure also returns false: the cache is
+// an optimization, so the later on-demand path (with its own error reporting)
+// simply rebuilds the matrices per call instead.
 bool tryCacheInverseBindPose(SkeletonRecord &record) noexcept
 {
     const std::uint32_t jointCount = static_cast<std::uint32_t>(record.bindPose.size());
     if (jointCount == 0)
         return false;
 
-    std::vector<float> globalMatrices(static_cast<std::size_t>(jointCount) * 16);
-    for (const std::uint32_t joint : record.topologicalOrder)
+    // The global bind pose is the global transform walk over the bind pose
+    // itself; the shared blending helper performs it in topological order.
+    std::vector<float> globalMatrices;
+    std::vector<float> inverse;
+    try
     {
-        float localMatrix[16];
-        makeTransformMatrix(record.bindPose[joint], localMatrix);
-        const std::int32_t parent = record.bindPose[joint].parentIndex;
-        float *destination = globalMatrices.data() + static_cast<std::size_t>(joint) * 16;
-        if (parent < 0)
-            std::copy(localMatrix, localMatrix + 16, destination);
-        else
-        {
-            float globalMatrix[16];
-            multiplyColumnMajorMatrices(globalMatrices.data() + static_cast<std::size_t>(parent) * 16,
-                localMatrix, globalMatrix);
-            std::copy(globalMatrix, globalMatrix + 16, destination);
-        }
-    }
+        globalMatrices.assign(static_cast<std::size_t>(jointCount) * 16, 0.0f);
+        if (!buildGlobalTransformsInternal(
+                record, record.bindPose.data(), globalMatrices.data(), jointCount, nullptr))
+            return false;
 
-    std::vector<float> inverse(static_cast<std::size_t>(jointCount) * 16);
+        inverse.assign(static_cast<std::size_t>(jointCount) * 16, 0.0f);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return false;
+    }
     for (std::uint32_t joint = 0; joint < jointCount; ++joint)
     {
         const float *global = globalMatrices.data() + static_cast<std::size_t>(joint) * 16;
@@ -124,6 +120,12 @@ public:
         if (const auto value = context.configurationIntegerInSection("skeletal_animation", "maximum_cursor_walk");
             value && *value >= 0 && *value <= 1'000'000)
             maximumCursorWalk_ = static_cast<std::uint32_t>(*value);
+        // Keyframe pairs whose rotation cosine stays above this threshold are
+        // near-parallel; their slerp interval is skipped and sampling falls
+        // back to nlerp (the numerically stable route at tiny angles).
+        if (const auto value = context.configurationFloatingInSection("skeletal_animation", "slerp_parallel_threshold");
+            value && *value >= 0.5 && *value < 1.0)
+            slerpParallelThreshold_ = static_cast<float>(*value);
 
         samplingCacheEnabled_ = context.configurationBooleanInSection("skeletal_animation", "sampling_cache_enabled")
                                     .value_or(true);
@@ -264,7 +266,7 @@ private:
 
         try
         {
-            player.trackKeyCursors.assign(trackCount, invalidKeyframeCursorLocal);
+            player.trackKeyCursors.assign(trackCount, invalidKeyframeCursor);
             totalSamplingCacheEntries_ += trackCount;
         }
         catch (const std::bad_alloc &)
@@ -292,65 +294,99 @@ private:
             return invalidSkeleton;
         }
 
-        SkeletonRecord record;
-        record.bindPose.assign(description->joints, description->joints + description->jointCount);
-        for (std::uint32_t index = 0; index < description->jointCount; ++index)
+        // Allocation pressure must not escape through the capability boundary:
+        // the function table is a C ABI consumed from arbitrary host code (and
+        // from the script bridge's native calls), so a throwing allocation
+        // would terminate the host process instead of reporting a failure. The
+        // guard mirrors the module's standing pattern on the other allocation
+        // paths (the sampling cache, the inverse-bind-pose cache, event
+        // queuing): report CapacityExceeded and hand back no handle. A handle
+        // whose record never landed is unpublished, so the failure path offers
+        // it to the next caller again instead of spending it.
+        SkeletonHandle takenHandle = invalidSkeleton;
+        const auto returnUnpublishedHandle = [this, &takenHandle]
         {
-            JointDescription &joint = record.bindPose[index];
-            if (joint.parentIndex < -1 || joint.parentIndex >= static_cast<std::int32_t>(description->jointCount)
-                || joint.parentIndex == static_cast<std::int32_t>(index) || !finitePose(joint))
+            if (takenHandle != invalidSkeleton)
             {
-                setError(error, AnimationError::InvalidDescription);
+                nextSkeleton_ = takenHandle;
+                takenHandle = invalidSkeleton;
+            }
+        };
+        try
+        {
+            SkeletonRecord record;
+            record.bindPose.assign(description->joints, description->joints + description->jointCount);
+            for (std::uint32_t index = 0; index < description->jointCount; ++index)
+            {
+                JointDescription &joint = record.bindPose[index];
+                if (joint.parentIndex < -1 || joint.parentIndex >= static_cast<std::int32_t>(description->jointCount)
+                    || joint.parentIndex == static_cast<std::int32_t>(index) || !finitePose(joint))
+                {
+                    setError(error, AnimationError::InvalidDescription);
+                    return invalidSkeleton;
+                }
+                normalizeQuaternion(joint.rotation);
+            }
+
+            // Build a parent-before-child order once. Joint indices are not required
+            // to be topological, so global-pose evaluation cannot assume parents
+            // precede children in the caller's array.
+            std::vector<std::uint8_t> visitState(description->jointCount, 0);
+            std::vector<std::uint32_t> path;
+            path.reserve(description->jointCount);
+            record.topologicalOrder.reserve(description->jointCount);
+            for (std::uint32_t index = 0; index < description->jointCount; ++index)
+            {
+                if (visitState[index] == 2)
+                    continue;
+                path.clear();
+                std::int32_t current = static_cast<std::int32_t>(index);
+                while (current >= 0 && visitState[static_cast<std::size_t>(current)] == 0)
+                {
+                    visitState[static_cast<std::size_t>(current)] = 1;
+                    path.push_back(static_cast<std::uint32_t>(current));
+                    current = record.bindPose[static_cast<std::size_t>(current)].parentIndex;
+                }
+                if (current >= 0 && visitState[static_cast<std::size_t>(current)] == 1)
+                {
+                    setError(error, AnimationError::InvalidDescription);
+                    return invalidSkeleton;
+                }
+                while (!path.empty())
+                {
+                    const std::uint32_t joint = path.back();
+                    path.pop_back();
+                    visitState[joint] = 2;
+                    record.topologicalOrder.push_back(joint);
+                }
+            }
+
+            if (cacheInverseBindPose_)
+                tryCacheInverseBindPose(record);
+
+            SkeletonHandle handle = invalidSkeleton;
+            if (!takeHandle(nextSkeleton_, handle))
+            {
+                setError(error, AnimationError::CapacityExceeded);
                 return invalidSkeleton;
             }
-            normalizeQuaternion(joint.rotation);
+            takenHandle = handle;
+            skeletons_.emplace(handle, std::move(record));
+            totalJoints_ += description->jointCount;
+            return handle;
         }
-
-        // Build a parent-before-child order once. Joint indices are not required
-        // to be topological, so global-pose evaluation cannot assume parents
-        // precede children in the caller's array.
-        std::vector<std::uint8_t> visitState(description->jointCount, 0);
-        std::vector<std::uint32_t> path;
-        path.reserve(description->jointCount);
-        record.topologicalOrder.reserve(description->jointCount);
-        for (std::uint32_t index = 0; index < description->jointCount; ++index)
+        catch (const std::bad_alloc &)
         {
-            if (visitState[index] == 2)
-                continue;
-            path.clear();
-            std::int32_t current = static_cast<std::int32_t>(index);
-            while (current >= 0 && visitState[static_cast<std::size_t>(current)] == 0)
-            {
-                visitState[static_cast<std::size_t>(current)] = 1;
-                path.push_back(static_cast<std::uint32_t>(current));
-                current = record.bindPose[static_cast<std::size_t>(current)].parentIndex;
-            }
-            if (current >= 0 && visitState[static_cast<std::size_t>(current)] == 1)
-            {
-                setError(error, AnimationError::InvalidDescription);
-                return invalidSkeleton;
-            }
-            while (!path.empty())
-            {
-                const std::uint32_t joint = path.back();
-                path.pop_back();
-                visitState[joint] = 2;
-                record.topologicalOrder.push_back(joint);
-            }
-        }
-
-        if (cacheInverseBindPose_)
-            tryCacheInverseBindPose(record);
-
-        SkeletonHandle handle = invalidSkeleton;
-        if (!takeHandle(nextSkeleton_, handle))
-        {
+            returnUnpublishedHandle();
             setError(error, AnimationError::CapacityExceeded);
             return invalidSkeleton;
         }
-        skeletons_.emplace(handle, std::move(record));
-        totalJoints_ += description->jointCount;
-        return handle;
+        catch (const std::length_error &)
+        {
+            returnUnpublishedHandle();
+            setError(error, AnimationError::CapacityExceeded);
+            return invalidSkeleton;
+        }
     }
 
     void destroySkeletonImpl(SkeletonHandle handle)
@@ -451,130 +487,163 @@ private:
                 slerpKeyframes += source->keyframeCount;
         }
 
-        ClipRecord record;
-        record.name          = description->name != nullptr ? description->name : "animation_clip";
-        record.duration      = description->durationSeconds;
-        record.keyframeCount = requestedKeyframes;
-        record.tracks.reserve(description->trackCount);
-        record.keyframes.reserve(static_cast<std::size_t>(requestedKeyframes));
-        record.inverseIntervals.reserve(static_cast<std::size_t>(requestedKeyframes));
-        record.rotationIntervals.reserve(static_cast<std::size_t>(slerpKeyframes));
-        record.eventMarkers.reserve(description->eventMarkerCount);
-        for (std::uint32_t index = 0; index < description->eventMarkerCount; ++index)
+
+        // Allocation pressure must not escape through the capability boundary
+        // (see createSkeletonImpl): clip building is the module's largest
+        // allocation chain - the name copy, five per-clip buffers sized from
+        // the caller's counts, and the map node - so it reports
+        // CapacityExceeded through the error out-parameter like every other
+        // allocation path of the module instead of terminating the host.
+        AnimationClipHandle takenHandle = invalidAnimationClip;
+        const auto returnUnpublishedHandle = [this, &takenHandle]
         {
-            const AnimationEventMarker marker = description->eventMarkers[index];
-            if (!std::isfinite(marker.timeSeconds) || marker.timeSeconds < 0.0f
-                || marker.timeSeconds > record.duration)
+            if (takenHandle != invalidAnimationClip)
             {
-                setError(error, AnimationError::InvalidDescription);
-                return invalidAnimationClip;
+                nextClip_ = takenHandle;
+                takenHandle = invalidAnimationClip;
             }
-            record.eventMarkers.push_back(marker);
-        }
-        std::stable_sort(record.eventMarkers.begin(), record.eventMarkers.end(),
-            [](const AnimationEventMarker &left, const AnimationEventMarker &right)
-            { return left.timeSeconds < right.timeSeconds; });
-
-        for (const AnimationTrackDescription *source : orderedTracks)
+        };
+        try
         {
-            AnimationInterpolation interpolation = source->interpolation;
-            if (interpolation == AnimationInterpolation::Default)
-                interpolation = defaultInterpolation_;
-            ClipTrack track{};
-            track.jointIndex    = source->jointIndex;
-            track.firstKeyframe = static_cast<std::uint32_t>(record.keyframes.size());
-            track.keyframeCount = source->keyframeCount;
-            track.interpolation = interpolation;
-            if (interpolation == AnimationInterpolation::Slerp)
-                track.rotationDataOffset = static_cast<std::uint32_t>(record.rotationIntervals.size());
-
-            bool  hasPrevious = false;
-            float previousTime = 0.0f;
-            for (std::uint32_t keyIndex = 0; keyIndex < source->keyframeCount; ++keyIndex)
+            ClipRecord record;
+            record.name          = description->name != nullptr ? description->name : "animation_clip";
+            record.duration      = description->durationSeconds;
+            record.keyframeCount = requestedKeyframes;
+            record.tracks.reserve(description->trackCount);
+            record.keyframes.reserve(static_cast<std::size_t>(requestedKeyframes));
+            record.inverseIntervals.reserve(static_cast<std::size_t>(requestedKeyframes));
+            record.rotationIntervals.reserve(static_cast<std::size_t>(slerpKeyframes));
+            record.eventMarkers.reserve(description->eventMarkerCount);
+            for (std::uint32_t index = 0; index < description->eventMarkerCount; ++index)
             {
-                AnimationKeyframe key = source->keyframes[keyIndex];
-                if (!std::isfinite(key.timeSeconds) || key.timeSeconds < 0.0f
-                    || key.timeSeconds > record.duration || (hasPrevious && key.timeSeconds <= previousTime))
+                const AnimationEventMarker marker = description->eventMarkers[index];
+                if (!std::isfinite(marker.timeSeconds) || marker.timeSeconds < 0.0f
+                    || marker.timeSeconds > record.duration)
                 {
                     setError(error, AnimationError::InvalidDescription);
                     return invalidAnimationClip;
                 }
-                for (float value : key.translation)
+                record.eventMarkers.push_back(marker);
+            }
+            std::stable_sort(record.eventMarkers.begin(), record.eventMarkers.end(),
+                [](const AnimationEventMarker &left, const AnimationEventMarker &right)
+                { return left.timeSeconds < right.timeSeconds; });
+
+            for (const AnimationTrackDescription *source : orderedTracks)
+            {
+                AnimationInterpolation interpolation = source->interpolation;
+                if (interpolation == AnimationInterpolation::Default)
+                    interpolation = defaultInterpolation_;
+                ClipTrack track{};
+                track.jointIndex    = source->jointIndex;
+                track.firstKeyframe = static_cast<std::uint32_t>(record.keyframes.size());
+                track.keyframeCount = source->keyframeCount;
+                track.interpolation = interpolation;
+                if (interpolation == AnimationInterpolation::Slerp)
+                    track.rotationDataOffset = static_cast<std::uint32_t>(record.rotationIntervals.size());
+
+                bool  hasPrevious = false;
+                float previousTime = 0.0f;
+                for (std::uint32_t keyIndex = 0; keyIndex < source->keyframeCount; ++keyIndex)
                 {
-                    if (!std::isfinite(value))
+                    AnimationKeyframe key = source->keyframes[keyIndex];
+                    if (!std::isfinite(key.timeSeconds) || key.timeSeconds < 0.0f
+                        || key.timeSeconds > record.duration || (hasPrevious && key.timeSeconds <= previousTime))
                     {
                         setError(error, AnimationError::InvalidDescription);
                         return invalidAnimationClip;
                     }
-                }
-                for (float value : key.scale)
-                {
-                    if (!std::isfinite(value) || std::abs(value) < 1.0e-8f)
+                    for (float value : key.translation)
                     {
-                        setError(error, AnimationError::InvalidDescription);
-                        return invalidAnimationClip;
-                    }
-                }
-
-                double rotationLengthSquared = 0.0;
-                for (float value : key.rotation)
-                {
-                    if (!std::isfinite(value))
-                    {
-                        setError(error, AnimationError::InvalidDescription);
-                        return invalidAnimationClip;
-                    }
-                    rotationLengthSquared += static_cast<double>(value) * value;
-                }
-                if (rotationLengthSquared < 1.0e-16 || !std::isfinite(rotationLengthSquared))
-                {
-                    setError(error, AnimationError::InvalidDescription);
-                    return invalidAnimationClip;
-                }
-                normalizeQuaternion(key.rotation);
-
-                float inverseInterval = 0.0f;
-                QuaternionInterval rotationInterval{};
-                if (hasPrevious)
-                {
-                    const double interval = static_cast<double>(key.timeSeconds) - previousTime;
-                    const double reciprocal = 1.0 / interval;
-                    if (reciprocal <= std::numeric_limits<float>::max())
-                        inverseInterval = static_cast<float>(reciprocal);
-
-                    if (interpolation == AnimationInterpolation::Slerp)
-                    {
-                        const AnimationKeyframe &previousKey = record.keyframes.back();
-                        const float cosine = quaternionDot(previousKey.rotation, key.rotation);
-                        const float absoluteCosine = std::clamp(std::abs(cosine), 0.0f, 1.0f);
-                        if (absoluteCosine <= 0.9995f)
+                        if (!std::isfinite(value))
                         {
-                            const float angle = std::acos(absoluteCosine);
-                            rotationInterval.signedAngle = cosine < 0.0f ? -angle : angle;
-                            rotationInterval.inverseSine = 1.0f / std::sin(angle);
+                            setError(error, AnimationError::InvalidDescription);
+                            return invalidAnimationClip;
                         }
                     }
-                }
-                record.keyframes.push_back(key);
-                record.inverseIntervals.push_back(inverseInterval);
-                if (interpolation == AnimationInterpolation::Slerp)
-                    record.rotationIntervals.push_back(rotationInterval);
-                previousTime = key.timeSeconds;
-                hasPrevious = true;
-            }
-            record.tracks.push_back(track);
-        }
+                    for (float value : key.scale)
+                    {
+                        if (!std::isfinite(value) || std::abs(value) < 1.0e-8f)
+                        {
+                            setError(error, AnimationError::InvalidDescription);
+                            return invalidAnimationClip;
+                        }
+                    }
 
-        AnimationClipHandle handle = invalidAnimationClip;
-        if (!takeHandle(nextClip_, handle))
+                    double rotationLengthSquared = 0.0;
+                    for (float value : key.rotation)
+                    {
+                        if (!std::isfinite(value))
+                        {
+                            setError(error, AnimationError::InvalidDescription);
+                            return invalidAnimationClip;
+                        }
+                        rotationLengthSquared += static_cast<double>(value) * value;
+                    }
+                    if (rotationLengthSquared < 1.0e-16 || !std::isfinite(rotationLengthSquared))
+                    {
+                        setError(error, AnimationError::InvalidDescription);
+                        return invalidAnimationClip;
+                    }
+                    normalizeQuaternion(key.rotation);
+
+                    float inverseInterval = 0.0f;
+                    QuaternionInterval rotationInterval{};
+                    if (hasPrevious)
+                    {
+                        const double interval = static_cast<double>(key.timeSeconds) - previousTime;
+                        const double reciprocal = 1.0 / interval;
+                        if (reciprocal <= std::numeric_limits<float>::max())
+                            inverseInterval = static_cast<float>(reciprocal);
+
+                        if (interpolation == AnimationInterpolation::Slerp)
+                        {
+                            const AnimationKeyframe &previousKey = record.keyframes.back();
+                            const float cosine = quaternionDot(previousKey.rotation, key.rotation);
+                            const float absoluteCosine = std::clamp(std::abs(cosine), 0.0f, 1.0f);
+                            if (absoluteCosine <= slerpParallelThreshold_)
+                            {
+                                const float angle = std::acos(absoluteCosine);
+                                rotationInterval.signedAngle = cosine < 0.0f ? -angle : angle;
+                                rotationInterval.inverseSine = 1.0f / std::sin(angle);
+                            }
+                        }
+                    }
+                    record.keyframes.push_back(key);
+                    record.inverseIntervals.push_back(inverseInterval);
+                    if (interpolation == AnimationInterpolation::Slerp)
+                        record.rotationIntervals.push_back(rotationInterval);
+                    previousTime = key.timeSeconds;
+                    hasPrevious = true;
+                }
+                record.tracks.push_back(track);
+            }
+
+
+            AnimationClipHandle handle = invalidAnimationClip;
+            if (!takeHandle(nextClip_, handle))
+            {
+                setError(error, AnimationError::CapacityExceeded);
+                return invalidAnimationClip;
+            }
+            takenHandle = handle;
+            clips_.emplace(handle, std::move(record));
+            totalKeyframes_ += requestedKeyframes;
+            totalEventMarkers_ += description->eventMarkerCount;
+            return handle;
+        }
+        catch (const std::bad_alloc &)
         {
+            returnUnpublishedHandle();
             setError(error, AnimationError::CapacityExceeded);
             return invalidAnimationClip;
         }
-        clips_.emplace(handle, std::move(record));
-        totalKeyframes_ += requestedKeyframes;
-        totalEventMarkers_ += description->eventMarkerCount;
-        return handle;
+        catch (const std::length_error &)
+        {
+            returnUnpublishedHandle();
+            setError(error, AnimationError::CapacityExceeded);
+            return invalidAnimationClip;
+        }
     }
 
     void destroyClipImpl(AnimationClipHandle handle)
@@ -587,7 +656,11 @@ private:
         clips_.erase(clip);
 
         // Clip destruction is infrequent. Park only players currently using
-        // this clip and release their optional cursor memory immediately.
+        // this clip, release their optional cursor memory immediately, and
+        // drain their pending event queues: the queued entries reference
+        // this clip's handle, which is never valid again (handles are not
+        // reused), so leaving them would hand consumers stale handles when
+        // they copy player events after the destruction.
         for (auto &[id, player] : players_)
         {
             (void)id;
@@ -596,6 +669,7 @@ private:
                 player.clip    = invalidAnimationClip;
                 player.playing = false;
                 releaseSamplingCache(player);
+                clearPlayerEventsInternal(player);
             }
         }
     }
@@ -733,7 +807,7 @@ private:
             record.finished = false;
         }
         else if (record.trackKeyCursors.size() == target->second.tracks.size())
-            std::fill(record.trackKeyCursors.begin(), record.trackKeyCursors.end(), invalidKeyframeCursorLocal);
+            std::fill(record.trackKeyCursors.begin(), record.trackKeyCursors.end(), invalidKeyframeCursor);
 
         if (restart)
         {
@@ -903,7 +977,16 @@ private:
             return false;
         }
         auto *cursors = player->second.trackKeyCursors.empty() ? nullptr : &player->second.trackKeyCursors;
-        return sampleClipInternal(clip->second, skeletonIter->second, static_cast<float>(player->second.time),
+        // The playback clock is kept in double precision; the cast to the
+        // float sample time can round a time just below the clip duration UP
+        // to the duration itself, and the looping sampler would then wrap
+        // that frame to the clip start one frame early. Keep the float
+        // inside the half-open interval instead (non-looping players
+        // legitimately sample at the clamped duration and are left alone).
+        float sampleTime = static_cast<float>(player->second.time);
+        if (player->second.looping && sampleTime >= clip->second.duration)
+            sampleTime = std::nextafterf(clip->second.duration, 0.0f);
+        return sampleClipInternal(clip->second, skeletonIter->second, sampleTime,
             player->second.looping, output, capacity, error, cursors, maximumCursorWalk_);
     }
 
@@ -1040,6 +1123,7 @@ private:
     bool                  samplingCacheEnabled_ = true;
     bool                  cacheInverseBindPose_ = true;
     std::uint32_t         maximumCursorWalk_ = 8;
+    float                 slerpParallelThreshold_ = 0.9995f;
     AnimationInterpolation defaultInterpolation_ = AnimationInterpolation::Slerp;
 
     std::uint64_t totalKeyframes_            = 0;

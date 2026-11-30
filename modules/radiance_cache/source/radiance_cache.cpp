@@ -6,7 +6,8 @@
 // indirect lighting, world-space radiance cache, screen-space final gather),
 // a probe-grid snapshot copy API, device profile resolution, statistics, and
 // debug-view exports. The heavy lifting lives in radiance_cache_scene.cpp,
-// radiance_cache_lighting.cpp, radiance_cache_debug.cpp, and radiance_cache_debug_views.cpp.
+// radiance_cache_lighting.cpp, radiance_cache_gather.cpp, and
+// radiance_cache_debug_views.cpp.
 //
 // Lumen reference: the stage structure, budgets, and blending behaviors
 // follow Epic's published Lumen design ("Lumen: Real-time Global Illumination
@@ -100,7 +101,16 @@ void applyGovernorToBudgets(GiPipelineState &state)
         static_cast<std::uint64_t>(static_cast<double>(state.indirectTexelCeiling) * scale));
     state.settings.probeUpdatesPerFrame   = std::max(16u,
         static_cast<std::uint32_t>(static_cast<double>(state.probeUpdateCeiling) * scale));
-    state.settings.causticsPhotonsPerFrame = std::max(64u,
+    // The caustic floor sits well above the other tiers' floors: the photon
+    // net is the one budget whose floor must converge to something VISIBLE,
+    // not merely to something - a 64-photon frame splats a few dozen texels
+    // and the temporal mean decays untouched texels faster than the sparse
+    // deposits rebuild them (the net reads as a flickering dust, or nothing
+    // at all), while 2048 photons per frame builds the web's mean and
+    // filaments over a second of frames on the weakest tier the governor
+    // floors out on. The pass's fixed cost at that count stays inside the
+    // frame costs the other floors already pay.
+    state.settings.causticsPhotonsPerFrame = std::max(2048u,
         static_cast<std::uint32_t>(static_cast<double>(state.causticsPhotonCeiling) * scale));
     // Gather: probes tile at 1/gatherScreenScale, so the lattice spacing
     // grows with the inverse square root of the scale (work falls
@@ -248,6 +258,11 @@ public:
         state_.causticEmissiveCardsDirty = true;
         publishSnapshotLocked();
         publishGatherSnapshotLocked();
+        // The caustics read snapshot follows the same stop semantics as the
+        // probe and gather snapshots: an empty receiver list, so a consumer
+        // sampling between stops sees no caustic state instead of the last
+        // deposited frame's.
+        publishCausticsSnapshotLocked();
     }
 
     void *capabilityPointerFor(const std::string &name) override
@@ -370,6 +385,8 @@ private:
             integer("cards.depth_layers", 2, 1, static_cast<std::int64_t>(maxCardLayers)));
         settings.maxTexelsPerSurface      = static_cast<std::uint64_t>(
             integer("cards.max_texels_per_surface", 524288, 4096, 8388608));
+        settings.texelDepthTolerance     = static_cast<float>(
+            floating("cards.texel_depth_tolerance", 0.25, 0.05, 2.0));
         settings.captureTexelsPerFrame    = static_cast<std::uint64_t>(
             integer("capture.texels_per_frame", 262144, 4096, 16777216));
         settings.directTexelsPerFrame     = static_cast<std::uint64_t>(
@@ -422,6 +439,12 @@ private:
         settings.gatherSpatialFilter      = static_cast<std::uint32_t>(integer("gather.spatial_filter", 3, 0, 9));
         settings.gatherPlaneDepthTolerance = static_cast<float>(
             floating("gather.plane_depth_tolerance", 0.35, 0.01, 4.0));
+        settings.gatherContactRadius      = static_cast<float>(
+            floating("gather.contact_radius_m", 0.6, 0.05, 4.0));
+        settings.gatherTemporalDepthTolerance = static_cast<float>(
+            floating("gather.temporal_depth_tolerance", 0.2, 0.01, 1.0));
+        settings.gatherBilateralDepthFalloff = static_cast<float>(
+            floating("gather.bilateral_depth_falloff", 0.05, 0.005, 1.0));
         settings.gatherInterpolationRadius = static_cast<std::uint32_t>(
             integer("gather.interpolation_radius", 2, 1, 4));
         settings.gatherFieldEnabled       = boolean("gather.field_enabled", true);
@@ -435,6 +458,8 @@ private:
         settings.causticsFootprintMaxM     = static_cast<float>(
             floating("caustics.footprint_max_m", 0.75, 0.05, 8.0));
         settings.causticsEmissiveSources   = boolean("caustics.emissive_sources", true);
+        settings.causticsDecayFrames      = static_cast<std::uint32_t>(
+            integer("caustics.decay_frames", 256, 0, 4096));
         settings.debugInternalWidth       = static_cast<std::uint32_t>(integer("debug.internal_width", 320, 16, 1920));
         settings.debugInternalHeight      = static_cast<std::uint32_t>(integer("debug.internal_height", 180, 16, 1080));
         settings.referenceSamples         = static_cast<std::uint32_t>(integer("debug.reference_samples", 64, 1, 4096));
@@ -599,8 +624,8 @@ private:
         state_.causticTransmittersDirty = true;
         state_.causticEmissiveCardsDirty = true;
         ++state_.gatherRasterSerial;
-        causticReceiverIndexDirty_ = true;
-        state_.causticsDecayFrames = std::max<std::uint32_t>(state_.causticsDecayFrames, 256);
+        state_.causticsDecayFrames = std::max<std::uint32_t>(state_.causticsDecayFrames,
+            state_.settings.causticsDecayFrames);
     }
 
     // Marks the probes around a changed world volume for a full retrace (the
@@ -766,7 +791,6 @@ private:
         {
             return true; // unchanged: keep the frame clean for the static skip
         }
-        causticReceiverIndexDirty_ = true;
         // A singular transform is refused and the previous one kept; the
         // caller only sees the boolean.
         if (!updateSurfaceTransform(surface, transform))
@@ -1023,6 +1047,7 @@ private:
         }
         publishSnapshotLocked();
         publishGatherSnapshotLocked();
+        publishCausticsSnapshotLocked();
 
         const auto endTime = std::chrono::steady_clock::now();
         lastEvaluateMilliseconds_ =
@@ -1053,9 +1078,11 @@ private:
     // ---- read side ---------------------------------------------------------------
 
     // Builds and publishes the immutable probe snapshot (module mutex held).
-    // The previous snapshot's probe buffer is recycled into the new snapshot
-    // when no renderer still holds a reference, so steady-state publishing
-    // does not reallocate per frame.
+    // With no other holder the previous snapshot's probe buffer is recycled
+    // into the new snapshot (buildProbeSnapshot clears and refills; the
+    // capacity survives), so steady-state publishing pays no allocation; a
+    // renderer still holding the previous object keeps it intact while the
+    // new one is pre-reserved to its size and built.
     void publishSnapshotLocked()
     {
         std::shared_ptr<GiProbeSnapshot> previous;
@@ -1067,8 +1094,15 @@ private:
         if (previous != nullptr && previous.use_count() == 1)
         {
             // Sole owner: reuse the buffer (buildProbeSnapshot clears and
-            // refills; the capacity survives).
+            // refills; the capacity survives), so steady-state publishing
+            // pays no allocation at all.
             snapshot->probes = std::move(previous->probes);
+        }
+        else if (previous != nullptr)
+        {
+            // A renderer still holds the previous snapshot: keep it intact
+            // and only pre-reserve the new buffer to its size.
+            snapshot->probes.reserve(previous->probes.size());
         }
         buildProbeSnapshot(state_, *snapshot);
         snapshot->version = probeVersion_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
@@ -1156,23 +1190,18 @@ private:
         gatherSnapshot_ = std::move(snapshot);
     }
 
-    // Rebuilds the caustics receiver index from the live registry (the
-    // module mutex held): receiver-flagged opaque surfaces in registry order,
-    // so the sampler's first-match answer is exactly the full scan's.
-    void rebuildCausticReceiverIndexLocked()
+    // Builds and publishes the immutable caustics read snapshot (module mutex
+    // held, after the frame's photon commit). sampleCausticsIrradiance reads
+    // it under causticsSnapshotMutex_ only - the capability contract promises
+    // that entry never waits on a running evaluate - and a renderer between
+    // evaluates sees the last deposited state, exactly like copyProbes.
+    void publishCausticsSnapshotLocked()
     {
-        causticReceiverIndex_.clear();
-        for (std::size_t surface = 0; surface < state_.surfaces.size(); ++surface)
-        {
-            const GiSurface &receiver = state_.surfaces[surface];
-            if (!receiver.causticReceiver || receiver.opacity < 1.0f)
-            {
-                continue;
-            }
-            causticReceiverIndex_.push_back(CausticReceiverEntry{
-                static_cast<std::uint32_t>(surface), receiver.worldMin, receiver.worldMax});
-        }
-        causticReceiverIndexDirty_ = false;
+        auto snapshot = std::make_shared<GiCausticsSnapshot>();
+        buildCausticsSnapshot(state_, *snapshot);
+        snapshot->version = probeVersion_.load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lock(causticsSnapshotMutex_);
+        causticsSnapshot_ = std::move(snapshot);
     }
 
     bool sampleCausticsIrradianceImpl(const float *position, const float *normal, float *outIrradiance)
@@ -1183,26 +1212,32 @@ private:
         }
         const glm::vec3 samplePosition = glm::make_vec3(position);
         const glm::vec3 sampleNormal   = glm::make_vec3(normal);
-        // The registry's read side: serialize against mutators and evaluate
-        // like every other surface read (an uncontended lock between frames -
-        // the reflection field samples from its own evaluate, never during
-        // this module's).
-        std::lock_guard<std::mutex> lock(moduleMutex_);
-        if (causticReceiverIndexDirty_)
+        // The read side of the registry runs on the published caustics
+        // snapshot alone (the tiny snapshot mutex - never the module mutex
+        // a running evaluate holds for its whole frame), matching the
+        // capability contract: callers between evaluates see the last
+        // deposited state without waiting for the frame to finish.
+        std::shared_ptr<const GiCausticsSnapshot> snapshot;
         {
-            rebuildCausticReceiverIndexLocked();
+            std::lock_guard<std::mutex> lock(causticsSnapshotMutex_);
+            snapshot = causticsSnapshot_;
         }
-        for (const CausticReceiverEntry &entry : causticReceiverIndex_)
+        if (snapshot == nullptr)
+        {
+            return false;
+        }
+        for (const GiCausticSurfaceSnapshot &receiver : snapshot->receivers)
         {
             // Bounds first (cheap reject); the card-texel read then confirms
             // the position actually lies on the receiver's surface.
-            if (glm::any(glm::lessThan(samplePosition, entry.worldMin))
-                || glm::any(glm::greaterThan(samplePosition, entry.worldMax)))
+            if (glm::any(glm::lessThan(samplePosition, receiver.worldMin))
+                || glm::any(glm::greaterThan(samplePosition, receiver.worldMax)))
             {
                 continue;
             }
             glm::vec3 irradiance(0.0f);
-            if (sampleSurfaceCausticsIrradiance(state_, entry.surface, samplePosition, sampleNormal, irradiance))
+            if (sampleCausticsSurfaceIrradiance(receiver, snapshot->texelDepthTolerance, samplePosition,
+                    sampleNormal, irradiance))
             {
                 outIrradiance[0] = irradiance.x;
                 outIrradiance[1] = irradiance.y;
@@ -1351,6 +1386,16 @@ private:
         {
             return false;
         }
+        // The settings snapshot must not race a live configuration reload
+        // (onConfigurationReloaded swaps the whole GiSettings under the
+        // module mutex), so take the same lock every other settings reader
+        // holds; the entry is called rarely (device selection), never per
+        // frame.
+        const GiSettings settings = [this]()
+        {
+            std::lock_guard<std::mutex> lock(moduleMutex_);
+            return settings_;
+        }();
         // Device-class scaling like the render graph's profile resolution:
         // Vulkan discrete 1.0, integrated 0.5, everything else (other Vulkan
         // classes, non-Vulkan, CPU) the 0.25 floor so headless use stays
@@ -1372,13 +1417,13 @@ private:
             }
         }
         outProfile->captureTexelsPerFrame =
-            std::max(4096u, static_cast<std::uint32_t>(static_cast<float>(settings_.captureTexelsPerFrame) * scale));
+            std::max(4096u, static_cast<std::uint32_t>(static_cast<float>(settings.captureTexelsPerFrame) * scale));
         outProfile->directTexelsPerFrame =
-            std::max(1024u, static_cast<std::uint32_t>(static_cast<float>(settings_.directTexelsPerFrame) * scale));
+            std::max(1024u, static_cast<std::uint32_t>(static_cast<float>(settings.directTexelsPerFrame) * scale));
         outProfile->indirectTexelsPerFrame =
-            std::max(1024u, static_cast<std::uint32_t>(static_cast<float>(settings_.indirectTexelsPerFrame) * scale));
+            std::max(1024u, static_cast<std::uint32_t>(static_cast<float>(settings.indirectTexelsPerFrame) * scale));
         outProfile->probeUpdatesPerFrame =
-            std::max(4u, static_cast<std::uint32_t>(static_cast<float>(settings_.probeUpdatesPerFrame) * scale));
+            std::max(4u, static_cast<std::uint32_t>(static_cast<float>(settings.probeUpdatesPerFrame) * scale));
         return true;
     }
 
@@ -1471,22 +1516,18 @@ private:
     float              builtLevel1Factor_        = 0.0f;
     std::uint32_t      builtProbeDimension_      = 0;
     CardKey            builtCardKey_{0.0f, 0, 0, 0, 0};
-    struct CausticReceiverEntry
-    {
-        std::uint32_t surface;
-        glm::vec3     worldMin;
-        glm::vec3     worldMax;
-    };
-    std::vector<CausticReceiverEntry> causticReceiverIndex_;
-    bool                              causticReceiverIndexDirty_ = true;
     double             lastEvaluateMilliseconds_ = 0.0;
     std::atomic<std::uint64_t> probeVersion_{0};
     mutable std::mutex                     snapshotMutex_;
     std::shared_ptr<GiProbeSnapshot> snapshot_;
     // Gather-field snapshot (the copyIrradianceField read side), published
-    // under its own snapshot mutex like the probe snapshot.
+    // under its own snapshot mutex like the probe snapshot. The caustics
+    // read snapshot (the sampleCausticsIrradiance read side) is published the
+    // same way, so that entry never waits on a running evaluate.
     mutable std::mutex                     gatherSnapshotMutex_;
     std::shared_ptr<GiGatherSnapshot> gatherSnapshot_;
+    mutable std::mutex                     causticsSnapshotMutex_;
+    std::shared_ptr<const GiCausticsSnapshot> causticsSnapshot_;
 };
 
 } // namespace

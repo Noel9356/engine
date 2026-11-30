@@ -9,6 +9,7 @@
 // returning false; capability failures are reported through the results.
 
 #include <engine/audio/capabilities.hpp>
+#include <engine/script_runtime/bridge_registration.hpp>
 #include <engine/script_runtime/capabilities.hpp>
 #include "lua_bridge.hpp"
 
@@ -1003,13 +1004,9 @@ bool setListener(
     return true;
 }
 
-struct Binding
-{
-    const char          *name;
-    ScriptNativeFunction function;
-};
 
-constexpr Binding bindings[] = {
+
+constexpr script_runtime::bridge::NamedFunction bindings[] = {
     {"audio.create_engine",                    createEngine           },
     {"audio.destroy_engine",                   destroyEngine          },
     {"audio.engine_info",                      engineInfo             },
@@ -1058,20 +1055,22 @@ constexpr Binding bindings[] = {
 bool initializeAudioLuaRuntime(void *userData, ScriptRuntimeHandle runtime) noexcept
 {
     auto *context = static_cast<AudioLuaBridgeContext *>(userData);
-    if (context == nullptr || context->scriptRuntime == nullptr || context->audio == nullptr)
+    if (context == nullptr)
+        return false;
+    // Read the bridge pointers under the mutex stop() uses to null them:
+    // script_runtime invokes initializers from a snapshot outside its own
+    // locks, so this mutex is the only serialization point against a
+    // concurrent module stop.
+    std::lock_guard lock(context->apiMutex);
+    if (context->scriptRuntime == nullptr || context->audio == nullptr)
         return false;
 
     // Every closure retains this same context pointer so script_runtime can
     // disable it safely when the module unregisters the initializer.
     try
     {
-        for (const Binding &binding : bindings)
-        {
-            if (!context->scriptRuntime->registerNativeFunction(
-                    context->scriptRuntime->self, runtime, binding.name, binding.function, context))
-                return false;
-        }
-        return true;
+        return script_runtime::bridge::registerNamedFunctions(
+            *context->scriptRuntime, runtime, bindings, context);
     }
     catch (...)
     {

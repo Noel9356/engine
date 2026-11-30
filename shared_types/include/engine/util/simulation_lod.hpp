@@ -161,6 +161,12 @@ inline SimulationFidelity simulationFidelityForImportance(
     {
         return target;
     }
+    if (thresholds.demotionMargin <= 0.0)
+    {
+        // Margin zero means no hysteresis: the plain ladder decides, matching
+        // the documented "zero switches immediately in both directions".
+        return target;
+    }
     const double releaseAt = simulationFidelityEntryThreshold(thresholds, currentBand) * thresholds.demotionMargin;
     return clamped < releaseAt ? target : currentBand;
 }

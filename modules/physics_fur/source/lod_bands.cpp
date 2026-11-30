@@ -55,9 +55,18 @@ FurLodDecision evaluateFurLodDecision(const LodBands &bands, float angularSize)
     const float bandLowerEdge = band + 1u < LodBands::bandCount ? bands.thresholds[band] : 0.0f;
     const float bandUpperEdge = band > 0 ? bands.thresholds[band - 1u] : bandLowerEdge + 1.0f;
 
-    // Outer-layer fade: within the last fadeFraction of the band (measured
-    // from its lower edge upward), the outermost layer dissolves so the
-    // next band's smaller stack takes over without a visible pop.
+    // Progressive layer dissolve across the fade window: the fade span
+    // retires the band's whole layer DROP one layer at a time (each layer
+    // fades out in its own slice of the window, the outermost first), so at
+    // the band boundary the stack has already reached the next band's count
+    // and the handover shows no pop. Bands whose clamped counts do not
+    // actually drop keep their full stack through the window.
+    const std::uint32_t fullStack = std::min(bands.layerCounts[band], bands.maximumLayers);
+    const std::uint32_t nextStack = band + 1u < LodBands::bandCount
+                                        ? std::min(bands.layerCounts[band + 1u], bands.maximumLayers)
+                                        : fullStack;
+    const std::uint32_t layerDrop = fullStack > nextStack ? fullStack - nextStack : 0u;
+
     float fade = 1.0f;
     if (band + 1u < LodBands::bandCount)
     {
@@ -73,18 +82,30 @@ FurLodDecision evaluateFurLodDecision(const LodBands &bands, float angularSize)
         fade = std::clamp(angularSize / std::max(fadeSpan, 1e-6f), 0.25f, 1.0f);
     }
 
-    decision.layerCount = std::min(bands.layerCounts[band], bands.maximumLayers);
-    // An outer layer faded to zero would still pay for its draw; fold it
-    // away once it can no longer contribute.
-    if (fade <= 0.01f && decision.layerCount > 1u)
-    {
-        decision.layerCount -= 1u;
-        decision.outerLayerFade = 1.0f;
-    }
-    else
-    {
-        decision.outerLayerFade = fade;
-    }
+    // Retire floor((1 - fade) x drop) layers over the window's progress and
+    // fade the next one by the fractional remainder; the outermost surviving
+    // layer carries the fade value. The dissolve progresses as the angular
+    // size falls toward the band's lower edge (fade runs 1 far from the
+    // boundary to 0 at it), so the count equals the full stack above the
+    // window and the next band's stack at the boundary - a continuous
+    // handover with each layer retiring one at a time.
+    const float         retireProgress = (1.0f - fade) * static_cast<float>(layerDrop);
+    const std::uint32_t retired        = static_cast<std::uint32_t>(retireProgress);
+    const float         partialFade    = 1.0f - (retireProgress - static_cast<float>(retired));
+    // retired never exceeds fullStack (the progress is bounded by the drop,
+    // which is at most the stack), so the subtraction reaches exactly the
+    // next band's count at the boundary - including zero when the next
+    // band is configured with no layers, which keeps that handover
+    // continuous as well.
+    decision.layerCount     = fullStack - retired;
+    // Interior bands whose clamped counts do not actually drop keep their
+    // full stack at full alpha through the window (their fade value has no
+    // dissolve to express, and riding it would dim the outermost layer to
+    // invisible right before the boundary pops it back). The last band
+    // keeps its distance fade: its minimum-presence window dims the one
+    // surviving layer toward the far horizon.
+    decision.outerLayerFade = layerDrop > 0u ? partialFade
+                                                   : (band + 1u < LodBands::bandCount ? 1.0f : fade);
     decision.furHeightScale = bands.heightScales[band];
     decision.lodLevel       = static_cast<std::uint32_t>(band);
     return decision;

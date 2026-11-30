@@ -21,11 +21,12 @@ namespace
 {
 
 // Fixed-shape fBm layers (warp, cluster, mass, cliff mask, caves, provinces)
-// share this profile; configured layers (continents, mountains, ...) carry
-// their own.
-constexpr FbmParams kFixedFbm{2, 2.0, 0.5};
-constexpr FbmParams kMassFbm{3, 2.0, 0.5};
-constexpr FbmParams kProvinceFbm{2, 2.0, 0.5};
+// share the schedules declared in fbm.hpp (fixedShapeFbmSchedule /
+// massFbmSchedule): the density field and the probe-margin bound evaluate the
+// same constants by construction. The aliases keep the call sites short.
+constexpr FbmParams kFixedFbm    = fixedShapeFbmSchedule;
+constexpr FbmParams kMassFbm     = massFbmSchedule;
+constexpr FbmParams kProvinceFbm = fixedShapeFbmSchedule;
 
 // Bisection stops once the surface bracket is tighter than this (sub-
 // millimeter at any supported radius) - further halvings cannot move the
@@ -52,6 +53,7 @@ DensityField::DensityField(const PlanetGenerationParams &params)
     , seedMountainMass_(static_cast<std::int64_t>(hashCombine64(params.seed, 0x4A55ULL)))
     , seedRangeCluster_(static_cast<std::int64_t>(hashCombine64(params.seed, 0x51A7E5ULL)))
     , seedRegional_(static_cast<std::int64_t>(hashCombine64(params.seed, 0x6E10A7ULL)))
+    , seedFluvial_(static_cast<std::int64_t>(hashCombine64(params.seed, 0xF1C077ULL)))
     , seedErosion_(static_cast<std::int64_t>(hashCombine64(params.seed, 0xE9051AULL)))
     , erosion_(params, seedErosion_)
     , fbmSeeds_()
@@ -71,6 +73,7 @@ DensityField::DensityField(const PlanetGenerationParams &params)
     fbmSeeds_[streamMountains]    = makeFbmSeeds(seedMountains_, params.mountainsFbm.octaves);
     fbmSeeds_[streamRegional]     = makeFbmSeeds(seedRegional_, params.regionalFbm.octaves);
     fbmSeeds_[streamHills]        = makeFbmSeeds(seedHills_, params.hillsFbm.octaves);
+    fbmSeeds_[streamFluvial]     = makeFbmSeeds(seedFluvial_, params.fluvialFbm.octaves);
     fbmSeeds_[streamCliffMask]    = makeFbmSeeds(seedCliffMask_, 2);
     fbmSeeds_[streamDetail]       = makeFbmSeeds(seedDetail_, params.detailFbm.octaves);
     fbmSeeds_[streamCaveA]        = makeFbmSeeds(seedCaveA_, 2);
@@ -412,6 +415,29 @@ ReliefSample DensityField::reliefImpl(const Vec3 &unitDirection, double lowPassC
             provinceChemistry = smoothstep(-0.30, 0.45, provinceField);
         }
         const double terraceBias = mix(1.0 - params_.provinceTerraceBias, 1.0 + params_.provinceTerraceBias, provinceChemistry);
+
+        // Fluvial incision: the drainage network. The ridged fBm's
+        // zero-crossing surfaces weave connected tree-shaped crease
+        // networks, so SUBTRACTING the field incises channels along them -
+        // dendritic gullies on the steep hill flanks and massif aprons,
+        // shallow draws on flat ground (the slope weighting rides the same
+        // cliff-energy measure the terrace gate reads, so channels deepen
+        // exactly where the terrain itself is steep). Sharpening the field
+        // with its own exponent narrows the channels into V profiles
+        // between the network's confluences instead of broad troughs. Like
+        // every close-range layer it fades under water and through the
+        // flattened shoreline band, and the band-limit fade keeps coarse
+        // chunks smooth (the network's octaves ride the same LOD rule the
+        // hills obey).
+        if (params_.fluvialAmplitudeMeters > 0.0)
+        {
+            const double fluvialField = ridgedFbm(fbmSeeds_[streamFluvial], radialPosition,
+                params_.fluvialWavelengthMeters, params_.fluvialFbm, lowPassCutoffMeters);
+            const double fluvialChannel = std::pow(fluvialField, 2.0);
+            const double fluvialSlopeWeight = mix(params_.fluvialPlainsFraction, 1.0, cliffEnergy);
+            height -= params_.fluvialAmplitudeMeters * detailFade * coastalTaper * fluvialSlopeWeight
+                * fluvialChannel;
+        }
 
         // Fine detail layer: rock ribs, soil ripples, scree - the roughness
         // that keeps close-range views from reading as smooth plastic.

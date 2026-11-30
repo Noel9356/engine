@@ -9,7 +9,6 @@
 #include <cstddef>
 #include <engine/planet/capabilities.hpp>
 #include <engine/planet/density.hpp>
-#include <engine/planet/meshing.hpp>
 #include <engine/planet/params.hpp>
 #include <engine/planet/planet.hpp>
 #include <engine/planet/types.hpp>
@@ -22,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -110,6 +110,7 @@ void setTargetVoxel(PlanetGenerationParams &params, double value) { params.targe
 void setMaxDepthLimit(PlanetGenerationParams &params, double value) { setUnsignedParam(params.maxDepthLimit, value); }
 void setLodAngularVoxel(PlanetGenerationParams &params, double value) { params.lodAngularVoxelRadians = value; }
 void setLodBandLimit(PlanetGenerationParams &params, double value) { params.lodBandLimitFactor = value; }
+void setProbeMarginSlopeBound(PlanetGenerationParams &params, double value) { params.probeMarginSlopeBound = value; }
 void setHorizonCulling(PlanetGenerationParams &params, double value) { params.horizonCulling = value != 0.0; }
 void setLodMissingFallback(PlanetGenerationParams &params, double value) { params.lodMissingFallback = value != 0.0; }
 void setLodScaffoldBuildsPerUpdate(PlanetGenerationParams &params, double value) { setUnsignedParam(params.lodScaffoldBuildsPerUpdate, value); }
@@ -178,6 +179,10 @@ void setRegionalOctaves(PlanetGenerationParams &params, double value) { setUnsig
 void setHillAmplitude(PlanetGenerationParams &params, double value) { params.hillAmplitudeMeters = value; }
 void setHillWavelength(PlanetGenerationParams &params, double value) { params.hillWavelengthMeters = value; }
 void setHillOctaves(PlanetGenerationParams &params, double value) { setUnsignedParam(params.hillsFbm.octaves, value); }
+void setFluvialAmplitude(PlanetGenerationParams &params, double value) { params.fluvialAmplitudeMeters = value; }
+void setFluvialWavelength(PlanetGenerationParams &params, double value) { params.fluvialWavelengthMeters = value; }
+void setFluvialPlainsFraction(PlanetGenerationParams &params, double value) { params.fluvialPlainsFraction = value; }
+void setFluvialOctaves(PlanetGenerationParams &params, double value) { setUnsignedParam(params.fluvialFbm.octaves, value); }
 void setDetailAmplitude(PlanetGenerationParams &params, double value) { params.detailAmplitudeMeters = value; }
 void setDetailWavelength(PlanetGenerationParams &params, double value) { params.detailWavelengthMeters = value; }
 void setDetailPlainsFraction(PlanetGenerationParams &params, double value) { params.detailPlainsFraction = value; }
@@ -267,6 +272,7 @@ void setJumpSpeed(PlanetGenerationParams &params, double value) { params.jumpSpe
 void setEyeHeight(PlanetGenerationParams &params, double value) { params.eyeHeightMeters = value; }
 void setWalkGroundSnap(PlanetGenerationParams &params, double value) { params.walkGroundSnapMeters = value; }
 void setWalkMaxStepUp(PlanetGenerationParams &params, double value) { params.walkMaxStepUpMeters = value; }
+void setWalkProbeSlack(PlanetGenerationParams &params, double value) { params.walkProbeSlackMeters = value; }
 void setWalkMaxClimbGrade(PlanetGenerationParams &params, double value) { params.walkMaxClimbGrade = value; }
 void setWalkTerminalVelocity(PlanetGenerationParams &params, double value) { params.walkTerminalVelocityMetersPerSecond = value; }
 void setSwimEnabled(PlanetGenerationParams &params, double value) { params.swimEnabled = value != 0.0; }
@@ -390,6 +396,7 @@ constexpr SettingRow kSettingRows[] = {
     {"max_depth_limit",           SettingKind::Integer, setMaxDepthLimit},
     {"lod_angular_voxel_radians", SettingKind::Floating, setLodAngularVoxel},
     {"lod_band_limit_factor",     SettingKind::Floating, setLodBandLimit},
+    {"probe_margin_slope_bound", SettingKind::Floating, setProbeMarginSlopeBound},
     {"lod_missing_fallback",      SettingKind::Boolean,  setLodMissingFallback},
     {"lod_scaffold_builds_per_update", SettingKind::Integer, setLodScaffoldBuildsPerUpdate},
     {"horizon_culling",           SettingKind::Boolean,  setHorizonCulling},
@@ -458,6 +465,10 @@ constexpr SettingRow kSettingRows[] = {
     {"hill_amplitude_meters",         SettingKind::Floating, setHillAmplitude},
     {"hill_wavelength_meters",        SettingKind::Floating, setHillWavelength},
     {"hill_octaves",                  SettingKind::Integer,  setHillOctaves},
+    {"fluvial_amplitude_meters",      SettingKind::Floating, setFluvialAmplitude},
+    {"fluvial_wavelength_meters",     SettingKind::Floating, setFluvialWavelength},
+    {"fluvial_plains_fraction",       SettingKind::Floating, setFluvialPlainsFraction},
+    {"fluvial_octaves",               SettingKind::Integer,  setFluvialOctaves},
     {"detail_amplitude_meters",       SettingKind::Floating, setDetailAmplitude},
     {"detail_wavelength_meters",      SettingKind::Floating, setDetailWavelength},
     {"detail_plains_fraction",        SettingKind::Floating, setDetailPlainsFraction},
@@ -614,6 +625,7 @@ constexpr SettingRow kSettingRows[] = {
     {"eye_height_meters",             SettingKind::Floating, setEyeHeight},
     {"walk_ground_snap_meters",       SettingKind::Floating, setWalkGroundSnap},
     {"walk_max_step_up_meters",       SettingKind::Floating, setWalkMaxStepUp},
+    {"walk_probe_slack_meters",       SettingKind::Floating, setWalkProbeSlack},
     {"walk_max_climb_grade",          SettingKind::Floating, setWalkMaxClimbGrade},
     {"walk_terminal_velocity_mps",    SettingKind::Floating, setWalkTerminalVelocity},
     {"swim_enabled",                  SettingKind::Boolean,  setSwimEnabled},
@@ -851,7 +863,18 @@ public:
                 setError(error, PlanetError::CapacityReached);
                 return invalidPlanet;
             }
+            // The counter wraps after 2^32 creations; skip ids still held by
+            // a live planet instead of letting the insertion silently drop
+            // the new instance under a colliding key.
             handle = nextHandle_++;
+            while (handle == invalidPlanet || planets_.contains(handle))
+            {
+                handle = nextHandle_++;
+                if (handle == invalidPlanet)
+                {
+                    handle = 1;
+                }
+            }
             planets_.emplace(handle, std::move(instance));
         }
         setError(error, PlanetError::None);
@@ -870,6 +893,31 @@ public:
         std::lock_guard<std::mutex> lock(planetsMutex_);
         const auto it = planets_.find(handle);
         return it != planets_.end() ? it->second.get() : nullptr;
+    }
+
+    // updatePlanet entry shared by both capability forms. Streaming state is
+    // exception-safe frame by frame (every requestBuild rolls its bookkeeping
+    // back before rethrowing), so an allocation failure skips the rest of this
+    // update without corrupting the streamer: the next update re-runs the pass.
+    // The catch keeps the failure inside the module boundary - the capability
+    // contract reports problems through out-parameters, never through an
+    // exception escaping into the host application.
+    static void updatePlanetSafely(Planet &planet, const double eyeWorld[3], const PlanetCullingVolume *culling)
+    {
+        const Vec3 eyeLocal = worldPointToPlanetLocal(planet.params(), eyeWorld);
+        try
+        {
+            planet.update(eyeLocal, culling);
+        }
+        catch (const std::exception &error)
+        {
+            std::fprintf(stderr, "planet module: streaming update skipped after an allocation failure (%s)\n",
+                error.what());
+        }
+        catch (...)
+        {
+            std::fprintf(stderr, "planet module: streaming update skipped after an unexpected failure\n");
+        }
     }
 
 private:
@@ -892,23 +940,25 @@ private:
         capability_.updatePlanet = [](void *self, PlanetHandle handle, const double eyeWorld[3])
         {
             Planet *planet = static_cast<PlanetModule *>(self)->planetFor(handle);
-            if (planet == nullptr)
+            if (planet == nullptr || eyeWorld == nullptr || !std::isfinite(eyeWorld[0])
+                || !std::isfinite(eyeWorld[1]) || !std::isfinite(eyeWorld[2])
+                || !std::isfinite(eyeWorld[0] + eyeWorld[1] + eyeWorld[2]))
             {
                 return;
             }
-            const Vec3 eyeLocal = worldPointToPlanetLocal(planet->params(), eyeWorld);
-            planet->update(eyeLocal);
+            updatePlanetSafely(*planet, eyeWorld, nullptr);
         };
         capability_.updatePlanetCulled = [](void *self, PlanetHandle handle, const double eyeWorld[3],
             const PlanetCullingVolume *cullingPlanetLocal)
         {
             Planet *planet = static_cast<PlanetModule *>(self)->planetFor(handle);
-            if (planet == nullptr)
+            if (planet == nullptr || eyeWorld == nullptr || !std::isfinite(eyeWorld[0])
+                || !std::isfinite(eyeWorld[1]) || !std::isfinite(eyeWorld[2])
+                || !std::isfinite(eyeWorld[0] + eyeWorld[1] + eyeWorld[2]))
             {
                 return;
             }
-            const Vec3 eyeLocal = worldPointToPlanetLocal(planet->params(), eyeWorld);
-            planet->update(eyeLocal, cullingPlanetLocal);
+            updatePlanetSafely(*planet, eyeWorld, cullingPlanetLocal);
         };
         capability_.visibleChunkCapacity = [](void *self, PlanetHandle handle) -> std::uint32_t
         {
@@ -940,7 +990,8 @@ private:
         capability_.sampleDensity = [](void *self, PlanetHandle handle, const double pointWorld[3], double *outDensity)
         {
             Planet *planet = static_cast<PlanetModule *>(self)->planetFor(handle);
-            if (planet == nullptr || pointWorld == nullptr || outDensity == nullptr)
+            if (planet == nullptr || pointWorld == nullptr || outDensity == nullptr || !std::isfinite(pointWorld[0])
+                || !std::isfinite(pointWorld[1]) || !std::isfinite(pointWorld[2]))
             {
                 return false;
             }
@@ -954,7 +1005,7 @@ private:
             ClimateSample *outSample)
         {
             Planet *planet = static_cast<PlanetModule *>(self)->planetFor(handle);
-            if (planet == nullptr || directionUnit == nullptr || outSample == nullptr)
+            if (planet == nullptr || directionUnit == nullptr || outSample == nullptr || !std::isfinite(radiusMeters))
             {
                 return false;
             }
@@ -1012,11 +1063,11 @@ private:
             {
                 return 0;
             }
-            // The chunk key packs the depth into 4 bits (see types.hpp);
+            // The chunk key packs the depth into 5 bits (see types.hpp);
             // out-of-range coordinates would hash a lattice the octree can
             // never address, so reject them instead of returning a hash of
             // numerically meaningless geometry. maxSupportedOctreeDepth
-            // itself is addressable (the 4-bit field holds it), and each
+            // itself is addressable (the 5-bit field holds it), and each
             // coordinate must index a cell of that depth's lattice (2^depth
             // cells per axis) - anything beyond lies outside the root cube.
             if (depth > maxSupportedOctreeDepth)

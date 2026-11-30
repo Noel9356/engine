@@ -18,6 +18,8 @@
 
 #include "reflection_field_internal.hpp"
 
+#include <engine/renderer/gbuffer_raster.hpp>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -34,29 +36,16 @@ namespace reflection_field
 namespace
 {
 
-constexpr float nearW = 0.05f;         // near-plane clip distance of the raster
-constexpr std::uint32_t bandRows = 16;  // rasterized rows per parallel band
+// Clip distance and band granularity come from the shared GBuffer raster
+// core (engine/renderer/gbuffer_raster.hpp, shared with radiance_cache).
+constexpr float         nearW    = engine::renderer::gbufferNearPlaneW;
+constexpr std::uint32_t bandRows = engine::renderer::gbufferRasterBandRows;
 
 // ---- GBuffer raster ------------------------------------------------------------
 
-bool surfaceOutsideFrustum(const glm::mat4 &viewProjection, const RfSurface &surface)
-{
-    std::uint32_t outcodeAnd = 0x3fu;
-    for (std::uint32_t corner = 0; corner < 8; ++corner)
-    {
-        const glm::vec3 world((corner & 1u) ? surface.worldMax.x : surface.worldMin.x,
-            (corner & 2u) ? surface.worldMax.y : surface.worldMin.y, (corner & 4u) ? surface.worldMax.z : surface.worldMin.z);
-        const glm::vec4 clip = viewProjection * glm::vec4(world, 1.0f);
-        std::uint32_t   code = 0;
-        code |= clip.x > clip.w ? 1u : 0u;
-        code |= clip.x < -clip.w ? 2u : 0u;
-        code |= clip.y > clip.w ? 4u : 0u;
-        code |= clip.y < -clip.w ? 8u : 0u;
-        code |= clip.w < nearW ? 16u : 0u;
-        outcodeAnd &= code;
-    }
-    return (outcodeAnd & 0x1fu) != 0u;
-}
+// The frustum test, the near-plane clip and the screen projection are the
+// shared core's templates (gbufferSurfaceOutsideFrustum,
+// gbufferClipTriangleNearPlane, gbufferProjectVertex).
 
 // Projects one surface's triangles to the field, caching them per surface:
 // the world-space vertices depend only on the surface transform, the clip
@@ -73,7 +62,7 @@ void setupSurfaceTriangles(RfPipelineState &state, std::uint32_t surfaceIndex, s
     }
     out.clear();
     surface.rasterBuiltSerial = state.rasterSerial;
-    if (surface.excluded || surfaceOutsideFrustum(state.viewProjection, surface))
+    if (surface.excluded || engine::renderer::gbufferSurfaceOutsideFrustum(state.viewProjection, surface))
     {
         return;
     }
@@ -102,7 +91,6 @@ void setupSurfaceTriangles(RfPipelineState &state, std::uint32_t surfaceIndex, s
     for (std::uint32_t triangle = 0; triangle < triangleCount; ++triangle)
     {
         RfClipVertex polygon[4];
-        std::uint32_t count = 0;
         RfClipVertex input[3];
         for (std::uint32_t corner = 0; corner < 3; ++corner)
         {
@@ -111,27 +99,10 @@ void setupSurfaceTriangles(RfPipelineState &state, std::uint32_t surfaceIndex, s
             input[corner].world = surface.rasterWorldPositions[index];
             input[corner].bary  = glm::vec3(corner == 0 ? 1.0f : 0.0f, corner == 1 ? 1.0f : 0.0f, corner == 2 ? 1.0f : 0.0f);
         }
-        // Sutherland-Hodgman against the near plane w = nearW.
-        for (std::uint32_t corner = 0; corner < 3; ++corner)
-        {
-            const RfClipVertex &current = input[corner];
-            const RfClipVertex &next    = input[(corner + 1) % 3];
-            const float       dCurrent = current.clip.w - nearW;
-            const float       dNext    = next.clip.w - nearW;
-            if (dCurrent >= 0.0f)
-            {
-                polygon[count++] = current;
-            }
-            if ((dCurrent >= 0.0f) != (dNext >= 0.0f))
-            {
-                const float t = dCurrent / (dCurrent - dNext);
-                RfClipVertex edge;
-                edge.clip  = glm::mix(current.clip, next.clip, t);
-                edge.world = glm::mix(current.world, next.world, t);
-                edge.bary  = glm::mix(current.bary, next.bary, t);
-                polygon[count++] = edge;
-            }
-        }
+        // Near-plane clip from the shared GBuffer raster core (identical in
+        // radiance_cache's gather): triangles that cross it are clipped
+        // instead of discarded.
+        const std::uint32_t count = engine::renderer::gbufferClipTriangleNearPlane(input, polygon);
         if (count < 3)
         {
             continue;
@@ -139,12 +110,7 @@ void setupSurfaceTriangles(RfPipelineState &state, std::uint32_t surfaceIndex, s
         RfScreenVertex projected[4];
         for (std::uint32_t corner = 0; corner < count; ++corner)
         {
-            const glm::vec4 &c = polygon[corner].clip;
-            projected[corner].pixel    = glm::vec2((c.x / c.w * 0.5f + 0.5f) * static_cast<float>(width),
-                (0.5f - c.y / c.w * 0.5f) * static_cast<float>(height));
-            projected[corner].inverseW = 1.0f / c.w;
-            projected[corner].world    = polygon[corner].world;
-            projected[corner].bary     = polygon[corner].bary;
+            engine::renderer::gbufferProjectVertex(polygon[corner], projected[corner], width, height);
         }
         for (std::uint32_t fan = 1; fan + 1 < count; ++fan)
         {
@@ -207,28 +173,17 @@ void rasterizeBand(RfPipelineState &state, const std::vector<RfScreenTriangle> &
         {
             for (std::int32_t x = xBegin; x < xEnd; ++x)
             {
-                const glm::vec2 toPixel(static_cast<float>(x) + 0.5f - a.x, static_cast<float>(y) + 0.5f - a.y);
-                const float     u = (toPixel.x * edge2.y - edge2.x * toPixel.y) * invDenominator;
-                const float     v = (edge1.x * toPixel.y - toPixel.x * edge1.y) * invDenominator;
-                if (u < 0.0f || v < 0.0f || u + v > 1.0f)
+                // Coverage and perspective-correct weights from the shared
+                // GBuffer raster core (identical in radiance_cache's gather).
+                engine::renderer::GbufferSampleWeights weights;
+                if (!engine::renderer::gbufferTriangleSample(screen,
+                        invDenominator,
+                        glm::vec2(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f),
+                        weights))
                 {
                     continue;
                 }
-                // Perspective-correct weights.
-                const float w0 = (1.0f - u - v) * screen.vertex[0].inverseW;
-                const float w1 = u * screen.vertex[1].inverseW;
-                const float w2 = v * screen.vertex[2].inverseW;
-                const float sum = w0 + w1 + w2;
-                if (sum <= 0.0f)
-                {
-                    continue;
-                }
-                const float invSum = 1.0f / sum;
-                const float mu0 = w0 * invSum;
-                const float mu1 = w1 * invSum;
-                const float mu2 = w2 * invSum;
-                const glm::vec3 worldPosition = screen.vertex[0].world * mu0 + screen.vertex[1].world * mu1
-                                              + screen.vertex[2].world * mu2;
+                const glm::vec3 &worldPosition = weights.worldPosition;
                 const glm::vec3   relative = worldPosition - state.cameraPosition;
                 const float       distanceSquared = glm::dot(relative, relative);
                 const std::size_t pixelIndex = static_cast<std::size_t>(y) * width + static_cast<std::size_t>(x);
@@ -239,8 +194,7 @@ void rasterizeBand(RfPipelineState &state, const std::vector<RfScreenTriangle> &
                 {
                     continue;
                 }
-                const glm::vec3 bary = screen.vertex[0].bary * mu0 + screen.vertex[1].bary * mu1
-                                     + screen.vertex[2].bary * mu2;
+                const glm::vec3 &bary = weights.bary;
                 glm::vec3 interpolatedNormal = worldNormal0 * bary.x + worldNormal1 * bary.y
                                               + worldNormal2 * bary.z;
                 const float normalLength = glm::length(interpolatedNormal);
@@ -356,24 +310,12 @@ void rfRasterizeGBuffer(RfPipelineState &state, TaskScheduler *scheduler)
 // ---- hit lighting -------------------------------------------------------------------
 
 // Sky radiance for reflection rays (contract in reflection_field_internal.hpp):
-// the environment's hemispheric skylight plus the analytic sun disc.
+// the environment's shared analytic clear-sky model (gradient, warm sector,
+// aureole and the physical sun disc all included), so a traced reflection
+// misses into exactly the sky the dome shows.
 glm::vec3 rfSkyRadiance(const RfPipelineState &state, const glm::vec3 &direction)
 {
-    glm::vec3 radiance = state.environment.skyRadiance(direction);
-    if (state.environment.hasSun && state.environment.sunEnabled)
-    {
-        const glm::vec3 sunRadiance = state.environment.sunRadiance();
-        if (glm::dot(sunRadiance, sunRadiance) > 0.0f)
-        {
-            const float radians = glm::clamp(state.settings.skySunDiscDegrees, 0.05f, 15.0f) * (3.141592654f / 180.0f);
-            const glm::vec3 normalized = glm::normalize(direction);
-            if (glm::dot(normalized, state.environment.sunDirection) >= std::cos(radians))
-            {
-                radiance = glm::max(radiance, sunRadiance);
-            }
-        }
-    }
-    return radiance;
+    return state.environment.skyRadiance(direction);
 }
 
 // Radiance a reflection ray sees when it lands on a surface (Lumen's hit
@@ -805,7 +747,7 @@ RfChainResolve resolveRayChain(const RfPipelineState &state, const glm::vec4 &cl
             cached = rfSkyRadiance(state, continuation);
         }
         result.radiance = cached * weight * (1.0f - fresnel)
-            * (entering ? surface.albedo : glm::vec3(1.0f));
+            * (entering ? surface.albedo * (1.0f - surface.opacity) : glm::vec3(1.0f));
         result.resolve  = RfResolve::Cache;
         return result;
     }
@@ -833,10 +775,14 @@ RfChainResolve resolveRayChain(const RfPipelineState &state, const glm::vec4 &cl
     }
     // Transmitted: bent by Snell's law; total internal reflection folds the
     // whole `(1 - Fresnel)` share into a deterministic full reflect (the path
-    // stays inside the medium on scene traces). The albedo absorption applies
-    // once per medium traversal, at the ENTERING interface - the matching
-    // exit passes untinted, so a solid pane attenuates exactly one tint
-    // however many interfaces the bent path crosses inside it.
+    // stays inside the medium on scene traces). The surface's transmission
+    // pair applies once per medium traversal, at the ENTERING interface - the
+    // `(1 - opacity)` energy share and the albedo tint - and the matching
+    // exit passes untinted and untinted-by-opacity, so a solid pane attenuates
+    // exactly one absorption however many interfaces the bent path crosses
+    // inside it (the same rule the reference tracer and the radiance_cache
+    // chains apply, and the one the first segment's pick encodes through its
+    // `(1 - opacity)` transmission probability).
     const bool exitCrossing = hit.backface;
     if (glm::dot(transmitted, transmitted) < 1.0e-8f)
     {
@@ -859,7 +805,8 @@ RfChainResolve resolveRayChain(const RfPipelineState &state, const glm::vec4 &cl
         const float alpha = std::max(surface.roughness * surface.roughness, state.settings.transmissionLobeAlphaFloor);
         transmittedDirection = rfSampleGgxVndf(makeBasis(transmittedDirection), glm::vec3(0.0f, 0.0f, 1.0f), alpha, seed);
     }
-    const glm::vec3 transmittedWeight = (exitCrossing ? weight : weight * surface.albedo) * (1.0f - fresnel);
+    const glm::vec3 transmittedWeight
+        = (exitCrossing ? weight : weight * surface.albedo * (1.0f - surface.opacity)) * (1.0f - fresnel);
     const glm::vec3 transmittedOrigin = hit.position + transmittedDirection * state.settings.traceBias;
     const glm::vec4 transmittedClip = state.viewProjection * glm::vec4(transmittedOrigin, 1.0f);
     // The transmitted path travels inside a medium: the screen march cannot
@@ -1047,7 +994,8 @@ void rfTraceReflections(RfPipelineState &state, TaskScheduler *scheduler)
                             const glm::vec3 delta = state.gbufferPosition[neighborIndex] - position;
                             const float     deltaLength = glm::length(delta);
                             if (deltaLength < 1.0e-6f
-                                || std::fabs(glm::dot(normal, delta)) > 0.1f * deltaLength)
+                                || std::fabs(glm::dot(normal, delta))
+                                    > state.settings.filterPlaneTolerance * deltaLength)
                             {
                                 return glm::vec3(0.0f);
                             }
@@ -1183,7 +1131,8 @@ void rfTraceReflections(RfPipelineState &state, TaskScheduler *scheduler)
                             const glm::vec3 mirrorDirection = glm::normalize(glm::reflect(-view, normal));
                             const glm::vec3 roughFresnel = rfFresnelWeight(view, mirrorDirection, f0);
                             glm::vec3 radiance(0.0f);
-                            if (!rfProbeRadiance(state, rayOrigin, mirrorDirection, radiance))
+                            const bool probeAnswered = rfProbeRadiance(state, rayOrigin, mirrorDirection, radiance);
+                            if (!probeAnswered)
                             {
                                 radiance = rfSkyRadiance(state, mirrorDirection);
                             }
@@ -1224,7 +1173,18 @@ void rfTraceReflections(RfPipelineState &state, TaskScheduler *scheduler)
                                 {
                                     const glm::vec3 transmittedDirection = rfSampleGgxVndf(refractedBasis,
                                         glm::vec3(0.0f, 0.0f, 1.0f), std::max(alpha, state.settings.transmissionLobeAlphaFloor), seed);
-                                    const ScreenTraceResult transmittedMarch = screenTrace(state, clipOrigin,
+                                    // The march's clip-space origin must be the
+                                    // projection of the origin it walks from:
+                                    // clip(t) = clipOrigin + clipDir * t is how
+                                    // screenTrace linearizes the steps, so
+                                    // handing the reflected lobe's clipOrigin
+                                    // with the transmitted origin shifts every
+                                    // step's screen coordinate by the two
+                                    // origins' offset (up to ~2x traceBias
+                                    // meters) and reads the wrong texels.
+                                    const glm::vec4 transmittedClip
+                                        = state.viewProjection * glm::vec4(transmittedOrigin, 1.0f);
+                                    const ScreenTraceResult transmittedMarch = screenTrace(state, transmittedClip,
                                         transmittedOrigin, transmittedDirection, state.settings.screenRayDistance);
                                     if (transmittedMarch.hit
                                         && luminance(state.gbufferEmissive[transmittedMarch.texel]) > 0.0f)
@@ -1243,7 +1203,11 @@ void rfTraceReflections(RfPipelineState &state, TaskScheduler *scheduler)
                                 sum += radiance * roughFresnel;
                                 ++reusedDone;
                             }
-                            resolve = RfResolve::Cache;
+                            // The mask reports the reflected share's origin
+                            // (the dominant term of a transparent texel):
+                            // the radiance cache when a probe covered the
+                            // position, the sky when the fallback answered.
+                            resolve = probeAnswered ? RfResolve::Cache : RfResolve::Sky;
                         }
                     }
                     state.fieldRaw[index]    = sum / static_cast<float>(tapCount);

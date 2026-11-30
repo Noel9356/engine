@@ -593,9 +593,14 @@ private:
             // consistent with what the constraint enforces. (The stored axis
             // is the normalized creation input for every joint kind.)
             const engine::physics_rigid::Vec3 axisLocal = math::normalized(description.axisLocalA);
-            const double assemblyTwist = math::twistAngleRadians(link.referenceRelativeRotation, axisLocal);
-            const double currentTwist  = math::twistAngleRadians(relativeRotation, axisLocal);
-            const double angle         = currentTwist - assemblyTwist;
+            // Assembly-relative deviation (the same quaternion the rigid
+            // solver measures its limits against): the twist of
+            // rel * conj(reference) about the axis is the joint's angle away
+            // from the assembly pose, so the drive, the limits, and the
+            // reported state all measure one angle.
+            const engine::physics_rigid::Quaternion deviation
+                = math::normalize(relativeRotation * math::conjugate(link.referenceRelativeRotation));
+            const double angle = math::twistAngleRadians(deviation, axisLocal);
 
             // Relative angular velocity about the world hinge axis.
             const engine::physics_rigid::Vec3 axisWorld = math::rotate(parentState.transform.rotation, axisLocal);
@@ -604,7 +609,8 @@ private:
             const double angularSpeed = math::dot(relativeAngularVelocity, axisWorld);
 
             double velocityTarget
-                = link.drive.stiffness * (link.drive.targetAngleRadians - angle) - link.drive.damping * angularSpeed;
+                = link.drive.stiffness * wrapAngleDifference(link.drive.targetAngleRadians - angle)
+                    - link.drive.damping * angularSpeed;
             velocityTarget = std::clamp(velocityTarget, -link.drive.maximumVelocity, link.drive.maximumVelocity);
             rigid_->setJointMotor(
                 rigid_->self, figure->world, link.joint, true, velocityTarget, link.drive.maximumTorque);
@@ -613,8 +619,9 @@ private:
     }
 
     // Measures the joint angle of one link against its parent: the twist
-    // about the hinge axis relative to the assembly frame. Ball-socket
-    // drives power the twist component; swing stays limit-controlled.
+    // and swing of the assembly-relative deviation, the same decomposition
+    // the rigid solver's limits and the drives use. Ball-socket drives power
+    // the twist component; swing stays limit-controlled.
     bool copyJointStateImpl(FigureHandle handle, std::uint32_t linkIndex, FigureJointState *outState)
     {
         FigureRecord *figure = findFigure(handle);
@@ -642,6 +649,12 @@ private:
         const engine::physics_rigid::Quaternion relativeRotation
             = math::normalize(math::conjugate(parentState.transform.rotation) * childState.transform.rotation);
         const engine::physics_rigid::Quaternion assembly = link.referenceRelativeRotation;
+        // Assembly-relative deviation: rel * conj(reference) expressed in the
+        // parent's frame, where the axis lives. The twist/swing of THAT
+        // quaternion is the motion away from the assembly pose (conjugating
+        // on the left instead would mix the child's frame into the axis
+        // projection and misdecompose any swung assembly).
+        const engine::physics_rigid::Quaternion deviation = math::normalize(relativeRotation * math::conjugate(assembly));
         if (description.kind == engine::physics_rigid::JointKind::Hinge)
         {
             // The hinge branch measures with the same normalized axis the
@@ -649,8 +662,7 @@ private:
             // raw echoed axis can be non-unit, which skews the reported
             // angle away from what the drive actually targets.
             const engine::physics_rigid::Vec3 axisLocal = math::normalized(description.axisLocalA);
-            outState->angleRadians
-                = math::twistAngleRadians(relativeRotation, axisLocal) - math::twistAngleRadians(assembly, axisLocal);
+            outState->angleRadians = math::twistAngleRadians(deviation, axisLocal);
             outState->twistRadians = outState->angleRadians;
             outState->swingRadians = 0.0;
         }
@@ -659,10 +671,8 @@ private:
             // The ball-socket's axisLocalA is the swing-cone axis the rigid
             // joint's limits already use; twist and swing measure about it.
             const engine::physics_rigid::Vec3 axisLocal = math::normalized(description.axisLocalA);
-            outState->twistRadians
-                = math::twistAngleRadians(relativeRotation, axisLocal) - math::twistAngleRadians(assembly, axisLocal);
-            outState->swingRadians
-                = math::swingAngleRadians(math::conjugate(assembly) * relativeRotation, axisLocal);
+            outState->twistRadians = math::twistAngleRadians(deviation, axisLocal);
+            outState->swingRadians = math::swingAngleRadians(deviation, axisLocal);
             outState->angleRadians = outState->twistRadians;
         }
         return true;
@@ -727,6 +737,22 @@ private:
     }
 
     static constexpr double kTwoPi = 6.283185307179586;
+
+    // Shortest-path drive error: the measured twist lives in [-pi, pi] while
+    // targets may span the full +/- 2pi, so the raw difference can be a full
+    // turn off and flip the PD term at the wrap boundary.
+    static double wrapAngleDifference(double difference)
+    {
+        if (difference > math::kPi)
+        {
+            return difference - kTwoPi;
+        }
+        if (difference < -math::kPi)
+        {
+            return difference + kTwoPi;
+        }
+        return difference;
+    }
 
     ParticipantManifest   manifest_;
     ArticulatedCapability capability_{};

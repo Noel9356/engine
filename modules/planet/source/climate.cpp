@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 
 namespace engine
 {
@@ -76,8 +77,6 @@ constexpr double kMoistureBeltWidths[]  = {11.0, 10.0, 13.0, 10.0};
 // well above every spacing the beach band itself survives, so the wobble
 // never band-limits out before the band it shapes does.
 constexpr double kBeachWobbleWavelengthMeters = 55.0;
-
-constexpr double kPi = 3.14159265358979323846;
 
 } // namespace
 
@@ -152,7 +151,7 @@ ClimateSample ClimateSampler::sampleSeaLevel(const Vec3 &direction) const
         FbmParams{4, 2.0, 0.5});
     if (params_.moistureLatitudeBands)
     {
-        const double latitudeDegrees = std::asin(clamp01(std::abs(dot(direction, Vec3{params_.axis[0], params_.axis[1], params_.axis[2]})))) * (180.0 / kPi);
+        const double latitudeDegrees = std::asin(clamp01(std::abs(dot(direction, Vec3{params_.axis[0], params_.axis[1], params_.axis[2]})))) * (180.0 / std::numbers::pi);
         const double beltAmplitudes[4] = {params_.moistureBeltEquatorAmplitude, params_.moistureBeltSubtropicalAmplitude,
             params_.moistureBeltTemperateAmplitude, params_.moistureBeltPolarAmplitude};
         for (std::size_t belt = 0; belt < 4; ++belt)

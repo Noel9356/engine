@@ -30,6 +30,7 @@ target_link_libraries(
     engine_planet_core
     PRIVATE engine_kernel
             engine_planet_capabilities
+            engine_util_types
 )
 set_target_properties(
     engine_planet_core

@@ -278,7 +278,12 @@ private:
         const std::uint32_t count = rigid_->bodyCount(rigid_->self, world);
         if (count == 0)
         {
-            return true;
+            // A zero count is either an empty-but-valid world or a world the
+            // rigid module does not know; the gravity probe tells them apart
+            // so a destroyed world reports failure instead of a silent
+            // no-op success (the documented InvalidHandle contract).
+            double gravityProbe[3] = {0.0, 0.0, 0.0};
+            return rigid_->copyWorldGravity(rigid_->self, world, gravityProbe);
         }
         bodyHandles_.resize(count);
         std::uint32_t required = 0;
@@ -342,7 +347,11 @@ private:
         double turbulence = 0.0;
         if (description.turbulenceStrength > 0.0)
         {
-            const double drift = description.baseSpeed * timeSeconds / wavelength;
+            // The drift is METERS (baseSpeed x time), exactly like the gust
+            // front's coordinate above: the lattice division happens once,
+            // together with the position, so the pattern advects downwind at
+            // the base speed instead of baseSpeed / wavelength.
+            const double drift = description.baseSpeed * timeSeconds;
             const double x = (position[0] - wind.direction[0] * drift) / wavelength;
             const double y = (position[1] - wind.direction[1] * drift) / wavelength;
             const double z = (position[2] - wind.direction[2] * drift) / wavelength;
@@ -653,15 +662,15 @@ private:
         engine::physics_rigid::WorldHandle collectedWorld = engine::physics_rigid::invalidWorld;
         for (ForceVolumeRecord &volume : forceVolumes_)
         {
-            if (!volume.description.enabled)
-            {
-                continue;
-            }
             // Simulation LOD: resolve the band and the staggered cadence; a
             // due pass scales the applied forces by the interval so the
             // impulse per wall time matches the full-rate schedule, and
             // Cached volumes apply nothing. Without lod_enabled every
-            // volume runs Full every pass.
+            // volume runs Full every pass. The resolve runs for disabled
+            // volumes too (their interval is discarded below): a disabled
+            // volume's cadence counter must keep advancing so its stagger
+            // phase stays aligned with the volumes that kept counting while
+            // it was off, exactly like the shared ladder's frozen bands.
             const std::uint32_t forceInterval = engine::util::simulationLodResolvePass(volume.lodBand,
                 volume.cadence,
                 settings_.lod.thresholds,
@@ -669,7 +678,7 @@ private:
                 settings_.lod.enabled,
                 volume.importance,
                 &volume.lodSkippedSteps);
-            if (forceInterval == 0u)
+            if (!volume.description.enabled || forceInterval == 0u)
             {
                 continue;
             }

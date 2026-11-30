@@ -8,6 +8,7 @@
 
 #include "direct_light_shading.hpp"
 #include "gi_probe_sampling.hpp"
+#include "shading_constants.hpp"
 #include "shading_inline.hpp"
 
 #include <engine/pbr/capabilities.hpp>
@@ -113,14 +114,16 @@ inline glm::vec3 pbrEnvSpecular(const glm::vec3 &normal, const glm::vec3 &view, 
     const float     blur      = roughness * roughness;
     const float     lobeUp    = glm::mix(reflected.y * 0.5f + 0.5f, 0.5f, blur);
     const glm::vec3 radiance  = glm::mix(ambientGround, ambientSky, lobeUp);
-    // The environment BRDF fit: r = roughness * x + y, a004 = ... (the
-    // constants are the published split-sum fit; the clamped exponential
-    // keeps the grazing tail finite exactly like the reference).
-    const glm::vec4 fitX(-1.0f, -0.0275f, -0.572f, 0.022f);
-    const glm::vec4 fitY(1.0f, 0.0425f, 1.04f, -0.04f);
+    // The environment BRDF fit (the split-sum constants live in
+    // shading_constants.hpp; the clamped exponential keeps the grazing tail
+    // finite exactly like the reference).
+    const glm::vec4 fitX(shading::splitSumFitX[0], shading::splitSumFitX[1], shading::splitSumFitX[2],
+        shading::splitSumFitX[3]);
+    const glm::vec4 fitY(shading::splitSumFitY[0], shading::splitSumFitY[1], shading::splitSumFitY[2],
+        shading::splitSumFitY[3]);
     const glm::vec4 r        = glm::vec4(roughness) * fitX + fitY;
-    const float     a004     = std::min(r.x * r.x, std::exp(-9.28f * nDotV)) * r.x + r.y;
-    const glm::vec2 ab(-1.04f * a004 + r.z, 1.04f * a004 + r.w);
+    const float     a004     = std::min(r.x * r.x, std::exp(-shading::splitSumExpTail * nDotV)) * r.x + r.y;
+    const glm::vec2 ab(-shading::splitSumAbScale * a004 + r.z, shading::splitSumAbScale * a004 + r.w);
     return radiance * (f0 * ab.x + glm::vec3(ab.y)) * ambientOcclusion;
 }
 
@@ -134,12 +137,17 @@ inline glm::vec3 pbrEnvSpecular(const glm::vec3 &normal, const glm::vec3 &view, 
 // envSpecularScale weighs the analytic environment specular (see
 // pbrEnvSpecular): callers whose traced reflection field already answered for
 // this sample pass 0 so the two specular-environment terms never double.
+// outEnvSpecular, when non-null, receives the analytic environment specular
+// regardless of the scale - a caller splitting a transmissive commit at the
+// traced footprint's coverage needs the refused share's analytic term (the
+// run kernels export the same value; see commitRunLane).
 ENGINE_SHADING_INLINE glm::vec3 pbrShade(const glm::vec3 &normal, const glm::vec3 &worldPosition,
     const glm::vec3 &cameraPosition, const glm::vec3 &lightDirection, const glm::vec3 &sunRadiance,
     const glm::vec3 &ambientSky, const glm::vec3 &ambientGround, const glm::vec3 &albedo, float metallic,
     float roughness, float ambientOcclusion, const PreparedDirectLight *directLights,
-    std::uint32_t directLightCount, const PreparedGiProbeGrid *giGrid = nullptr, float opacity = 1.0f,
-    float sheenFactor = 0.0f, const GiAmbientSample *giSample = nullptr, float envSpecularScale = 1.0f)
+    std::uint32_t directLightCount, const PreparedGiProbeGrid *giGrid = nullptr, [[maybe_unused]] float opacity = 1.0f,
+    float sheenFactor = 0.0f, const GiAmbientSample *giSample = nullptr, float envSpecularScale = 1.0f,
+    glm::vec3 *outEnvSpecular = nullptr)
 {
     // Metallic surfaces carry almost no diffuse response. The hemispheric
     // ambient and the probe-grid GI are diffuse integrals, so they scale by
@@ -195,11 +203,21 @@ ENGINE_SHADING_INLINE glm::vec3 pbrShade(const glm::vec3 &normal, const glm::vec
     // Analytic environment specular (see pbrEnvSpecular): the ambient pair
     // is all the environment this pass knows about, so the term rides every
     // lit sample - scaled to zero when the caller's traced reflection field
-    // already carries the surface's specular-environment response.
-    if (envSpecularScale > 0.0f)
+    // already carries the surface's specular-environment response. The
+    // unscaled value exports through outEnvSpecular even when scaled out:
+    // the transmissive commit's refused share keeps the analytic term.
+    if (envSpecularScale > 0.0f || outEnvSpecular != nullptr)
     {
-        result += envSpecularScale
-            * pbrEnvSpecular(normal, view, roughness, f0, nDotV, ambientSky, ambientGround, ambientOcclusion);
+        const glm::vec3 envSpecular
+            = pbrEnvSpecular(normal, view, roughness, f0, nDotV, ambientSky, ambientGround, ambientOcclusion);
+        if (outEnvSpecular != nullptr)
+        {
+            *outEnvSpecular = envSpecular;
+        }
+        if (envSpecularScale > 0.0f)
+        {
+            result += envSpecularScale * envSpecular;
+        }
     }
     const float     invPi   = 1.0f / glm::pi<float>();
     const glm::vec3 diffuse = albedo * ((1.0f - metallic) * invPi);
@@ -213,7 +231,7 @@ ENGINE_SHADING_INLINE glm::vec3 pbrShade(const glm::vec3 &normal, const glm::vec
     const float wrapDivisor  = (1.0f + wrapWeight) * (1.0f + wrapWeight);
     const glm::vec3 sheenColor = glm::mix(glm::vec3(1.0f), albedo, 0.6f);
 
-    const float geomK = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
+    const float geomK = (roughness + 1.0f) * (roughness + 1.0f) * shading::geometryKScale;
 
     const float sunNDotL = std::max(glm::dot(normal, lightDirection), 0.0f);
     if (sunNDotL > 0.0f && (sunRadiance.x > 0.0f || sunRadiance.y > 0.0f || sunRadiance.z > 0.0f))

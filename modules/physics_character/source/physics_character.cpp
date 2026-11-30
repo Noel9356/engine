@@ -297,16 +297,36 @@ private:
             setError(error, CharacterError::InvalidDescription);
             return invalidCharacter;
         }
-        // The character's world must be the figure's rigid world: probe it
-        // through the rigid capability so a mismatched handle is rejected at
-        // creation instead of silently skipping every joint drive and the
-        // upright assist on each update.
+        // The character's world must be the figure's rigid world: the probe
+        // below resolves every link body of the figure in the given world,
+        // so both an unknown world and a VALID-but-mismatched one (a figure
+        // living in world A bound to a character in world B) are rejected
+        // at creation instead of silently skipping every joint drive and
+        // the upright assist on each update.
         {
             double worldGravity[3] = {0.0, -9.81, 0.0};
             if (!rigid_->copyWorldGravity(rigid_->self, description->world, worldGravity))
             {
                 setError(error, CharacterError::InvalidHandle);
                 return invalidCharacter;
+            }
+            engine::physics_articulated::FigureInfo probedFigureInfo{};
+            if (!articulated_->figureInfo(articulated_->self, description->figure, &probedFigureInfo))
+            {
+                setError(error, CharacterError::InvalidHandle);
+                return invalidCharacter;
+            }
+            for (std::uint32_t linkIndex = 0; linkIndex < probedFigureInfo.linkCount; ++linkIndex)
+            {
+                engine::physics_rigid::BodyHandle linkBody = engine::physics_rigid::invalidBody;
+                engine::physics_rigid::BodyState linkState;
+                if (!articulated_->linkBodyHandle(articulated_->self, description->figure, linkIndex, &linkBody)
+                    || linkBody == engine::physics_rigid::invalidBody
+                    || !rigid_->copyBodyState(rigid_->self, description->world, linkBody, &linkState))
+                {
+                    setError(error, CharacterError::InvalidHandle);
+                    return invalidCharacter;
+                }
             }
         }
         if (characters_.size() >= settings_.maximumCharacters)
@@ -338,9 +358,9 @@ private:
         character.torsoBody     = torsoBody;
         character.uprightTorque = description->uprightTorque;
         character.joints.assign(figureInfo.linkCount, CharacterRecord::JointTarget{});
-        // The articulated figure does not expose its world handle; the
-        // consumer's fixed update passes the world implicitly through the
-        // rigid calls on the torso body handle.
+        // The consumer's fixed update passes the world implicitly through
+        // the rigid calls on the torso body handle; the creation-time link
+        // resolution above already proved the world matches the figure.
         // Stagger phase from the registration ordinal (shared counter
         // across every record type, like the fields module).
         character.cadence.phase = static_cast<std::uint32_t>(registrationOrdinal_++);
@@ -457,7 +477,13 @@ private:
         }
         const double driveTimeScale = static_cast<double>(lodInterval);
         const bool  drivesActive    = character->mode != CharacterMode::Dynamic;
-        if (drivesActive && character->driveStrength > 0.0)
+        // Kinematic mode tracks the pose targets at full strength (the
+        // mode's contract); only Blended scales the drives by the drive
+        // strength, so a drained strength from a fall restores completely
+        // when the consumer switches the character to Kinematic.
+        const double effectiveDriveStrength
+            = character->mode == CharacterMode::Blended ? character->driveStrength : 1.0;
+        if (drivesActive && effectiveDriveStrength > 0.0)
         {
             // Pose tracking: a torque PD on every enabled joint target. The
             // target frame is the assembly pose composed with the scalar
@@ -505,13 +531,26 @@ private:
                     axisLocal.y * std::sin(halfAngle),
                     axisLocal.z * std::sin(halfAngle),
                     std::cos(halfAngle)};
-                const math::Quaternion targetRotation  = math::normalize(assemblyRotation * targetTwist);
+                // The target angle is measured against the assembly frame
+                // like the articulated drives, and the twist composes on
+                // the LEFT (the parent's frame): a rotation of the child
+                // about the parent-frame axis lands on the left of the
+                // relative rotation, so targetTwist * assembly is the pose
+                // the drive should hold. (Right-multiplying would twist
+                // about the axis conjugated into the child's assembly
+                // frame - a different pose for any swung assembly.)
+                const math::Quaternion targetRotation  = math::normalize(targetTwist * assemblyRotation);
                 // The residual carries the (target -> current) sense when it
                 // is conjugated from the relative rotation; conjugating the
                 // relative rotation instead leaves the error holding
                 // current-minus-target, which turns the +stiffness term into
                 // an anti-spring (the articulated drive measures
                 // target-minus-current about the same axis convention).
+                // conj(rel) * target is expressed in the CHILD's frame, so
+                // the world-space torque axis rotates it by the child's
+                // orientation (the parent's frame would misdirect every
+                // ball-socket correction as soon as the limb swings away
+                // from the assembly pose).
                 const math::Quaternion frameError      = math::conjugate(relativeRotation) * targetRotation;
                 const math::Vec3 omegaRelative         = childState.angularVelocity - parentState.angularVelocity;
                 // Gain bounds from the child limb's inertia about the joint
@@ -519,9 +558,9 @@ private:
                 // damping and stiffness cannot flip the limb's angular
                 // velocity within one step, so heavy limbs keep the caller's
                 // gains while light limbs get them scaled down.
-                double stiffness                       = target.stiffness * character->driveStrength;
-                double damping                         = target.damping * character->driveStrength;
-                const double maximumTorque             = target.maximumTorque * character->driveStrength;
+                double stiffness                       = target.stiffness * effectiveDriveStrength;
+                double damping                         = target.damping * effectiveDriveStrength;
+                const double maximumTorque             = target.maximumTorque * effectiveDriveStrength;
                 engine::physics_rigid::BodyMassProperties childMass;
                 if (rigid_->copyBodyMassProperties(
                         rigid_->self, character->world, reference.childBody, &childMass)
@@ -529,16 +568,29 @@ private:
                 {
                     const math::Vec3 axisLocalBody
                         = math::rotate(math::conjugate(childState.transform.rotation), axisWorld);
-                    const double limbInertia = childMass.inertiaLocal.x * axisLocalBody.x * axisLocalBody.x
-                                             + childMass.inertiaLocal.y * axisLocalBody.y * axisLocalBody.y
-                                             + childMass.inertiaLocal.z * axisLocalBody.z * axisLocalBody.z;
-                    if (limbInertia > 1.0e-9)
+                    const double aboutAxisInertia = childMass.inertiaLocal.x * axisLocalBody.x * axisLocalBody.x
+                                                 + childMass.inertiaLocal.y * axisLocalBody.y * axisLocalBody.y
+                                                 + childMass.inertiaLocal.z * axisLocalBody.z * axisLocalBody.z;
+                    // The hinge drive torques one axis, so the inertia about
+                    // the joint axis bounds it exactly. The ball-socket pose
+                    // drive torques all three axes, so its gains must clear
+                    // the limb's smallest principal inertia - bounding by
+                    // the about-axis inertia leaves the light axes (a
+                    // capsule limb's axial moment is several times smaller
+                    // than its transverse one) an unbounded kick that the
+                    // maximum-torque clamp cannot stabilize.
+                    const double minimumInertia = std::min(childMass.inertiaLocal.x,
+                        std::min(childMass.inertiaLocal.y, childMass.inertiaLocal.z));
+                    const double boundInertia   = reference.kind == engine::physics_rigid::JointKind::Hinge
+                                                      ? aboutAxisInertia
+                                                      : minimumInertia;
+                    if (boundInertia > 1.0e-9)
                     {
                         // The bound uses the drive's effective step: the
                         // interval-scaled torque acts for one fixed step
                         // every interval steps.
                         const double effectiveStep = fixedDeltaSeconds * driveTimeScale;
-                        damping = std::min(damping, 1.6 * limbInertia / effectiveStep);
+                        damping = std::min(damping, 1.6 * boundInertia / effectiveStep);
                         // A damped drive caps stiffness at the critical
                         // damping relation (c^2 / 4I, response without
                         // overshoot). An UNDAMPED drive (damping == 0 is
@@ -547,22 +599,31 @@ private:
                         // critical-damping form would compute 0 and silently
                         // switch the whole pose target off.
                         stiffness = std::min(stiffness,
-                            damping > 0.0 ? damping * damping / (4.0 * limbInertia)
-                                          : 3.2 * limbInertia / (effectiveStep * effectiveStep));
+                            damping > 0.0 ? damping * damping / (4.0 * boundInertia)
+                                          : 3.2 * boundInertia / (effectiveStep * effectiveStep));
                     }
                 }
                 math::Vec3 torque;
                 if (reference.kind == engine::physics_rigid::JointKind::Hinge)
                 {
-                    // One degree of freedom: the twist error about the axis.
-                    const double errorAngle = math::dot(math::rotationVectorRadians(frameError), axisLocal);
+                    // One degree of freedom: the twist error about the hinge
+                    // axis. The residual is expressed in the child's frame,
+                    // where the hinge axis sits at the assembly reference
+                    // conjugated into that frame; projecting onto the raw
+                    // parent-frame axis reads a cosine-scaled, possibly
+                    // sign-flipped angle for any non-identity assembly
+                    // reference (the invariance only holds when the
+                    // reference is itself a twist about the same axis).
+                    const math::Vec3 axisLocalChild
+                        = math::rotate(math::conjugate(assemblyRotation), axisLocal);
+                    const double errorAngle = math::dot(math::rotationVectorRadians(frameError), axisLocalChild);
                     const double omegaAngle = math::dot(omegaRelative, axisWorld);
                     torque                  = axisWorld * (stiffness * errorAngle - damping * omegaAngle);
                 }
                 else
                 {
                     const math::Vec3 errorLocal = math::rotationVectorRadians(frameError);
-                    const math::Vec3 errorWorld = math::rotate(parentState.transform.rotation, errorLocal);
+                    const math::Vec3 errorWorld = math::rotate(childState.transform.rotation, errorLocal);
                     torque                      = errorWorld * stiffness - omegaRelative * damping;
                 }
                 torque = torque * driveTimeScale;
@@ -581,14 +642,32 @@ private:
             // toward the world up, self-limiting through the sine of the
             // tilt angle carried in the cross product magnitude. The cross
             // product axis already points along the corrective rotation.
+            // The gain is clamped like the undamped drive gains above: the
+            // assist is an undamped P torque on the same body, so a budget
+            // past the semi-implicit Euler bound from the torso's smallest
+            // principal inertia would flip the torso past upright with
+            // growing energy every step.
             engine::physics_rigid::BodyState torsoState;
-            if (character->uprightTorque > 0.0 && character->driveStrength > 0.0
+            if (character->uprightTorque > 0.0 && effectiveDriveStrength > 0.0
                 && rigid_->copyBodyState(rigid_->self, character->world, character->torsoBody, &torsoState))
             {
+                double assistGain = character->uprightTorque * effectiveDriveStrength;
+                engine::physics_rigid::BodyMassProperties torsoMass;
+                if (rigid_->copyBodyMassProperties(
+                        rigid_->self, character->world, character->torsoBody, &torsoMass)
+                    && torsoMass.mass > 0.0)
+                {
+                    const double minimumInertia = std::min(torsoMass.inertiaLocal.x,
+                        std::min(torsoMass.inertiaLocal.y, torsoMass.inertiaLocal.z));
+                    if (minimumInertia > 1.0e-9)
+                    {
+                        const double effectiveStep = fixedDeltaSeconds * driveTimeScale;
+                        assistGain = std::min(assistGain, 3.2 * minimumInertia / (effectiveStep * effectiveStep));
+                    }
+                }
                 const math::Vec3 bodyUp = math::rotate(torsoState.transform.rotation, math::Vec3{0.0, 1.0, 0.0});
                 const math::Vec3 axis   = math::cross(bodyUp, math::Vec3{0.0, 1.0, 0.0});
-                const math::Vec3 torque
-                    = axis * (character->uprightTorque * character->driveStrength * driveTimeScale);
+                const math::Vec3 torque = axis * (assistGain * driveTimeScale);
                 const double torqueVector[3] = {torque.x, torque.y, torque.z};
                 rigid_->applyTorque(rigid_->self, character->world, character->torsoBody, torqueVector);
             }
@@ -766,12 +845,12 @@ private:
             const double damping   = std::min(chain->description.damping, kSpringDampingStabilityFactor / stepDeltaSeconds);
             for (std::uint32_t axis = 0; axis < 3; ++axis)
             {
-                // The excitation is the physical tip torque (r x F), so the
-                // spring settles where the offset balances it: the bone bends
-                // along the applied torque and the spring fights further
-                // bending (a chain lagging behind an accelerating root, a
-                // horizontal bone sagging under gravity).
-                state.angularVelocity[axis] += (stiffness * math::component(excitation, axis)
+                // The excitation is the physical tip torque per unit moment
+                // (an angular acceleration): the spring settles where the
+                // offset balances it (offset = excitation / stiffness), so
+                // the excitation enters raw and stiffness controls the sag,
+                // exactly as the documented model describes.
+                state.angularVelocity[axis] += (math::component(excitation, axis)
                                                     - damping * state.angularVelocity[axis]
                                                     - stiffness * state.offsetVector[axis])
                                                * stepDeltaSeconds;
@@ -1063,10 +1142,16 @@ private:
                 const double horizontal  = std::sqrt(offset.x * offset.x + offset.z * offset.z);
                 // Replant when the desired point strides away from the
                 // planted point, when the ground rises past the step limit,
-                // or when no ground exists anymore at the desired point.
+                // or when the replant target falls more than the stride
+                // threshold below the planted point - a vanished ground
+                // (the target is the desired point itself) and a ledge the
+                // ground probe still reaches (the target is the lower hit
+                // point) both satisfy the same inequality, so the foot
+                // follows the drop instead of holding a point the surface
+                // has left.
                 if (horizontal > description.strideThreshold
                     || (groundKnown && offset.y > description.maxStepHeight)
-                    || (!groundKnown && offset.y < -description.strideThreshold))
+                    || offset.y < -description.strideThreshold)
                 {
                     runtime.plantPosition = target;
                     runtime.plantNormal   = normal;

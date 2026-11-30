@@ -22,8 +22,8 @@
 // contact-shadow ribbons) replayed against the new anchor, so a moving eye
 // pays a small bounded cost per ring shift instead of a full re-scatter.
 //
-// The foliage sprites are DOWNLOADED photographic cutouts (Poly Haven, CC0;
-// see assets/textures/vegetation): one 2x2 atlas per group - four tree species
+// The foliage sprites come from the committed atlases (see
+// assets/textures/vegetation): one 2x2 atlas per group - four tree species
 // (broadleaf, acacia, conifer, dry broadleaf), four bush species (green
 // shrub, dry shrub, fern, scrub) and four grass cards (lush tuft, dry tuft,
 // low sprouts, sparse dry). Every instance picks its species from its site's
@@ -76,7 +76,7 @@ public:
 
     // Binds the renderer and loads the vegetation atlases (assetDirectory =
     // the demo's assets/textures folder; the vegetation/ subfolder holds the
-    // photographic species atlases). Safe to call again; a second call is a
+    // species atlases). Safe to call again; a second call is a
     // no-op. When the renderer cannot host the system (no capability, failed
     // texture or mesh creation) every update degrades to a no-op and
     // drawCommands() stays empty.
@@ -227,6 +227,11 @@ private:
     // Foliage emit styling: the ground-fade band and the aerial-haze fold
     // differ per family (trees fade hardest, grass not at all), and both key
     // on the card's distance from the anchor the mesh is baked against.
+    // The edge fade scales the CARD GEOMETRY down through the last stretch
+    // of the family's ring, so the outermost plants shrink into the terrain
+    // instead of stopping at a hard radius: an alpha-cutout card cannot
+    // fade by opacity in the opaque pass, and a scale fade photographs as
+    // the stand thinning out the way a real treeline does.
     struct FoliageEmitStyle
     {
         double groundFadeStartMeters = 0.0;
@@ -236,21 +241,22 @@ private:
         glm::vec3 hazeColor{};
         double hazeScaleMeters = 1.0;
         double hazeAsymptote = 0.0;
+        double edgeFadeStartMeters = 0.0; // card scale starts shrinking here
+        double edgeFadeEndMeters   = 0.0; // card reaches zero scale here
     };
 
-    // Foliage sprite textures. The PRIMARY source is the downloaded
-    // photographic atlases (tree/bush/grass, 2x2 species tiles each; see
-    // assets/textures/vegetation) loaded from the asset directory; the
-    // seed-generated procedural sprites remain as the fallback when those
-    // files are missing, so the demo degrades instead of vanishing.
-    // foam/mist/shadow sprites stay procedural in both cases (photographic
-    // foam banks exist but the blobs read identically at scatter scale).
+    // Foliage sprite textures. The committed atlases (tree/bush/grass, 2x2
+    // species tiles each; see assets/textures/vegetation) load from the asset
+    // directory as the primary source; the seed-generated procedural sprites
+    // remain as the fallback when those files are missing, so the demo
+    // degrades instead of vanishing. foam/mist/shadow sprites stay
+    // procedural in every configuration.
     void loadVegetationAtlases(const std::filesystem::path &assetDirectory);
     void buildSpriteTextures(); // fallback: seed-generated foliage sprites
     void buildSeaStateSprites(); // foam/mist/shadow, procedural in every configuration
 
     // Replicates one fallback sprite into the 2x2 tile grid the scatter's
-    // species UVs address (the photographic atlases ship that layout).
+    // species UVs address (the committed atlases ship that layout).
     engine::renderer::TextureHandle createSpriteAtlas(const std::vector<std::uint8_t> &sprite,
         std::uint32_t spriteSize);
 

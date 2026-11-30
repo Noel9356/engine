@@ -1,12 +1,12 @@
 # physics_particles configuration
 
-All keys live in the `[physics_particles]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them. `module.toml` mirrors every key under `config_keys` for documentation; the kernel validates known keys for engine sections and plugin manifests only, so unknown `[physics_particles]` keys are silently accepted.
+All keys live in the `[physics_particles]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them. `module.toml` mirrors the keys under `config_keys`, and the kernel feeds that list into its unknown-key validation.
 
 Every value is read once in `construct()`; the module does not follow configuration reloads. Keys are listed alphabetically.
 
 | Key | Type | Valid range / values | Default | Effect |
 | --- | --- | --- | --- | --- |
-| `physics_particles.fixed_rate_hz` | number | [1, 1000] | `60.0` | Fixed step rate (steps per second) used by `simulate`'s accumulator. `step` callers choose their own delta and must keep it constant. |
+| `physics_particles.fixed_rate_hz` | number | [10, 1000] | `60.0` | Fixed step rate (steps per second) used by `simulate`'s accumulator. `step` callers choose their own delta and must keep it constant. |
 | `physics_particles.insect_steer_gain` | number | (0, 1000] | `8.0` | Proportional gain of the insect wander controller (acceleration per meter per second of velocity error toward the hash-derived hover target). |
 | `physics_particles.insect_wander_radius` | number | (0, 1000] | `1.5` | Radius of the soft pull that keeps each insect near its spawn (or burst) point; beyond it the wander target gains an inward correction. |
 | `physics_particles.leaf_settle_seconds` | number | (0, 60] | `0.8` | How long a leaf particle holds its impact contact before expiring. |

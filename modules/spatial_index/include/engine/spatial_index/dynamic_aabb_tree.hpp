@@ -22,12 +22,22 @@
 namespace engine::spatial
 {
 
-// Tree tuning; setters clamp the values (fatMargin 0-10000, multiplier 0-1000).
+// Tree tuning; setters clamp the values (fatMargin 0-10000, multiplier 0-1000,
+// rebuild height >= 1, rebuild ratio >= 0). The rebuild thresholds feed
+// needsRebuild() when its arguments are left at zero.
 struct DynamicAabbTreeOptions
 {
     float fatMargin = 0.1f; // Extra world-unit padding grown around every new/updated bound.
 
     float displacementMultiplier = 2.0f; // How much predicted motion is pre-grown into the fat bound.
+
+    // Rebuild-hint thresholds: needsRebuild() compares the tree height against
+    // rebuildMaximumHeight and the surface-area ratio against
+    // rebuildSurfaceAreaRatio; a ratio of 0 keeps the size-aware default
+    // (8 * log2(proxies + 1)).
+    std::uint32_t rebuildMaximumHeight = 64u;
+
+    double rebuildSurfaceAreaRatio = 0.0;
 };
 
 // Batched proxy change for updateMany: new bounds plus the per-axis velocity/
@@ -47,7 +57,7 @@ class DynamicAabbTree final
 public:
     explicit DynamicAabbTree(float fatMargin = 0.1f) noexcept
     {
-        setOptions({fatMargin, 2.0f});
+        setOptions(DynamicAabbTreeOptions{fatMargin, 2.0f});
     }
 
     explicit DynamicAabbTree(const DynamicAabbTreeOptions &options) noexcept
@@ -59,11 +69,12 @@ public:
     {
         setFatMargin(options.fatMargin);
         setDisplacementMultiplier(options.displacementMultiplier);
+        setRebuildThresholds(options.rebuildMaximumHeight, options.rebuildSurfaceAreaRatio);
     }
 
     [[nodiscard]] DynamicAabbTreeOptions options() const noexcept
     {
-        return {fatMargin_, displacementMultiplier_};
+        return {fatMargin_, displacementMultiplier_, rebuildMaximumHeight_, rebuildSurfaceAreaRatio_};
     }
 
     void setFatMargin(float value) noexcept
@@ -84,6 +95,26 @@ public:
     [[nodiscard]] float displacementMultiplier() const noexcept
     {
         return displacementMultiplier_;
+    }
+
+    // Rebuild-hint thresholds used by needsRebuild() when its arguments are
+    // zero (height) or non-positive (ratio).
+    void setRebuildThresholds(std::uint32_t maximumHeight, double maximumSurfaceAreaRatio) noexcept
+    {
+        rebuildMaximumHeight_     = std::max(1u, maximumHeight);
+        rebuildSurfaceAreaRatio_  = std::isfinite(maximumSurfaceAreaRatio) && maximumSurfaceAreaRatio > 0.0
+                                      ? maximumSurfaceAreaRatio
+                                      : 0.0;
+    }
+
+    [[nodiscard]] std::uint32_t rebuildMaximumHeight() const noexcept
+    {
+        return rebuildMaximumHeight_;
+    }
+
+    [[nodiscard]] double rebuildSurfaceAreaRatio() const noexcept
+    {
+        return rebuildSurfaceAreaRatio_;
     }
     [[nodiscard]] std::size_t size() const noexcept
     {
@@ -135,7 +166,10 @@ public:
             return invalidProxy;
         }
         ++proxyCount_;
-        return makeHandle(leaf, node.generation);
+        // insertLeaf can grow the node vector, so the generation is re-read
+        // through a fresh index rather than through the reference above (which
+        // may point into released storage).
+        return makeHandle(leaf, nodes_[leaf].generation);
     }
 
     // Removes a proxy. The slot goes back to the free list and its generation
@@ -172,9 +206,10 @@ public:
     // Moves a proxy. If the new bounds still fit inside the current fat bound
     // the tree is untouched (only the tight bound is refreshed); otherwise the
     // leaf is removed and reinserted, pre-grown along `displacement` to reduce
-    // future reinserts. Reinsertion after a removal always has a free parent
-    // slot available (removeLeaf freed one, or the tree emptied), so this
-    // cannot fail through allocation.
+    // future reinserts. The reinsertion reserves a spare slot up front and
+    // checks its result: the freed parent slot is usually reused, but a
+    // retired slot or the tree's size limit can still fail it, in which case
+    // the proxy is rolled back like a failed insert().
     bool update(ProxyHandle handle, const Aabb &bounds, const std::array<float, 3> &displacement = {})
     {
         if (!bounds.valid())
@@ -187,15 +222,29 @@ public:
             nodes_[leaf].tightBounds = bounds;
             return true;
         }
+        if (!reserveUpdateSlot())
+            return false;
         removeLeaf(leaf);
         nodes_[leaf].tightBounds = bounds;
         nodes_[leaf].bounds      = fatten(bounds, displacement);
-        insertLeaf(leaf);
+        if (!insertLeaf(leaf))
+        {
+            // The splicing parent could not be allocated (the tree is at its
+            // size limit): roll the proxy back like insert() so the tree, the
+            // proxy count, and handle resolution stay consistent.
+            freeNode(leaf);
+            --proxyCount_;
+            return false;
+        }
         return true;
     }
 
-    // All-or-nothing batch of update(): every handle/bound is validated first,
-    // then applied; nothing changes if any entry is invalid.
+    // Batched update(): every handle/bound is validated first, so the tree is
+    // untouched when any entry is invalid. Updates then apply in order; an
+    // entry that cannot reserve its reinsertion slot (or whose reinsertion
+    // hits the tree size limit) fails the batch, and entries applied before
+    // the failure keep their new bounds (the same per-entry rollback update()
+    // applies).
     bool updateMany(std::span<const DynamicProxyUpdate> updates)
     {
         for (const DynamicProxyUpdate &update : updates)
@@ -208,79 +257,67 @@ public:
                 nodes_[leaf].tightBounds = update.bounds;
             else
             {
+                if (!reserveUpdateSlot())
+                    return false;
                 removeLeaf(leaf);
                 nodes_[leaf].tightBounds = update.bounds;
                 nodes_[leaf].bounds      = fatten(update.bounds, update.displacement);
-                insertLeaf(leaf);
+                if (!insertLeaf(leaf))
+                {
+                    freeNode(leaf);
+                    --proxyCount_;
+                    return false;
+                }
             }
         }
         return true;
     }
 
-    // Area query over the tree; same traversal shape as StaticBvh. Deep or
-    // skewed trees spill to a heap-backed stack instead of truncating results.
+    // Area query over the tree. Fat bounds prune traversal; tight bounds
+    // confirm each leaf hit, so fat padding never produces false hits. Deep
+    // or skewed trees spill to a heap-backed stack instead of truncating
+    // results.
     QueryStatistics query(const Aabb &area, std::vector<SpatialHit> &out,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        QueryStatistics stats{};
-        if (!area.valid() || root_ == invalidNode || categoryMask == 0)
-            return stats;
-        query_detail::TraversalStack stack(root_);
-        while (!stack.empty())
-        {
-            const std::uint32_t index = stack.pop();
-            const Node         &node  = nodes_[index];
-            ++stats.nodesVisited;
-            if ((node.categoryMask & categoryMask) == 0 || !node.bounds.intersects(area))
-                continue;
-            if (node.left == invalidNode)
+        if (!area.valid() || categoryMask == 0)
+            return {};
+        return traverse(
+            [&area, categoryMask](const Node &node) noexcept
             {
-                ++stats.leavesVisited;
-                if ((node.categoryMask & categoryMask) != 0 && node.tightBounds.intersects(area))
-                {
-                    out.push_back({makeHandle(index, node.generation), node.userData, node.categoryMask});
-                    ++stats.hits;
-                }
-            }
-            else if (!stack.pushChildren(node.right, node.left))
-                return stats;
-        }
-        return stats;
+                return (node.categoryMask & categoryMask) != 0 && node.bounds.intersects(area);
+            },
+            [&area, &out](std::uint32_t index, const Node &node)
+            {
+                if (!node.tightBounds.intersects(area))
+                    return false;
+                out.push_back({makeHandle(index, node.generation), node.userData, node.categoryMask});
+                return true;
+            });
     }
 
-    // Sphere query over dynamic proxies. The fat bounds prune traversal and
-    // tight bounds confirm each leaf hit before its generation-safe handle is emitted.
+    // Sphere query over dynamic proxies. Fat bounds prune traversal and tight
+    // bounds confirm each leaf hit before its generation-safe handle is emitted.
     QueryStatistics querySphere(const std::array<float, 3> &center, float radius,
         std::vector<SpatialHit> &out,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        QueryStatistics stats{};
-        if (root_ == invalidNode || categoryMask == 0 || !std::isfinite(center[0])
-            || !std::isfinite(center[1]) || !std::isfinite(center[2])
-            || !std::isfinite(radius) || radius < 0.0f)
-            return stats;
-        query_detail::TraversalStack stack(root_);
-        while (!stack.empty())
-        {
-            const std::uint32_t index = stack.pop();
-            const Node &node = nodes_[index];
-            ++stats.nodesVisited;
-            if ((node.categoryMask & categoryMask) == 0 || !query_detail::intersectsSphereValid(node.bounds, center, radius))
-                continue;
-            if (node.left == invalidNode)
+        if (categoryMask == 0 || !std::isfinite(center[0]) || !std::isfinite(center[1])
+            || !std::isfinite(center[2]) || !std::isfinite(radius) || radius < 0.0f)
+            return {};
+        return traverse(
+            [&center, radius, categoryMask](const Node &node) noexcept
             {
-                ++stats.leavesVisited;
-                if ((node.categoryMask & categoryMask) != 0
-                    && query_detail::intersectsSphereValid(node.tightBounds, center, radius))
-                {
-                    out.push_back({makeHandle(index, node.generation), node.userData, node.categoryMask});
-                    ++stats.hits;
-                }
-            }
-            else if (!stack.pushChildren(node.right, node.left))
-                return stats;
-        }
-        return stats;
+                return (node.categoryMask & categoryMask) != 0
+                    && query_detail::intersectsSphereValid(node.bounds, center, radius);
+            },
+            [&center, radius, &out](std::uint32_t index, const Node &node)
+            {
+                if (!query_detail::intersectsSphereValid(node.tightBounds, center, radius))
+                    return false;
+                out.push_back({makeHandle(index, node.generation), node.userData, node.categoryMask});
+                return true;
+            });
     }
 
     // Frustum query over dynamic proxies. Fat bounds are used for pruning and
@@ -288,30 +325,21 @@ public:
     QueryStatistics queryFrustum(const Frustum3 &frustum, std::vector<SpatialHit> &out,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        QueryStatistics stats{};
-        if (!frustum.valid() || root_ == invalidNode || categoryMask == 0)
-            return stats;
-        query_detail::TraversalStack stack(root_);
-        while (!stack.empty())
-        {
-            const std::uint32_t index = stack.pop();
-            const Node &node = nodes_[index];
-            ++stats.nodesVisited;
-            if ((node.categoryMask & categoryMask) == 0 || !query_detail::intersectsFrustumValid(node.bounds, frustum))
-                continue;
-            if (node.left == invalidNode)
+        if (!frustum.valid() || categoryMask == 0)
+            return {};
+        return traverse(
+            [&frustum, categoryMask](const Node &node) noexcept
             {
-                ++stats.leavesVisited;
-                if ((node.categoryMask & categoryMask) != 0 && query_detail::intersectsFrustumValid(node.tightBounds, frustum))
-                {
-                    out.push_back({makeHandle(index, node.generation), node.userData, node.categoryMask});
-                    ++stats.hits;
-                }
-            }
-            else if (!stack.pushChildren(node.right, node.left))
-                return stats;
-        }
-        return stats;
+                return (node.categoryMask & categoryMask) != 0
+                    && query_detail::intersectsFrustumValid(node.bounds, frustum);
+            },
+            [&frustum, &out](std::uint32_t index, const Node &node)
+            {
+                if (!query_detail::intersectsFrustumValid(node.tightBounds, frustum))
+                    return false;
+                out.push_back({makeHandle(index, node.generation), node.userData, node.categoryMask});
+                return true;
+            });
     }
 
     // Full top-down rebuild with median splits, recycling the existing leaf
@@ -363,10 +391,23 @@ public:
                 else
                 {
                     const std::uint32_t generation = rebuilt[index].generation;
-                    rebuilt[index]                 = Node{};
-                    rebuilt[index].generation      = generation == 0 ? 1u : generation;
-                    rebuilt[index].height          = -1;
-                    internalSlots.push_back(index);
+                    if (generation == 0u)
+                    {
+                        // Retired slot (its generation wrapped in an earlier
+                        // life): it must stay retired - reused neither as an
+                        // internal node nor through the free list - so a
+                        // handle from the slot's first lifetime can never
+                        // resolve again. Only the stale free-list link needs
+                        // clearing; the sweep below skips generation-0 slots.
+                        rebuilt[index].next = invalidNode;
+                    }
+                    else
+                    {
+                        rebuilt[index]            = Node{};
+                        rebuilt[index].generation = generation;
+                        rebuilt[index].height     = -1;
+                        internalSlots.push_back(index);
+                    }
                 }
             }
             if (internalSlots.size() < leaves.size() - 1u)
@@ -432,7 +473,8 @@ public:
             for (std::size_t reverse = rebuilt.size(); reverse != 0; --reverse)
             {
                 Node &node = rebuilt[reverse - 1u];
-                if (node.height < 0)
+                // Retired slots keep generation 0 and stay out of the list.
+                if (node.height < 0 && node.generation != 0u)
                 {
                     node.next   = newFreeList;
                     newFreeList = static_cast<std::uint32_t>(reverse - 1u);
@@ -455,31 +497,21 @@ public:
     QueryStatistics raycast(const Ray3 &ray, std::vector<DynamicRayHit> &out,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        QueryStatistics stats{};
-        if (root_ == invalidNode || categoryMask == 0)
-            return stats;
-        query_detail::TraversalStack stack(root_);
-        while (!stack.empty())
-        {
-            const std::uint32_t index = stack.pop();
-            const Node &node = nodes_[index];
-            ++stats.nodesVisited;
-            if ((node.categoryMask & categoryMask) == 0 || !intersectRay(node.bounds, ray))
-                continue;
-            if (node.left == invalidNode)
+        if (categoryMask == 0)
+            return {};
+        return traverse(
+            [&ray, categoryMask](const Node &node) noexcept
             {
-                ++stats.leavesVisited;
+                return (node.categoryMask & categoryMask) != 0 && intersectRay(node.bounds, ray);
+            },
+            [&ray, &out](std::uint32_t index, const Node &node)
+            {
                 float distance = 0.0f;
-                if (intersectRay(node.tightBounds, ray, &distance))
-                {
-                    out.push_back({makeHandle(index, node.generation), node.userData, node.categoryMask, distance});
-                    ++stats.hits;
-                }
-            }
-            else if (!stack.pushChildren(node.right, node.left))
-                return stats;
-        }
-        return stats;
+                if (!intersectRay(node.tightBounds, ray, &distance))
+                    return false;
+                out.push_back({makeHandle(index, node.generation), node.userData, node.categoryMask, distance});
+                return true;
+            });
     }
 
     // Tree quality snapshot: node count, height, worst sibling-height
@@ -522,16 +554,23 @@ public:
         return result;
     }
 
-    // Heuristic rebuild hint: true when the height exceeds maximumHeight or the
-    // surface-area ratio exceeds maximumSurfaceAreaRatio (<= 0 picks the default
-    // 8 * log2(proxies + 1)). Never triggers with fewer than two proxies.
-    [[nodiscard]] bool needsRebuild(std::uint32_t maximumHeight = 64u, double maximumSurfaceAreaRatio = 0.0) const
+    // Heuristic rebuild hint: true when the height exceeds maximumHeight or
+    // the surface-area ratio exceeds maximumSurfaceAreaRatio. A zero height or
+    // a non-positive ratio falls back to the configured thresholds
+    // (rebuildMaximumHeight / rebuildSurfaceAreaRatio, ratio 0 keeping the
+    // size-aware default 8 * log2(proxies + 1)). Never triggers with fewer
+    // than two proxies.
+    [[nodiscard]] bool needsRebuild(std::uint32_t maximumHeight = 0u, double maximumSurfaceAreaRatio = 0.0) const
     {
         if (proxyCount_ < 2)
             return false;
 
+        if (maximumHeight == 0u)
+            maximumHeight = rebuildMaximumHeight_;
         if (!std::isfinite(maximumSurfaceAreaRatio) || maximumSurfaceAreaRatio <= 0.0)
-            maximumSurfaceAreaRatio = 8.0 * std::log2(static_cast<double>(proxyCount_) + 1.0);
+            maximumSurfaceAreaRatio = rebuildSurfaceAreaRatio_ > 0.0
+                                          ? rebuildSurfaceAreaRatio_
+                                          : 8.0 * std::log2(static_cast<double>(proxyCount_) + 1.0);
         const DynamicTreeStatistics current = statistics();
         return current.height > maximumHeight || current.surfaceAreaRatio > maximumSurfaceAreaRatio;
     }
@@ -547,6 +586,40 @@ public:
     }
 
 private:
+    // Depth-first traversal shared by every query: prune(node) reports whether
+    // a node (leaf or internal) passes the query's category/bound test, and
+    // visitLeaf(index, node) confirms and records one leaf hit (true = hit
+    // appended). Owns the traversal statistics so the query wrappers only
+    // express their tests; a false pushChildren (heap migration failure) ends
+    // the walk with the results gathered so far. The visit callback may
+    // allocate into the output vector, so an allocation failure propagates to
+    // the caller instead of being swallowed or terminating.
+    template <typename PruneFn, typename LeafFn>
+    QueryStatistics traverse(PruneFn &&prune, LeafFn &&visitLeaf) const
+    {
+        QueryStatistics stats{};
+        if (root_ == invalidNode)
+            return stats;
+        query_detail::TraversalStack stack(root_);
+        while (!stack.empty())
+        {
+            const std::uint32_t index = stack.pop();
+            const Node         &node  = nodes_[index];
+            ++stats.nodesVisited;
+            if (!prune(node))
+                continue;
+            if (node.left == invalidNode)
+            {
+                ++stats.leavesVisited;
+                if (visitLeaf(index, node))
+                    ++stats.hits;
+            }
+            else if (!stack.pushChildren(node.right, node.left))
+                return stats;
+        }
+        return stats;
+    }
+
     // One tree node. Leaves (height == 0) hold a proxy; internal nodes (height
     // >= 1) only aggregate. height < 0 marks a slot on the free list (or a
     // rebuild scratch slot). bounds is the fat traversal bound, tightBounds the
@@ -589,6 +662,24 @@ private:
         return slot;
     }
 
+    // Ensures one spare slot so a remove/reinsert pair cannot throw through
+    // allocation (the freed parent slot is usually reused; a retired slot
+    // forces one push_back). Mirrors insert()'s geometric reservation.
+    bool reserveUpdateSlot() noexcept
+    {
+        try
+        {
+            const std::size_t required = nodes_.size() + 1u;
+            if (nodes_.capacity() < required)
+                nodes_.reserve(std::max(required, nodes_.capacity() + nodes_.capacity() / 2u));
+        }
+        catch (...)
+        {
+            return false;
+        }
+        return true;
+    }
+
     // Takes a slot from the free list (keeping its generation) or appends a new
     // one; invalidNode when the tree size limit is reached.
     std::uint32_t allocateNode()
@@ -620,7 +711,15 @@ private:
         node.tightBounds                     = {};
         ++node.generation;
         if (node.generation == 0)
-            node.generation = 1;
+        {
+            // The generation wrapped: retire the slot (generation 0 is never
+            // re-issued and the slot stays out of the free list) instead of
+            // restarting at 1, which would let a handle from the slot's first
+            // lifetime resolve again after 2^32 reuses - the ABA problem
+            // generation counters exist to prevent. Same policy as the ecs
+            // and entity_world handle tables.
+            return;
+        }
         node.next = freeList_;
         freeList_ = index;
     }
@@ -712,7 +811,14 @@ private:
             nodes_[leaf].parent = invalidNode;
             return;
         }
-        const std::uint32_t parent      = nodes_[leaf].parent;
+        const std::uint32_t parent = nodes_[leaf].parent;
+        if (parent == invalidNode)
+        {
+            // Detached leaf (a failed reinsertion left it unlinked): nothing
+            // to splice out, and following the "parent" chain would index the
+            // invalid slot.
+            return;
+        }
         const std::uint32_t grandParent = nodes_[parent].parent;
         const std::uint32_t sibling     = nodes_[parent].left == leaf ? nodes_[parent].right : nodes_[parent].left;
         if (grandParent != invalidNode)
@@ -893,6 +999,8 @@ private:
     std::size_t       proxyCount_             = 0;
     float             fatMargin_              = 0.1f;
     float             displacementMultiplier_ = 2.0f;
+    std::uint32_t     rebuildMaximumHeight_    = 64u;
+    double            rebuildSurfaceAreaRatio_ = 0.0;
 };
 
 } // namespace engine::spatial

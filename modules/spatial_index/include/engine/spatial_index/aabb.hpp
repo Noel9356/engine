@@ -146,8 +146,9 @@ public:
         return value;
     }
 
-    // Pushes both children; the right child is visited first, matching the
-    // classic `stack[right]; stack[left]` push order of fixed-array walks.
+    // Pushes both children; the left child (pushed last) is popped first,
+    // matching the classic `stack[right]; stack[left]` push order of
+    // fixed-array walks.
     // Returns false only when migrating to the heap buffer fails (allocation
     // failure); callers keep their previous overflow behaviour in that case.
     [[nodiscard]] bool pushChildren(std::uint32_t right, std::uint32_t left)

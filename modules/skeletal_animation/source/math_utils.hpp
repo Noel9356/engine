@@ -18,9 +18,11 @@
 namespace engine::skeletal_animation
 {
 
+using engine::math::conjugateQuaternion;
 using engine::math::multiplyQuaternion;
 using engine::math::normalizeQuaternion;
 using engine::math::quaternionDot;
+using engine::math::quaternionToRotationMatrix;
 using engine::math::rotateVector;
 
 using Pose = JointDescription;
@@ -113,33 +115,18 @@ inline void makeTransformMatrix(const Pose &pose, float output[16]) noexcept
 {
     float rotation[4] = {pose.rotation[0], pose.rotation[1], pose.rotation[2], pose.rotation[3]};
     normalizeQuaternion(rotation);
-    const float x = rotation[0];
-    const float y = rotation[1];
-    const float z = rotation[2];
-    const float w = rotation[3];
+    float rotationMatrix[9];
+    quaternionToRotationMatrix(rotation, rotationMatrix);
 
-    const float r00 = 1.0f - 2.0f * (y * y + z * z);
-    const float r01 = 2.0f * (x * y - z * w);
-    const float r02 = 2.0f * (x * z + y * w);
-    const float r10 = 2.0f * (x * y + z * w);
-    const float r11 = 1.0f - 2.0f * (x * x + z * z);
-    const float r12 = 2.0f * (y * z - x * w);
-    const float r20 = 2.0f * (x * z - y * w);
-    const float r21 = 2.0f * (y * z + x * w);
-    const float r22 = 1.0f - 2.0f * (x * x + y * y);
-
-    output[0] = r00 * pose.scale[0];
-    output[1] = r10 * pose.scale[0];
-    output[2] = r20 * pose.scale[0];
-    output[3] = 0.0f;
-    output[4] = r01 * pose.scale[1];
-    output[5] = r11 * pose.scale[1];
-    output[6] = r21 * pose.scale[1];
-    output[7] = 0.0f;
-    output[8] = r02 * pose.scale[2];
-    output[9] = r12 * pose.scale[2];
-    output[10] = r22 * pose.scale[2];
-    output[11] = 0.0f;
+    // Column c of the output takes the row-major 3x3's column c scaled by the
+    // matching axis scale: column-major (m0..m2, m4..m6, m8..m10).
+    for (std::uint32_t column = 0; column < 3; ++column)
+    {
+        const float axisScale = pose.scale[column];
+        for (std::uint32_t row = 0; row < 3; ++row)
+            output[column * 4 + row] = rotationMatrix[row * 3 + column] * axisScale;
+        output[column * 4 + 3] = 0.0f;
+    }
     output[12] = pose.translation[0];
     output[13] = pose.translation[1];
     output[14] = pose.translation[2];

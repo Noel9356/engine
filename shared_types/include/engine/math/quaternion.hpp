@@ -65,5 +65,38 @@ inline void rotateVector(const float quaternion[4], const float value[3], float 
     output[2] = z + qw * tz + (qx * ty - qy * tx);
 }
 
+// Conjugate of a quaternion (negated imaginary part, untouched real part); for
+// unit quaternions this is the inverse rotation.
+inline void conjugateQuaternion(const float value[4], float output[4]) noexcept
+{
+    output[0] = -value[0];
+    output[1] = -value[1];
+    output[2] = -value[2];
+    output[3] = value[3];
+}
+
+// Converts a unit quaternion to its 3x3 rotation matrix. `output` receives the
+// nine row-major coefficients (row 0: r00, r01, r02, then row 1, then row 2);
+// callers with column-major or 4x4 layouts re-index the coefficients into the
+// slots their convention needs. The input quaternion is used as given, so
+// callers hand it a unit quaternion (normalize first when in doubt).
+inline void quaternionToRotationMatrix(const float quaternion[4], float output[9]) noexcept
+{
+    const float x = quaternion[0];
+    const float y = quaternion[1];
+    const float z = quaternion[2];
+    const float w = quaternion[3];
+
+    output[0] = 1.0f - 2.0f * (y * y + z * z);
+    output[1] = 2.0f * (x * y - z * w);
+    output[2] = 2.0f * (x * z + y * w);
+    output[3] = 2.0f * (x * y + z * w);
+    output[4] = 1.0f - 2.0f * (x * x + z * z);
+    output[5] = 2.0f * (y * z - x * w);
+    output[6] = 2.0f * (x * z - y * w);
+    output[7] = 2.0f * (y * z + x * w);
+    output[8] = 1.0f - 2.0f * (x * x + y * y);
+}
+
 } // namespace engine::math
 

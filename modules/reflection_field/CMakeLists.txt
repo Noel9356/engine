@@ -1,3 +1,20 @@
+include(engine_fetch_dependency)
+
+# The probe tracing and resolve passes compile GLM vector math directly (the
+# shared engine/renderer/lighting_cpu_pipeline.hpp and lighting_ray_core.hpp
+# headers include GLM themselves), so this module declares the dependency it
+# uses - the same revision the camera and renderer modules pin.
+engine_fetch_dependency(
+    glm
+    OWNER
+    reflection_field
+    GIT_REPOSITORY
+    https://github.com/g-truc/glm.git
+    GIT_TAG
+    1.0.1
+    HEADER_ONLY
+)
+
 add_library(
     engine_reflection_field_capabilities
     INTERFACE

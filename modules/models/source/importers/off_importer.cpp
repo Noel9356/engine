@@ -100,21 +100,23 @@ bool parseFiniteFloat(const std::string &token, float &value)
 }
 } // namespace
 
-// Imports an OFF/COFF file; colors are read only for COFF with importVertexColors.
+// Imports an OFF/COFF file. COFF rows carry per-vertex colors (3 or 4
+// values, 0..1 floats or 0..255 bytes); they are always consumed so the
+// token stream stays aligned whether or not importVertexColors keeps them
+// (colors are read and discarded when the option is off). Vertex rows may
+// also carry a fourth homogeneous coordinate in plain OFF files; the
+// remainder of each row is skipped after the fields this importer uses, and
+// face rows close the same way (face colors are legal OFF syntax).
 bool importOffFile(const std::filesystem::path &path, ModelRecord &record, const ModelLoadOptions &options,
     const ModelTransform &transform, ModelLoadError *error)
 {
-    std::error_code     fileError;
-    const std::uint64_t fileSize = std::filesystem::file_size(path, fileError);
-    if (fileError)
-    {
-        reportError(error, ModelLoadError::ParseFailed);
+    std::uint64_t       fileSize = 0;
+    if (!statSourceFile(path, fileSize, error))
         return false;
-    }
     std::ifstream input(path, std::ios::binary);
     if (!input)
     {
-        reportError(error, ModelLoadError::FileNotFound);
+        reportError(error, ModelLoadError::ParseFailed);
         return false;
     }
 
@@ -124,7 +126,11 @@ bool importOffFile(const std::filesystem::path &path, ModelRecord &record, const
         reportError(error, ModelLoadError::ParseFailed);
         return false;
     }
-    const bool hasColors = token == "COFF" && options.importVertexColors;
+    // COFF declares colors: consume three color tokens whether or not they are
+    // kept, so the following rows parse from the right offsets. Colors arrive
+    // as 0..1 floats or 0..255 bytes; anything else on the row (a fourth
+    // alpha channel) is skipped with the rest of the line.
+    const bool hasColors = token == "COFF";
 
     std::uint32_t vertexCount = 0;
     std::uint32_t faceCount   = 0;
@@ -159,7 +165,7 @@ bool importOffFile(const std::filesystem::path &path, ModelRecord &record, const
     std::vector<std::array<float, 11>> vertices(vertexCount);
     for (auto &vertex : vertices)
     {
-        vertex = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+        std::copy(defaultVertexRow.begin(), defaultVertexRow.end(), vertex.begin());
     }
     for (std::uint32_t index = 0; index < vertexCount; ++index)
     {
@@ -190,17 +196,21 @@ bool importOffFile(const std::filesystem::path &path, ModelRecord &record, const
                     return false;
                 }
             }
-
-            // COFF colors may be 0..1 floats or 0..255 bytes; scale down when any
-            // channel exceeds 1. Anything after the color on the line is ignored.
-            const float scale = std::max({color[0], color[1], color[2]}) > 1.0f ? (1.0f / 255.0f) : 1.0f;
-            for (std::size_t channel = 0; channel < 3; ++channel)
+            if (options.importVertexColors)
             {
-                vertices[index][6 + channel] = std::clamp(color[channel] * scale, 0.0f, 1.0f);
+                // COFF colors may be 0..1 floats or 0..255 bytes; scale down when any
+                // channel exceeds 1.
+                const float scale = std::max({color[0], color[1], color[2]}) > 1.0f ? (1.0f / 255.0f) : 1.0f;
+                for (std::size_t channel = 0; channel < 3; ++channel)
+                {
+                    vertices[index][6 + channel] = std::clamp(color[channel] * scale, 0.0f, 1.0f);
+                }
             }
-
-            input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
         }
+        // Skip the remainder of the row (a homogeneous w coordinate, a fourth
+        // alpha channel, trailing separators): OFF rows are line-oriented, and
+        // leaving unread fields in the stream would shift the next row's parse.
+        input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
     }
 
     std::vector<std::uint32_t> indices;
@@ -240,6 +250,10 @@ bool importOffFile(const std::filesystem::path &path, ModelRecord &record, const
                 previous = vertex;
             }
         }
+        // Face rows may close with per-face colors (3 or 4 values); skip the
+        // remainder of the row so the next face header parses from its own
+        // first token.
+        input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
     }
 
     if (indices.empty())
@@ -278,16 +292,10 @@ bool importOffFile(const std::filesystem::path &path, ModelRecord &record, const
         }
         else
         {
-            std::vector<float> normals;
-            if (!accumulateIndexedSmoothNormals(interleaved, indices, normals))
+            if (!applySmoothNormals(interleaved, indices))
             {
                 reportError(error, ModelLoadError::ParseFailed);
                 return false;
-            }
-            for (std::size_t vertex = 0; vertex < normals.size() / 3; ++vertex)
-            {
-                std::copy_n(
-                    normals.data() + vertex * 3, 3, interleaved.data() + vertex * renderer::meshVertexFloatCount + 3);
             }
         }
     }
@@ -296,6 +304,8 @@ bool importOffFile(const std::filesystem::path &path, ModelRecord &record, const
     part.vertices = std::move(interleaved);
     part.indices  = std::move(indices);
     part.name     = path.stem().string();
+    // OFF carries no materials; triangle slots follow the importer convention.
+    fillInvalidTriangleMaterials(part, options.importMaterials);
     accumulateBounds(part, record);
     record.parts.push_back(std::move(part));
     reportError(error, ModelLoadError::None);

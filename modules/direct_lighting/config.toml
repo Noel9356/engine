@@ -11,3 +11,7 @@ base_lights                     = 8
 vulkan_discrete_gpu_lights      = 32
 vulkan_integrated_gpu_lights    = 24
 vulkan_virtual_gpu_lights       = 16
+# Ceiling a Vulkan device without compute shaders resolves to at most: the
+# renderer's light loop falls back to per-draw uniform updates there, so the
+# automatic budget stays small enough to keep that fallback frame-cheap.
+no_compute_shader_lights        = 16

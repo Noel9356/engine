@@ -66,7 +66,7 @@ public:
             value && *value > 0 && *value <= 1000)
             settings_.maximumStepsPerSimulate = static_cast<std::uint32_t>(*value);
         if (const auto value = context.configurationFloatingInSection("physics_fluid", "fixed_rate_hz");
-            value && *value >= 1.0 && *value <= 1000.0 && std::isfinite(*value))
+            value && *value >= 10.0 && *value <= 1000.0 && std::isfinite(*value))
             settings_.fixedRateHz = *value;
         if (const auto value = context.configurationFloatingInSection("physics_fluid", "maximum_velocity");
             value && *value > 0.0 && *value <= 10'000.0 && std::isfinite(*value))
@@ -137,7 +137,10 @@ private:
         setError(error, FluidError::None);
         if (rigid_ == nullptr)
         {
-            setError(error, FluidError::InvalidHandle);
+            // An unavailable rigid capability is a description-level
+            // failure (the documented error convention); unknown HANDLES
+            // are the InvalidHandle cases.
+            setError(error, FluidError::InvalidDescription);
             return invalidFluid;
         }
         if (description == nullptr)
@@ -257,7 +260,7 @@ private:
         }
         if (positions == nullptr && count > 0)
         {
-            setError(error, FluidError::InvalidDescription);
+            setError(error, FluidError::InvalidHandle);
             return 0u;
         }
         // Budget checks compute in 64-bit so a huge caller-supplied count

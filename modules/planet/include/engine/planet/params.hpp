@@ -36,7 +36,7 @@ inline constexpr std::uint32_t maxFbmOctaves = 12;
 struct PlanetGenerationParams
 {
     // ---- identity and scale --------------------------------------------------
-    std::uint64_t seed           = 1;      // root of every noise stream
+    std::uint64_t seed           = 1337;   // root of every noise stream
     double        radiusMeters   = 6371000.0; // mean planet radius (datum). The showcase
     // default is Earth's volumetric mean radius (6371 km, NASA/GSFC Earth fact
     // sheet): with the metric relief layers below (hills, gullies, strata at
@@ -48,7 +48,12 @@ struct PlanetGenerationParams
     // (continents through ranges) scale with the radius; the close-range
     // layers (hills and finer) stay metric - see config.toml.
     double        centerMeters[3] = {0.0, 0.0, 0.0};
-    double        seaLevelOffsetMeters = 0.0; // + raises the oceans above the datum
+    double        seaLevelOffsetMeters = 400.0; // + raises the oceans above the datum.
+    // The default floods the coastal plains the way Earth's interglacial
+    // oceans do (continental shelves ARE flooded plains), leaving roughly
+    // a third of the surface above water like Earth's 29% - a showcase
+    // planet with far more land photographs as a continental desert world,
+    // not a Blue Marble.
     double        axis[3]        = {0.0, 1.0, 0.0}; // spin axis (latitude pole), normalized in validate()
 
     // ---- chunk cache -------------------------------------------------------------
@@ -87,7 +92,7 @@ struct PlanetGenerationParams
     // near field, and the rule is independent of planet radius, viewport and
     // zoom. The distance uses the node bounding-sphere point nearest the eye,
     // so a node stays coarse only when its whole volume is far enough away.
-    double        lodAngularVoxelRadians = 0.02;
+    double        lodAngularVoxelRadians = 0.011;
     // Per-depth low-pass on the density field: a marching-cubes lattice needs
     // ~4 samples per wavelength to reconstruct a surface without visible
     // jaggedness (2 samples per wavelength is the hard Nyquist floor, but at
@@ -101,7 +106,14 @@ struct PlanetGenerationParams
     // evaluates its lattice with its own (stronger) cutoff and the conforming
     // boundary machinery hands exactly those values to the fine side, so the
     // shared plane stays consistent with the coarse neighbor's mesh.
-    double        lodBandLimitFactor = 2.2;
+    double        lodBandLimitFactor = 3.0;
+    // Slope bound of the simplex streams behind the octree's solid/air probe
+    // margin (bandLimitedProbeMargin): the measured gradient ceiling of the
+    // noise in wavelength-normalized coordinates, with headroom. Larger
+    // values widen every probe margin, refining more octree nodes before a
+    // solid/air verdict is trusted; the default covers the measured ceiling
+    // with headroom and should only move when the noise schedule changes.
+    double        probeMarginSlopeBound = 16.0;
     bool          horizonCulling     = true; // skip nodes behind the planet horizon
     // Streaming coverage for visible chunks whose mesh has not finished
     // building: such a chunk draws its nearest finished ANCESTOR whose LOD
@@ -139,7 +151,7 @@ struct PlanetGenerationParams
                                                // averages ~840 m above sea level)
     double continentWavelengthMeters = 3610000.0; // feature scale of the continent field
                                                // (real continents span 3,000-8,000 km)
-    FbmParams continentsFbm{4, 2.0, 0.5};    // octaves etc. of the continent field. Fewer
+    FbmParams continentsFbm{3, 2.0, 0.5};    // octaves etc. of the continent field. Fewer
     // octaves = fewer medium patches: the landmass cores stay contiguous and
     // coastline complexity comes from the warp and the hills near the shore.
 
@@ -284,12 +296,27 @@ struct PlanetGenerationParams
     double hillWavelengthMeters    = 1000.0;
     FbmParams hillsFbm{5, 2.0, 0.5};
 
+    // Fluvial incision: dendritic drainage network carved into hill country.
+    // The ridged fBm's zero-crossing surfaces form connected tree-shaped
+    // crease networks, so subtracting the field cuts channels along them -
+    // the gullies, draws and dry stream beds rolling terrain needs to read
+    // as eroded land instead of smooth noise. The channels deepen with the
+    // ground's own steepness energy (the same cliff-energy measure the
+    // terrace mask reads), weighted toward fluvialPlainsFraction on flat
+    // ground so plains keep shallow smooth swales. Amplitude 0 disables.
+    double fluvialAmplitudeMeters  = 34.0;   // channel depth at full slope weight
+    double fluvialWavelengthMeters = 250.0;  // channel spacing between the hill
+                                             // and detail wavelengths
+    double fluvialPlainsFraction   = 0.50;   // incision kept on flat ground;
+                                             // swales, not gullies
+    FbmParams fluvialFbm{3, 2.2, 0.55};
+
     // Fine detail layer: the surface roughness close-range cameras actually
     // see (rock ribs, soil ripples, scree). Without it the terrain between
     // the hill wavelength and the voxel size is featureless and reads as
     // plastic. Weighted like the overhang term: mountains and cliffs carry
     // full strength, plains keep detailPlainsFraction.
-    double detailAmplitudeMeters  = 14.0;    // roughness height at the base wavelength
+    double detailAmplitudeMeters  = 17.0;    // roughness height at the base wavelength
     double detailWavelengthMeters = 120.0;  // feature size of the finest terrain layer.
     // Keep the base wavelength >= ~26x the target voxel: the 4-octave stack then
     // bottoms out near the band limit (4 voxels) and no octave is wasted below it.
@@ -397,7 +424,11 @@ struct PlanetGenerationParams
     double poleTemperature    = 0.12;  // temperature01 at the poles, sea level
     double temperaturePerturbation = 0.09; // amplitude of the temperature noise field
     double temperatureWavelengthMeters = 2124000.0;
-    double temperatureLapseMeters = 1100.0; // meters of altitude per 1.0 temperature01
+    double temperatureLapseMeters = 8500.0; // meters of altitude per 1.0 temperature01.
+    // Earth's environmental lapse rate (~6.5 deg C/km) over the ~55 deg C
+    // a full temperature01 unit spans gives one unit per ~8.5 km: at that
+    // scale mid-latitude lowlands keep temperate climates and only real
+    // mountain country cools past the snow line.
     double moistureWavelengthMeters = 1487000.0;
     double moisturePerturbation = 0.24;
     double moistureWarpAmplitude = 0.22;    // bends the moisture field so biome patches
@@ -431,11 +462,11 @@ struct PlanetGenerationParams
     // dry belts, a mild wet belt over the temperate westerlies and weak polar
     // highs). Positive wets the belt's latitude band, negative dries it; 0
     // removes the belt. Keys: moisture_belt_*_amplitude.
-    double moistureBeltEquatorAmplitude    = 0.20;
+    double moistureBeltEquatorAmplitude    = 0.34;
     double moistureBeltSubtropicalAmplitude = -0.26;
     double moistureBeltTemperateAmplitude  = 0.10;
     double moistureBeltPolarAmplitude      = -0.06;
-    double colorVariation = 0.34;           // per-point albedo jitter (0 = flat palette)
+    double colorVariation = 0.38;           // per-point albedo jitter (0 = flat palette)
     double colorVariationWavelengthMeters = 260.0; // feature size of the albedo jitter field
     double colorVariationGroundWavelengthMeters = 11.0; // near-field mottle for ground-level views;
                                                         // keep above ~2x the finest voxel or the LOD
@@ -447,7 +478,7 @@ struct PlanetGenerationParams
     // feature size (keep it above ~4x the finest voxel so the field survives
     // the LOD band limit). Keys: soil_patch_strength, soil_patch_wavelength_meters.
     double soilPatchStrength          = 0.30;
-    double soilPatchWavelengthMeters  = 60.0;
+    double soilPatchWavelengthMeters  = 120.0;
     // Dryness mosaic: a broad ground-scale field that senesces vegetated
     // ground - the current biome tone shifts toward its dry, yellow-tan
     // counterpart over roughly a third of the surface, breaking grasslands,
@@ -456,14 +487,14 @@ struct PlanetGenerationParams
     // mosaic feature size (keep it above ~4x the finest voxel). Keys:
     // dry_patch_strength, dry_patch_wavelength_meters.
     double dryPatchStrength           = 0.45;
-    double dryPatchWavelengthMeters   = 30.0;
-    double snowLineMeters = 2400.0;          // sea-level snow line (drops as climate cools);
+    double dryPatchWavelengthMeters   = 90.0;
+    double snowLineMeters = 4800.0;          // sea-level snow line (drops as climate cools);
                                             // only the highest massifs are glaciated, polar
                                             // caps come from latitude alone. Earth's
-                                            // permanent snow line sits near 4500 m at the
-                                            // equator and ~3000 m in the Alps; against this
-                                            // planet's relief amplitudes the scaled value
-                                            // keeps mid-latitude hills green and snow
+                                            // permanent snow line sits near 4500-5000 m at the
+                                            // equator and ~3000 m in the Alps, so the
+                                            // default tracks the real equatorial line and
+                                            // keeps mid-latitude hills green with snow
                                             // pinned to high country and polar air.
     double beachWidthMeters = 5.0;          // shoreline band width above sea level (wide
                                             // enough to read as sand from a standing eye)
@@ -482,7 +513,7 @@ struct PlanetGenerationParams
     // how dark the wet sand reads.
     double beachWetWidthMeters = 6.0;       // elevation band above sea level that reads wet
     double beachWetDarkening   = 0.45;     // 0 = dry sand everywhere, 1 = near-black wet band
-    double rockSlopeThreshold = 0.46;       // slope (1 - up-dot-normal) where rock takes over;
+    double rockSlopeThreshold = 0.40;       // slope (1 - up-dot-normal) where rock takes over;
                                             // steep faces scrape soil and grass into bare
                                             // rock while rolling hills stay green
     double rockStrataContrast = 0.75;       // luminance banding on rock faces, keyed to the
@@ -498,7 +529,7 @@ struct PlanetGenerationParams
     // with a 1024-texel texture photographs at ~3 mm per texel). Keep every
     // tile at or above the finest voxel's band limit - a tile much smaller
     // than a coarse chunk's voxel fades out with the LOD anyway.
-    double terrainTextureTileMetersGround = 8.0;  // meters per texture tile on ground surfaces
+    double terrainTextureTileMetersGround = 6.0;  // meters per texture tile on ground surfaces
     double terrainTextureTileMetersRock   = 14.0;  // meters per texture tile on rock surfaces
     // The water sheet tiles the same projection keyed to the radial
     // direction (stable against the wave-slope normal wiggles).
@@ -528,7 +559,7 @@ struct PlanetGenerationParams
     // control how softly each transition interpolates between palette rows.
     double biomeBlendWidth       = 0.06;  // half-width on the temperature/moisture axes
     double slopeBlendWidth       = 0.08;  // half-width around the rock slope threshold
-    double elevationBlendFraction = 0.12; // snow/water band blend as a fraction of band width
+    double elevationBlendFraction = 0.16; // snow/water band blend as a fraction of band width
 
     // Biome palette, linear RGB rows in Biome enum order (biomeCount rows of 3).
     // The rows carry the albedos the surface photographs through the demo's
@@ -563,6 +594,11 @@ struct PlanetGenerationParams
     double walkGroundSnapMeters           = 0.9;  // drop the feet follow without falling
     double walkMaxStepUpMeters            = 0.55; // highest ledge walked straight onto
     double walkMaxClimbGrade              = 3.5;  // rise/run above this blocks (tan; ~74 deg)
+    // Slack added to every ground-probe window (move, snap, landing, and
+    // the horizontal sweep) on top of the configured step-up and snap
+    // distances, so each probe covers the worst-case vertical excursion
+    // between the position being tested and the surface it may miss.
+    double walkProbeSlackMeters            = 1.0;  // extra probe-window headroom
     // Speed cap of the falling integration. Terminal velocity bounds the
     // landing probe the fall needs (the probe scales with speed * delta), so
     // a long fall resolves the ground with a bounded number of march steps
@@ -584,8 +620,8 @@ struct PlanetGenerationParams
                                                // visible air shell: the Kármán line at 100 km is
                                                // 1.6% of the radius - the thin blue limb real
                                                // orbital photographs show)
-    float atmosphereZenithColor[3]  = {0.060f, 0.170f, 0.580f};
-    float atmosphereHorizonColor[3] = {0.470f, 0.620f, 0.860f};
+    float atmosphereZenithColor[3]  = {0.045f, 0.135f, 0.440f};
+    float atmosphereHorizonColor[3] = {0.320f, 0.460f, 0.660f};
     // Aerial perspective (see atmosphere.hpp): the haze weight along a sight
     // line saturates exponentially with distance. The scale is the
     // exponential's scale length in meters - larger values keep the
@@ -593,14 +629,14 @@ struct PlanetGenerationParams
     // the whole distance range hazing over at once. The asymptote caps the
     // haze weight even at infinite distance, keeping the farthest terrain
     // faintly readable as terrain instead of fading fully into sky.
-    double aerialPerspectiveScaleMeters   = 15000.0; // sight-line distance at which the haze has covered
+    double aerialPerspectiveScaleMeters   = 8000.0; // sight-line distance at which the haze has covered
                                                     // ~63% of its asymptote (the exponential's scale
                                                     // length, in meters - real clear-air haze runs at
                                                     // this scale: Koschmieder visibilities of 20-80 km
-                                                    // imply extinction scale lengths of ~5-20 km, so a
-                                                    // 15 km scale keeps the midground clear while the
+                                                    // imply extinction scale lengths of ~5-20 km, so an
+                                                    // 8 km scale keeps the midground clear while the
                                                     // far ridge dissolves gradually into the horizon)
-    double aerialPerspectiveAsymptote     = 0.72; // haze weight the profile approaches at infinite distance
+    double aerialPerspectiveAsymptote     = 0.65; // haze weight the profile approaches at infinite distance
     // How strongly the DIRECT sun light (terrain/water/specular lighting, the
     // sun disc) adopts the atmosphere's transmittance tint (see
     // sunDirectTint in atmosphere.hpp): 1 gives the physical curve, 0 keeps
@@ -649,7 +685,7 @@ struct PlanetGenerationParams
     // instead of a painted stripe.
     double waterFoamWidthMeters = 2.5;  // depth band under the surface that reads as surf; wide
                                         // enough to read as a breaker line from a standing eye
-    double waterFoamStrength    = 0.60; // 0 = no foam, 1 = solid white surf band
+    double waterFoamStrength    = 0.72; // 0 = no foam, 1 = solid white surf band
     // Falloff exponent of the breaker band across its depth range: 2 keeps a
     // broad wash of surf over the whole shallow shelf, 4 squeezes the
     // breakers into a tight rim at the waterline (real surf hugs the shore).
@@ -668,7 +704,7 @@ struct PlanetGenerationParams
     // the radial direction, giving the sea sun-glint texture at close range.
     // The amplitude is a radian-scale tilt; it fades out under the LOD band
     // limit like every other noise term, so coarse chunks keep a smooth sea.
-    double     waterWaveAmplitude          = 0.16;
+    double     waterWaveAmplitude          = 0.28;
     double     waterWaveWavelengthMeters   = 8.0;
     // Amplitude of the half-wavelength chop riding the swell, as a fraction
     // of the swell tilt: the chop breaks the sun glint into sparkle. 0 gives
@@ -684,7 +720,7 @@ struct PlanetGenerationParams
     // other noise term, so coverage sampled at a coarse spacing stays free of
     // sub-spacing speckle.
     bool  cloudsEnabled       = true;
-    double cloudCoverageAmount    = 0.42;   // approximate sky fraction under cloud (0 = clear)
+    double cloudCoverageAmount    = 0.40;   // approximate sky fraction under cloud (0 = clear)
     double cloudWavelengthMeters  = 520000.0; // feature scale of the cloud field (scale with the
                                              // radius): the individual cloud masses an orbital
                                              // photograph resolves run ~200-800 km across - real
@@ -724,9 +760,9 @@ struct PlanetGenerationParams
     // actually parses - see cloud_convective_strength) and the cyclone
     // vortex family's strength multiplier (the spiral shear that wraps
     // the banks near each seed-derived storm into comma heads and arms).
-    double cloudWispStrength      = 0.40;
+    double cloudWispStrength      = 0.18;
     double cloudConvectiveStrength = 0.50;
-    double cloudCycloneStrength   = 0.70;
+    double cloudCycloneStrength   = 0.45;
     // METRIC wavelengths of the texture-detail octaves above (independent of
     // the radius-scaled cloudWavelengthMeters): real cumulus and their
     // mesoscale organization are absolute sizes - a typical cumulus spans
@@ -753,7 +789,7 @@ struct PlanetGenerationParams
     // altitude), so the shadows fall AWAY from their banks the way real
     // cloud shadows do and stay consistent with the cloud layer from orbit
     // and from the ground. 0 disables.
-    double cloudShadowStrength   = 0.45;
+    double cloudShadowStrength   = 0.12;
     // Penumbra softening of the cast shadows: the shadow field widens the
     // coverage's own edge band by this fraction, so shadows read as soft-
     // edged darkening under their banks (real cloud shadows blur with the
@@ -777,7 +813,7 @@ struct PlanetGenerationParams
     // shadow does - the renderer's own lighting stays the authority on
     // slope shading; this term only adds what slopes alone cannot express,
     // terrain occluding terrain. 0 disables.
-    double terrainSelfShadowStrength = 0.55;
+    double terrainSelfShadowStrength = 0.78;
     // Sun-ray travel the per-vertex march resolves (a tall escarpment's
     // shadow reach): occluders farther up-sun than this stop mattering, and
     // the march's density cutoff rides at a fraction of it (relief finer
@@ -785,7 +821,7 @@ struct PlanetGenerationParams
     // shadow casting). Kept LOD-independent - the same march from the same
     // point whatever chunk depth samples it - so neighboring chunks at
     // different depths agree on every shared boundary vertex.
-    double terrainSelfShadowReachMeters = 160.0;
+    double terrainSelfShadowReachMeters = 260.0;
 
     // ---- high cirrus deck (streak field; see atmosphere.hpp) ---------------------
     // A thin ice-crystal deck above the cumulus shell: filamentary streaks
@@ -848,7 +884,7 @@ struct PlanetGenerationParams
     // so a space view reads a green arc along the dark limb while day-side
     // and twilight ground views stay clean. 0 strength disables the glow.
     bool   auroraEnabled = true;
-    double auroraStrength = 0.55; // 0 = no glow, 1 = the full curtain brightness
+    double auroraStrength = 0.35; // 0 = no glow, 1 = the full curtain brightness
 
     // ---- surface scatter (ground-level life; consumers mesh it) ---------------
     // The ground-level real-world elements the terrain's color field cannot
@@ -874,11 +910,13 @@ struct PlanetGenerationParams
     double whitecapWindSpeedMps   = 9.0;  // the 10 m wind speed the sea state follows
     bool   surfFoamEnabled        = true; // shore-parallel breaking-wave foam bands
     double surfFoamStrength       = 0.70;
-    bool   birdsEnabled           = true;
+    bool   birdsEnabled           = false; // off by default: a distant flock renders as a few-pixel
+                                           // sprite stack the eye parses as a floating artifact;
+                                           // a run that wants them sets the key true
     double birdFlockCount         = 2.0;  // flocks within the scatter radius
     double birdFlockSize          = 9.0;  // birds per flock
     bool   valleyMistEnabled      = true;
-    double valleyMistStrength     = 0.50; // 0 = clear valleys, 1 = heavy ground fog
+    double valleyMistStrength     = 0.30; // 0 = clear valleys, 1 = heavy ground fog
     double scatterRebuildDistanceMeters = 18.0; // camera movement that triggers a re-scatter
 
     // ---- debug ------------------------------------------------------------------

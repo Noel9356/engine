@@ -51,6 +51,7 @@ struct CameraDefaults
     float             maximumDeltaSeconds = builtInMaximumDeltaSeconds;
     float             pitchLimitDegrees   = builtInPitchLimitDegrees;
     bool              flyMovementFollowsPitch = true;
+    bool              orbitMouseLook      = false;
     std::size_t       maximumCameras      = builtInMaximumCameras;
 };
 

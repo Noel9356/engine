@@ -52,6 +52,9 @@ public:
             runtimeInitializer_             = script_runtime::tryRegisterRuntimeInitializer(
                 scriptRuntime_, initializeInputActionsLuaRuntime, &luaBridgeContext_);
         }
+        // The optional window capability supplies the client-area extent used
+        // to normalize absolute cursor positions (MousePosition) to [0, 1].
+        windowCapability_ = context.tryAcquireCapability<window::WindowCapability>();
     }
     void start() override {}
     void stop() override
@@ -83,7 +86,7 @@ private:
             .kind                 = ParticipantKind::EngineModule,
             .version              = "0.1.0",
             .providedCapabilities = {"input_actions"},
-            .optionalCapabilities = {"script_runtime"}};
+            .optionalCapabilities = {"script_runtime", "window"}};
     }
     // Each capability entry point locks the module mutex then forwards to the
     // matching registry/evaluator method. The lambda indirection keeps the
@@ -179,7 +182,17 @@ private:
     {
         if (event == nullptr)
             return false;
-        return internal::feedWindowEvent(*devices_, windowHandle, *event);
+        // Query the window extent through the optional window capability so
+        // MousePosition can be normalized. The window module takes no locks
+        // and never calls back into this module, so this is deadlock-free
+        // while the module mutex is held; without the capability the extent
+        // stays zero and coordinates pass through unnormalized.
+        internal::WindowExtent extent{};
+        if (windowCapability_ != nullptr && windowCapability_->getSize != nullptr)
+        {
+            windowCapability_->getSize(windowCapability_->self, windowHandle, &extent.width, &extent.height);
+        }
+        return internal::feedWindowEvent(*devices_, windowHandle, *event, extent);
     }
 
     // --- Frame pipeline ---
@@ -204,6 +217,7 @@ private:
     internal::InputActionsConfiguration                              config_{};
     std::mutex                                                       mutex_;
     script_runtime::ScriptRuntimeCapability                         *scriptRuntime_ = nullptr;
+    window::WindowCapability                                         *windowCapability_ = nullptr;
     script_runtime::ScriptRuntimeInitializerHandle                   runtimeInitializer_
         = script_runtime::invalidScriptRuntimeInitializer;
     InputActionsLuaBridgeContext                                     luaBridgeContext_{};
@@ -215,12 +229,15 @@ private:
 } // namespace
 } // namespace engine::input_actions
 
-// Module entry table: kernel ABI, module identity, and the single provided
-// capability; no requirements, optional capabilities, or permissions.
+// Module entry table: kernel ABI, module identity, the single provided
+// capability, and the optional script_runtime/window capabilities; no
+// requirements or permissions. The count must match the runtime manifest
+// (makeManifest) - the kernel cross-checks the two and abandons the module
+// when they disagree.
 extern "C" ENGINE_MODULE_EXPORT const engine::EngineModuleEntryTable *engineQueryModuleEntryTable()
 {
     static const char *const                    provided[] = {"input_actions"};
-    static const char *const                    optional[] = {"script_runtime"};
+    static const char *const                    optional[] = {"script_runtime", "window"};
     static const engine::EngineModuleEntryTable entry      = {
         .abiVersion               = engine::engineModuleAbiVersion,
         .moduleName               = "input_actions",
@@ -231,7 +248,7 @@ extern "C" ENGINE_MODULE_EXPORT const engine::EngineModuleEntryTable *engineQuer
         .requiredCapabilities     = nullptr,
         .requiredCapabilityCount  = 0,
         .optionalCapabilities     = optional,
-        .optionalCapabilityCount  = 1,
+        .optionalCapabilityCount  = 2,
         .declaredPermissions      = nullptr,
         .declaredPermissionCount  = 0};
     return &entry;

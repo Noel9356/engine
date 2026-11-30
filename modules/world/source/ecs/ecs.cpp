@@ -55,14 +55,31 @@ public:
         return manifest_;
     }
 
-    // Reads [ecs] maximum_worlds (accepted range 1..4096); out-of-range or
-    // missing values keep the default of 64.
+    // Reads the [ecs] section: maximum_worlds bounds the open-world count
+    // (1..4096, default 64) and the remaining keys are the storage defaults a
+    // createWorld description falls back to per zero field. Out-of-range or
+    // missing values keep the built-in defaults.
     void construct(ParticipantContext &context) override
     {
         maximumWorlds_ = 64;
         if (const auto value = context.configurationIntegerInSection("ecs", "maximum_worlds");
             value && *value >= 1 && *value <= 4096)
             maximumWorlds_ = static_cast<std::size_t>(*value);
+        if (const auto value = context.configurationIntegerInSection("ecs", "initial_entity_capacity");
+            value && *value >= 1 && *value <= 1'000'000)
+            defaultStorageOptions_.initialEntityCapacity = static_cast<std::uint32_t>(*value);
+        if (const auto value = context.configurationIntegerInSection("ecs", "maximum_entities");
+            value && *value >= 1 && *value <= 10'000'000)
+            defaultStorageOptions_.maximumEntities = static_cast<std::uint32_t>(*value);
+        if (const auto value = context.configurationIntegerInSection("ecs", "chunk_capacity");
+            value && *value >= 1 && *value <= 4096)
+            defaultStorageOptions_.chunkCapacity = static_cast<std::uint32_t>(*value);
+        if (const auto value = context.configurationIntegerInSection("ecs", "maximum_components");
+            value && *value >= 1 && *value <= 4096)
+            defaultStorageOptions_.maximumComponents = static_cast<std::uint32_t>(*value);
+        if (const auto value = context.configurationIntegerInSection("ecs", "maximum_queries");
+            value && *value >= 1 && *value <= 65536)
+            defaultStorageOptions_.maximumQueries = static_cast<std::uint32_t>(*value);
     }
 
     void start() override
@@ -94,7 +111,18 @@ private:
         capability_.createWorld = [](void *self, const WorldDescription *description, StorageError *error)
         { return static_cast<EcsModule *>(self)->createWorldImpl(description, error); };
         capability_.destroyWorld
-            = [](void *self, WorldHandle world) { static_cast<EcsModule *>(self)->worlds_.erase(world); };
+            = [](void *self, WorldHandle world)
+        {
+            // The facade rejects destroys during a bridged query; enforce the
+            // same InvalidDuringQuery contract here so a direct holder of the
+            // inner capability cannot erase a Storage an in-flight
+            // queryChunks frame is still iterating.
+            auto       *module = static_cast<EcsModule *>(self);
+            const auto found   = module->worlds_.find(world);
+            if (found == module->worlds_.end() || found->second->storage.queryInProgress())
+                return;
+            module->worlds_.erase(found);
+        };
         capability_.worldInfo = [](void *self, WorldHandle world, WorldInfo *out)
         {
             auto      *module = static_cast<EcsModule *>(self);
@@ -333,18 +361,35 @@ private:
     }
 
     // World handles start at 1 (skip 0 on wrap); creation is limited by the
-    // configured maximum_worlds.
+    // configured maximum_worlds. A null description adopts the built-in
+    // defaults (name "world", zero storage fields), matching the
+    // entity_world module's createWorld contract.
     WorldHandle createWorldImpl(const WorldDescription *description, StorageError *error)
     {
         setError(error, StorageError::None);
-        if (description == nullptr || worlds_.size() >= maximumWorlds_)
+        if (worlds_.size() >= maximumWorlds_)
         {
-            setError(error, description == nullptr ? StorageError::InvalidInput : StorageError::CapacityExceeded);
+            setError(error, StorageError::CapacityExceeded);
             return invalidWorld;
         }
+        const WorldDescription     defaultDescription{};
+        const WorldDescription    &resolved   = description != nullptr ? *description : defaultDescription;
         try
         {
-            std::string name   = description->name == nullptr ? "world" : description->name;
+            std::string name = resolved.name == nullptr ? "world" : resolved.name;
+            // Zero description fields adopt the configured storage defaults
+            // (the storage clamps whatever remains below its usable minimums).
+            StorageOptions options = resolved.storage;
+            if (options.initialEntityCapacity == 0)
+                options.initialEntityCapacity = defaultStorageOptions_.initialEntityCapacity;
+            if (options.maximumEntities == 0)
+                options.maximumEntities = defaultStorageOptions_.maximumEntities;
+            if (options.chunkCapacity == 0)
+                options.chunkCapacity = defaultStorageOptions_.chunkCapacity;
+            if (options.maximumComponents == 0)
+                options.maximumComponents = defaultStorageOptions_.maximumComponents;
+            if (options.maximumQueries == 0)
+                options.maximumQueries = defaultStorageOptions_.maximumQueries;
             // Probe past retired handles the same way entity_world does: a
             // wrapped-around id must never silently reuse a live world.
             WorldHandle handle = invalidWorld;
@@ -362,7 +407,7 @@ private:
                 setError(error, StorageError::CapacityExceeded);
                 return invalidWorld;
             }
-            const auto [iterator, inserted] = worlds_.emplace(handle, std::make_unique<WorldRecord>(std::move(name), description->storage));
+            const auto [iterator, inserted] = worlds_.emplace(handle, std::make_unique<WorldRecord>(std::move(name), options));
             (void)iterator;
             if (!inserted)
             {
@@ -383,6 +428,10 @@ private:
     std::unordered_map<WorldHandle, std::unique_ptr<WorldRecord>> worlds_;
     WorldHandle                                                   nextWorld_     = 1;
     std::size_t                                                   maximumWorlds_ = 64;
+    // Storage defaults for the zero fields of a createWorld description
+    // (initial 1024 entities, 1000000 maximum, 128-row chunks, 256 component
+    // types, 1024 queries); construct() replaces them from [ecs].
+    StorageOptions                                                defaultStorageOptions_{};
 };
 
 } // namespace

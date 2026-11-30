@@ -15,7 +15,11 @@ seed                   = 1337
 # its horizon at the ~4.7 km a real 1.7 m eye sees, and the large-scale
 # layers below carry wavelengths scaled to this radius.
 radius_meters          = 6371000.0
-sea_level_offset_meters = 0.0
+# sea_level_offset_meters raises the oceans above the datum, flooding the
+# low coastal plains the way Earth's interglacial oceans do (continental
+# shelves are flooded plains); 400 m leaves roughly a third of the surface
+# above water, tracking Earth's 29% land coverage.
+sea_level_offset_meters = 400.0
 axis                   = [0.0, 1.0, 0.0]
 
 # octree / LOD
@@ -27,9 +31,10 @@ max_depth_limit          = 19
 # refine while the chunk's voxel subtends more than this many radians at the
 # eye (screen-space LOD): detail follows apparent size, independent of planet
 # radius, viewport and zoom. Smaller = finer views everywhere, but the visible
-# chunk count grows quadratically; 0.02 keeps the finest voxel within ~200 m
-# of a ground-level eye.
-lod_angular_voxel_radians = 0.02
+# chunk count grows quadratically; 0.011 keeps the midground's 100-250 m landform
+# content (drainage networks, gully field) resolving at 1-3 km while the finest
+# voxel stays within ~60 m of a ground-level eye.
+lod_angular_voxel_radians = 0.011
 # per-depth low-pass: density content below voxel * factor fades out before
 # coarse chunks sample it. Without this, sub-voxel detail octaves alias into
 # random spikes on every coarse LOD surface (the "spiky globe"). Marching
@@ -41,6 +46,17 @@ lod_angular_voxel_radians = 0.02
 # facets instead of terrain - while every closer view's features sit far
 # above the gate and render unchanged.
 lod_band_limit_factor    = 3.0
+# Lipschitz slope bound of the simplex noise streams behind the octree's
+# solid/air probe margin, in wavelength-normalized coordinates. The analytic
+# per-contribution maximum is 6.77 (gradient table magnitude times the peak
+# falloff derivative); up to four falloff-weighted contributions can co-align
+# for a worst-case composite of about 27, while dense sampling of the realized
+# supremum measures ~14.6 because the four-peak alignment does not occur. The
+# default 16.0 is that measured ceiling with headroom; the residual alignment
+# case is left to the octree's undecided-refine path, which re-probes any node
+# whose verdicts disagree. Raise it only if the noise schedule changes and
+# terrain holes appear; lowering it risks pruning solid nodes as air.
+probe_margin_slope_bound = 16.0
 horizon_culling          = true
 # Streaming coverage for visible chunks whose mesh has not finished building:
 # such a chunk draws its nearest finished ancestor whose LOD suits its
@@ -92,8 +108,11 @@ chunk_cache_capacity     = 16384
 continent_amplitude_meters   = 700.0
 continent_wavelength_meters  = 3610000.0
 # Fewer octaves = fewer medium patches: landmass cores stay contiguous and
-# coastline complexity comes from the warp plus the hills near the shore.
-continent_octaves            = 4
+# coastline complexity comes from the warp plus the hills near the shore. Three
+# octaves keep whole landmasses coherent at orbital LOD (the fourth's ~450 km
+# patches shred coastal plains into speckle); finer coastal structure rides the
+# hills layer, which band-limits properly at every cutoff.
+continent_octaves            = 3
 # domain_warp_amplitude is an ANGULAR displacement (fraction of a radian-ish
 # bend of the sample direction): at radius R it shears features by roughly
 # amplitude * R meters. 0.18 at 60 km bends coastlines by ~10 km without
@@ -197,11 +216,22 @@ regional_octaves             = 3
 hill_amplitude_meters        = 110.0
 hill_wavelength_meters       = 1000.0
 hill_octaves                 = 5
+# fluvial incision: the drainage network carving hill country. The ridged
+# fBm's zero-crossing surfaces weave tree-shaped crease networks, so
+# subtracting the field incises channels along them - dendritic gullies on
+# steep flanks, shallow draws on flat ground (the slope weighting rides the
+# same cliff-energy measure the terrace gate reads). The wavelength sits
+# between the hills and the detail layer so the network reads as erosion
+# structure rather than noise; amplitude 0 disables the layer.
+fluvial_amplitude_meters     = 34.0
+fluvial_wavelength_meters    = 250.0
+fluvial_plains_fraction      = 0.50
+fluvial_octaves              = 3
 # fine detail layer: surface roughness between the hill wavelength and the
 # voxel size (rock ribs, soil ripples). detail_plains_fraction keeps flat
 # ground walkable (values above ~0.3 boil plains into noise lumps);
 # mountains/cliffs carry full strength.
-detail_amplitude_meters      = 14.0
+detail_amplitude_meters      = 17.0
 detail_wavelength_meters     = 120.0
 detail_plains_fraction       = 0.22
 detail_octaves               = 4
@@ -565,6 +595,11 @@ jump_speed_mps          = 5.0
 eye_height_meters       = 1.7
 walk_ground_snap_meters = 0.9
 walk_max_step_up_meters = 0.55
+# headroom added to every ground-probe window (move, snap, landing, and the
+# horizontal sweep) on top of the step-up and snap distances, so each probe
+# covers the worst-case vertical excursion between the position being tested
+# and the surface it may miss.
+walk_probe_slack_meters = 1.0
 walk_max_climb_grade    = 3.5
 # speed cap of the falling integration (bounds the landing probe a long fall
 # needs).
@@ -618,15 +653,25 @@ sun_direct_tint_strength         = 1.0
 # zenith-to-horizon ramp exactly.
 sky_sun_halo_strength            = 0.32
 sky_warm_horizon_strength        = 0.50
-atmosphere_zenith_color    = [0.060, 0.170, 0.580]
-atmosphere_horizon_color   = [0.470, 0.620, 0.860]
+# The palette is a photographed clear-sky blue in linear radiance: the
+# zenith carries a deep Rayleigh blue and the horizon band the paler (but
+# still saturated) blue a camera meters for, so a sunlit sky photographs
+# blue instead of a washed white sheet (the pale horizon band ALSO feeds the
+# aerial perspective's haze color, so distant terrain fades into sky blue
+# instead of white fog).
+atmosphere_zenith_color    = [0.045, 0.135, 0.440]
+atmosphere_horizon_color   = [0.320, 0.460, 0.660]
 
 # climate
 equator_temperature        = 1.0
 pole_temperature           = 0.12
 temperature_perturbation   = 0.09
 temperature_wavelength_meters = 2124000.0
-temperature_lapse_meters   = 1100.0
+# temperature_lapse_meters: altitude per 1.0 temperature01. Earth's
+# environmental lapse rate (~6.5 deg C/km) over the ~55 deg C a full unit
+# spans gives ~8.5 km per unit, keeping mid-latitude lowlands temperate
+# and cooling only real mountain country past the snow line.
+temperature_lapse_meters   = 8500.0
 moisture_wavelength_meters = 1487000.0
 moisture_perturbation      = 0.24
 # moisture_warp_amplitude bends the humidity field into elongated, organic
@@ -655,11 +700,11 @@ moisture_latitude_bands    = true
 # amplitudes of the circulation-cell humidity belts (ITCZ wet belt on the
 # equator, subtropical dry belts, a mild wet belt over the temperate
 # westerlies, weak polar highs); 0 removes a belt.
-moisture_belt_equator_amplitude     = 0.20
+moisture_belt_equator_amplitude     = 0.34
 moisture_belt_subtropical_amplitude = -0.26
 moisture_belt_temperate_amplitude   = 0.10
 moisture_belt_polar_amplitude       = -0.06
-color_variation            = 0.30
+color_variation            = 0.38
 # feature size of the albedo jitter field (the mottling that keeps large
 # biomes from reading as flat plastic sheets).
 color_variation_wavelength_meters = 260.0
@@ -678,7 +723,7 @@ color_variation_ground_wavelength_meters = 30.0
 # strength 0 disables; the wavelength is the patch feature size (keep it
 # above ~4x the finest voxel so the field survives the LOD band limit).
 soil_patch_strength           = 0.30
-soil_patch_wavelength_meters  = 60.0
+soil_patch_wavelength_meters  = 120.0
 # dryness mosaic: a broad ground-scale field senesces vegetated ground - the
 # biome tone shifts toward its dry, yellow-tan counterpart over roughly a
 # third of the surface, breaking grasslands, meadows and forest floors into
@@ -686,10 +731,12 @@ soil_patch_wavelength_meters  = 60.0
 # strength 0 disables; the wavelength is the mosaic feature size (keep it
 # above ~4x the finest voxel).
 dry_patch_strength            = 0.45
-dry_patch_wavelength_meters   = 30.0
+dry_patch_wavelength_meters   = 90.0
 # Sea-level snow line (drops as climate cools; only the highest massifs are
-# glaciated, polar caps come from latitude alone).
-snow_line_meters           = 2400.0
+# glaciated, polar caps come from latitude alone). Earth's permanent snow
+# line sits near 4500-5000 m at the equator and ~3000 m in the Alps, so the
+# default tracks the real equatorial line.
+snow_line_meters           = 4800.0
 beach_width_meters         = 5.0
 # Shoreline wobble: the beach band's width undulates along the shore with a
 # low-frequency noise stream (feature size ~55 m), so the sand/grass boundary
@@ -703,7 +750,7 @@ beach_shoreline_wobble     = 0.45
 # darker but still sand-colored).
 beach_wet_width_meters     = 6.0
 beach_wet_darkening        = 0.45
-rock_slope_threshold       = 0.46
+rock_slope_threshold       = 0.40
 # luminance banding of rock faces at the strata band spacing (sediment
 # stripes); 0 disables.
 rock_strata_contrast       = 0.75
@@ -734,7 +781,7 @@ texture_chunk_rotation            = true
 # (hard switches smear into pale stains across triangles).
 biome_blend_width          = 0.06
 slope_blend_width          = 0.08
-elevation_blend_fraction   = 0.12
+elevation_blend_fraction   = 0.16
 
 # biome palette, linear RGB rows in Biome enum order:
 # deep ocean, ocean, shallow ocean, beach, desert, savanna,

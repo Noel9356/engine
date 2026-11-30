@@ -41,6 +41,41 @@ bool isValidModuleName(const std::string &name)
     return true;
 }
 
+// "<section>.<dotted path>" of bare key segments (no empty or doubled dots),
+// the same shape the plugin manifest's config_keys and the kernel's
+// unknown-key validation accept.
+bool isValidConfigKey(const std::string &configKey)
+{
+    const std::size_t separator = configKey.find('.');
+    if (separator == std::string::npos || separator == 0 || separator + 1 >= configKey.size()
+        || configKey.find("..") != std::string::npos)
+    {
+        return false;
+    }
+    std::size_t position = 0;
+    while (position < configKey.size())
+    {
+        const std::size_t dot = configKey.find('.', position);
+        const std::string segment
+            = configKey.substr(position, dot == std::string::npos ? std::string::npos : dot - position);
+        position = (dot == std::string::npos) ? configKey.size() : dot + 1;
+        if (segment.empty())
+        {
+            return false;
+        }
+        for (const char character : segment)
+        {
+            const bool allowed = (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
+                              || (character >= '0' && character <= '9') || character == '_' || character == '-';
+            if (!allowed)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 // Parses module.toml into a ModuleManifest; "library" may be empty (the sidecar
@@ -152,6 +187,22 @@ bool ModuleManifestLoader::loadFromFile(
         errorMessage = describeLocation(manifestLabel, manifestPath) + " library '" + outManifest.library
                      + "' must be a file name without path separators";
         return false;
+    }
+
+    if (table.contains("config_keys")
+        && !readStringArray(table, "config_keys", outManifest.configKeys, manifestLabel, manifestPath, errorMessage))
+    {
+        return false;
+    }
+    for (const std::string &configKey : outManifest.configKeys)
+    {
+        if (!isValidConfigKey(configKey))
+        {
+            errorMessage = describeLocation(manifestLabel, manifestPath) + " config_keys entry '" + configKey
+                         + "' must be a '<section>.<dotted path>' of bare key segments "
+                           "(example: 'example_module.level')";
+            return false;
+        }
     }
     return true;
 }

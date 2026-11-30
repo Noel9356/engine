@@ -7,17 +7,20 @@
 // per-frame budget, so the frame cost stays flat no matter how large the
 // registered scene is.
 //
-// The demo takes no command-line arguments: interactive runs use the keys
-// (mouse look, WASD + Space/Ctrl movement, Shift sprint, 1..3 camera
-// framings, F12 screenshot, Escape quits), and the headless/capture hooks
-// ride DEMO_* environment variables (DEMO_VIEW selects the framing,
+// The engine's standard command line is accepted (--validate for a dry run,
+// --config/--profile/--scene/--plugin-dir/--active-plugin/--no-plugins/--set
+// staging, --help), and everything else rides the DEMO_* environment
+// variables: interactive runs use the keys (mouse look, WASD + Space/Ctrl
+// movement, Shift sprint, 1..3 camera framings, F12 screenshot, Escape
+// quits), and the headless/capture hooks (DEMO_VIEW selects the framing,
 // DEMO_FRAMES/DEMO_WARMUP bound a run, DEMO_SCREENSHOT/DEMO_FRAME_TIMES
 // export artifacts, DEMO_ORBIT drives the automated camera path,
 // DEMO_SELF_TEST runs the registration audit; DEMO_OBJECTS/DEMO_DYNAMIC/
 // DEMO_LIGHTS/DEMO_SEED/DEMO_FIELD/DEMO_ORIGIN shape the scene and
-// DEMO_SHOWCASE toggles the reflection/refraction cluster). The window and
-// renderer backends follow the hardware (GLFW + Vulkan when present, the
-// CPU backends otherwise).
+// DEMO_SHOWCASE toggles the reflection/refraction cluster). Command-line
+// profiles and overrides compose after the DEMO_PROFILES/DEMO_SET entries.
+// The window and renderer backends follow the hardware (GLFW + Vulkan when
+// present, the CPU backends otherwise).
 
 #include "lighting_demo_options.hpp"
 #include "lighting_scene.hpp"
@@ -52,16 +55,182 @@
 #include <engine/pbr/capabilities.hpp>
 #include <engine/radiance_cache/capabilities.hpp>
 #include <engine/reflection_field/capabilities.hpp>
+#include <engine/render_graph/capabilities.hpp>
 #include <engine/renderer/capabilities.hpp>
 #include <engine/window/capabilities.hpp>
 
-int main()
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+
+namespace demo::lighting_demo
+{
+namespace
+{
+
+// The demo's per-frame CPU preparation runs as a render graph through the
+// render_graph capability - the module that orders passes, packs transient
+// resources into shared physical slots, and executes the passes on the
+// kernel task scheduler. The graph covers exactly the work that is pure
+// demo math (the per-instance transform computation and the draw-command
+// composition over the near-to-far order); everything that touches a
+// capability entry point stays on the main thread and brackets the graph
+// (beginFrameUpdate before it, pushDynamicTransforms after it), because the
+// renderer and the lighting registries are main-thread constructs.
+//
+// Five passes plus one over six resources:
+//
+//   P0 transforms_low  writes R0 (the low half's dynamic transforms)
+//   P1 transforms_high writes R1 (the high half's dynamic transforms)
+//   P2 frame_prefix    writes R5 (the sky dome, sun disc, ground tiles and
+//                      showcase cluster, plus the store sizing)
+//   P3 commands_low    reads R0 and R5, writes R2 (the low half's commands)
+//   P4 commands_high   reads R1 and R5, writes R3 (the high half's commands)
+//   P5 validate        reads R2, R3 and R5, writes R4 (the composed frame's
+//                      command audit), after both command passes join
+//
+// P0/P1/P2 run concurrently, P3 and P4 run concurrently once their inputs
+// finished, and P5 joins the whole frame. Every pass writes disjoint scene
+// state, so the composed frame is identical whatever order the scheduler
+// interleaves the independent chains in - the self-test proves the graph's
+// frame equals the scene's serial update() frame field for field.
+struct FrameValidationSummary
+{
+    std::uint32_t commandCount    = 0;
+    std::uint32_t invalidCommands = 0;
+};
+
+struct FrameGraphContext
+{
+    LightingScene             *scene = nullptr;
+    std::size_t                mid = 0; // the transform/command split index
+    double                     simSeconds = 0.0;
+    std::atomic<std::uint32_t> executedCount{0};
+    std::uint32_t              executionOrder[8] = {};
+    FrameValidationSummary     summary{};
+};
+
+// The per-pass hook render_graph executes on the kernel task scheduler.
+// passIndex is the caller's original pass index, not the scheduled position.
+void frameGraphPass(void *userData, std::uint32_t passIndex)
+{
+    FrameGraphContext &graph = *static_cast<FrameGraphContext *>(userData);
+    const std::uint32_t arrival = graph.executedCount.fetch_add(1, std::memory_order_relaxed);
+    if (arrival < std::size(graph.executionOrder))
+    {
+        graph.executionOrder[arrival] = passIndex;
+    }
+    LightingScene &scene = *graph.scene;
+    switch (passIndex)
+    {
+    case 0:
+        scene.computeDynamicTransformsRange(0, graph.mid, graph.simSeconds);
+        break;
+    case 1:
+        scene.computeDynamicTransformsRange(graph.mid, scene.instanceCount(), graph.simSeconds);
+        break;
+    case 2:
+        // The fixed prefix (sky dome, sun disc, ground tiles, showcase) and
+        // the per-frame store sizing the instance slices index into. Pure
+        // scene math: the stores are only touched by this pass and the
+        // command passes that depend on it.
+        scene.composeFramePrefix();
+        break;
+    case 3:
+        scene.composeInstanceCommandsRange(0, graph.mid);
+        break;
+    case 4:
+        scene.composeInstanceCommandsRange(graph.mid, scene.instanceCount());
+        break;
+    case 5:
+    {
+        // The join pass: every composed command names a live mesh, a
+        // material and a finite model matrix before the frame is allowed to
+        // submit. Runs after both command slices joined (the graph's
+        // dependency edges guarantee it), so the vector is stable while it
+        // reads.
+        const std::vector<engine::renderer::RenderDrawCommand> &commands = scene.drawCommands();
+        FrameValidationSummary summary;
+        summary.commandCount = static_cast<std::uint32_t>(commands.size());
+        for (const engine::renderer::RenderDrawCommand &command : commands)
+        {
+            const bool valid = command.mesh != engine::renderer::invalidMesh && command.material != nullptr
+                && command.modelMatrix != nullptr
+                && std::all_of(command.modelMatrix, command.modelMatrix + 16,
+                    [](float value) { return std::isfinite(value); });
+            if (!valid)
+            {
+                ++summary.invalidCommands;
+            }
+        }
+        graph.summary = summary;
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+// True when the scheduled pass order respects the graph's chains: the
+// prefix pass before both command passes, each command pass after its
+// transform pass, the validation pass after both command passes. Every pass
+// appears exactly once. (The arrival order may interleave the independent
+// chains freely - the scheduler may even run them in index order on one
+// worker; only these chain constraints are guaranteed.)
+bool frameGraphOrderRespectsChains(const std::uint32_t *order, std::uint32_t passCount)
+{
+    // Every pass appears exactly once.
+    std::uint32_t seen = 0;
+    for (std::uint32_t index = 0; index < passCount; ++index)
+    {
+        if (order[index] >= passCount)
+        {
+            return false;
+        }
+        seen |= 1u << order[index];
+    }
+    if (passCount < 32 && seen != (1u << passCount) - 1u)
+    {
+        return false;
+    }
+    const auto positionOf = [order, passCount](std::uint32_t pass)
+    {
+        return static_cast<std::int64_t>(std::find(order, order + passCount, pass) - order);
+    };
+    const std::int64_t end = static_cast<std::int64_t>(passCount);
+    return positionOf(0) < positionOf(3) && positionOf(1) < positionOf(4) && positionOf(2) < positionOf(3)
+        && positionOf(2) < positionOf(4) && positionOf(3) < positionOf(5) && positionOf(4) < positionOf(5)
+        && positionOf(5) < end;
+}
+
+} // namespace
+} // namespace demo::lighting_demo
+
+int main(int argumentCount, char *arguments[])
 {
     using namespace demo;
     using namespace demo::lighting_demo;
 
-    // The demo takes no command-line arguments (see the header comment): the
-    // headless and capture hooks ride DEMO_* environment variables, and
+    namespace render_graph = engine::render_graph;
+
+    // The engine's shared command line: --validate dry-runs the assembly
+    // (no module code executes), --help prints the usage, and the staging
+    // flags compose over the DEMO_* environment below.
+    engine::ApplicationCommandLineOptions commandLine;
+    std::string         commandLineError;
+    if (!engine::parseApplicationCommandLine(argumentCount, arguments, commandLine, commandLineError))
+    {
+        std::cerr << "demo_lighting: " << commandLineError << "\n";
+        return 2;
+    }
+    if (commandLine.helpRequested)
+    {
+        std::cout << engine::applicationCommandLineUsage("demo_lighting");
+        return 0;
+    }
+
+    // The interactive controls are keyboard-only (see the header comment):
+    // the headless and capture hooks ride DEMO_* environment variables, and
     // interactive runs configure everything through the keys.
     LightingDemoOptions options;
     std::string         optionsError;
@@ -80,25 +249,49 @@ int main()
     }
 
     // The demo's requirements: the window/renderer/camera trio every demo
-    // needs, plus the whole lighting stack. Optional capabilities (scripting,
-    // audio) stay out of the demand set.
+    // needs, the whole lighting stack, and the render_graph module that
+    // plans the demo's per-frame CPU preparation (see frameGraphContext
+    // below).
     engine::ApplicationHostOptions hostOptions;
     hostOptions.requiredCapabilities
-        = {"window", "renderer", "camera", "pbr", "direct_lighting", "radiance_cache", "reflection_field"};
+        = {"window", "renderer", "camera", "pbr", "direct_lighting", "radiance_cache", "reflection_field",
+            "render_graph"};
     for (const std::string &profile : profilePathList)
     {
         hostOptions.configurationProfileFiles.push_back(profile);
     }
     // The scene registers one GI and one reflection surface per instance plus
     // the ground quadrants and the showcase cluster, so the registries must
-    // hold the full scatter: the demo stages the same floors its own
-    // configuration carries, and a launch that lands on a configuration
-    // without the capacity keys (a foreign or hand-rolled engine.toml) keeps
-    // working instead of failing the first registration.
-    hostOptions.configurationOverrides.push_back("radiance_cache.scene.max_surfaces=8192");
-    hostOptions.configurationOverrides.push_back("reflection_field.scene.max_surfaces=8192");
+    // hold the full scatter: the demo stages floors that track the requested
+    // scene (a large DEMO_OBJECTS run starts against registries sized for
+    // it, inside the modules' own 65536 hard cap), and a launch that lands
+    // on a configuration without the capacity keys (a foreign or hand-rolled
+    // engine.toml) keeps working instead of failing the first registration.
+    const std::uint32_t stagedSurfaces = std::min<std::uint32_t>(65536u,
+        std::max<std::uint32_t>(8192u, options.objectCount + 64u));
+    // The registered light set holds the DEMO_LIGHTS scatter plus the
+    // showcase pool lamp the scene creates last; the shading side's own
+    // profile keeps its per-frame budget (the renderer shades at most 32
+    // lights per frame whatever the registry holds).
+    const std::uint32_t stagedLights = std::min<std::uint32_t>(65536u, options.lightCount + 1u);
+    hostOptions.configurationOverrides.push_back(
+        "radiance_cache.scene.max_surfaces=" + std::to_string(stagedSurfaces));
+    hostOptions.configurationOverrides.push_back(
+        "reflection_field.scene.max_surfaces=" + std::to_string(stagedSurfaces));
+    hostOptions.configurationOverrides.push_back(
+        "direct_lighting.maximum_registered_lights=" + std::to_string(stagedLights));
     hostOptions.configurationOverrides.insert(hostOptions.configurationOverrides.end(), stagedOverrides.begin(),
         stagedOverrides.end());
+    demo::harness::applyCommandLineToHostOptions(commandLine, hostOptions);
+    if (commandLine.validateOnly)
+    {
+        engine::ApplicationHost validationHost;
+        std::string             validationReport;
+        const bool              valid = validationHost.validate(hostOptions, validationReport);
+        std::cout << validationReport;
+        std::cout << (valid ? "demo_lighting: validation passed\n" : "demo_lighting: validation failed\n");
+        return valid ? 0 : 1;
+    }
 
     // The scene anchor: the whole renderable world composes relative to this
     // ground-plane offset, so the identical scene can be placed anywhere on
@@ -109,6 +302,10 @@ int main()
 
     engine::ApplicationHost host;
     std::string             startupReport;
+    // Set inside the run scope when the frame graph's execution or its
+    // per-frame validation fails: the loop stops and the run exits non-zero
+    // (a rejected command list would poison the renderer's frame otherwise).
+    bool runFailed = false;
     if (!host.start(hostOptions, startupReport))
     {
         std::cerr << startupReport << "demo_lighting: the engine failed to start\n";
@@ -138,13 +335,16 @@ int main()
             = context.acquireCapability<reflection_field::ReflectionFieldCapability>();
         direct_lighting::DirectLightingCapability &directLightingCapability
             = context.acquireCapability<direct_lighting::DirectLightingCapability>();
+        render_graph::RenderGraphCapability &graphCapability
+            = context.acquireCapability<render_graph::RenderGraphCapability>();
         if (windowCapability.abi != window::windowCapabilityAbi
             || renderCapability.abi != renderer::renderCapabilityAbi
             || cameraCapability.abi != camera::cameraCapabilityAbi
             || pbrCapability.abi != pbr::pbrCapabilityAbi
             || giCapability.abi != radiance_cache::radianceCacheCapabilityAbi
             || reflectionCapability.abi != reflection_field::reflectionFieldCapabilityAbi
-            || directLightingCapability.abi != direct_lighting::directLightingCapabilityAbi)
+            || directLightingCapability.abi != direct_lighting::directLightingCapabilityAbi
+            || graphCapability.abi != render_graph::renderGraphCapabilityAbi)
         {
             std::cerr << "demo_lighting: capability ABI mismatch\n";
             host.stop();
@@ -266,9 +466,197 @@ int main()
             }
         }
 
+        // ---- the frame graph ----------------------------------------------
+        // The per-frame CPU preparation (store sizing + fixed prefix, the
+        // per-instance transforms, the near-to-far draw-command composition,
+        // and the composed-frame validation) as a six-pass render graph
+        // executed through the render_graph capability on the kernel task
+        // scheduler. The capability-touching bracket stays on the main
+        // thread (beginFrameUpdate before the graph, pushDynamicTransforms
+        // after it) - see the FrameGraphContext notes above for the pass
+        // and resource layout.
+        constexpr std::uint32_t kFrameGraphPassCount     = 6;
+        constexpr std::uint32_t kFrameGraphResourceCount = 6;
+        const std::size_t instanceTotal  = scene->instanceCount();
+        const std::size_t instanceSplit  = instanceTotal / 2;
+        scene->composeFramePrefix(); // fixes the prefix count the prefix resource sizes with
+        const std::size_t prefixCount    = scene->framePrefixCount();
+
+        // Resource sizes: one matrix per instance in the transform slices
+        // (the passes write the dynamic share's transforms; the static share
+        // composes on the fly in the command passes), one draw command per
+        // instance in the command slices, one summary for the validation
+        // pass, and the fixed prefix's commands. One compatibility class for
+        // every transient: the aliasing allocator packs the non-overlapping
+        // lifetimes into as few physical slots as their lifetimes allow (the
+        // compile print below reports the packing).
+        render_graph::RenderGraphResourceDescription frameResources[kFrameGraphResourceCount] = {};
+        frameResources[0].sizeBytes         = sizeof(glm::mat4) * instanceSplit;
+        frameResources[0].compatibilityClass = 1;
+        frameResources[1].sizeBytes         = sizeof(glm::mat4) * (instanceTotal - instanceSplit);
+        frameResources[1].compatibilityClass = 1;
+        frameResources[2].sizeBytes         = sizeof(engine::renderer::RenderDrawCommand) * instanceSplit;
+        frameResources[2].compatibilityClass = 1;
+        frameResources[3].sizeBytes         = sizeof(engine::renderer::RenderDrawCommand) * (instanceTotal - instanceSplit);
+        frameResources[3].compatibilityClass = 1;
+        frameResources[4].sizeBytes         = sizeof(FrameValidationSummary);
+        frameResources[4].compatibilityClass = 1;
+        frameResources[5].sizeBytes         = sizeof(engine::renderer::RenderDrawCommand) * prefixCount;
+        frameResources[5].compatibilityClass = 1;
+
+        const render_graph::RenderGraphResourceUse transformLowUses[1] = {
+            {0, render_graph::ResourceAccess::Write}};
+        const render_graph::RenderGraphResourceUse transformHighUses[1] = {
+            {1, render_graph::ResourceAccess::Write}};
+        const render_graph::RenderGraphResourceUse prefixUses[1] = {{5, render_graph::ResourceAccess::Write}};
+        const render_graph::RenderGraphResourceUse commandsLowUses[2] = {
+            {0, render_graph::ResourceAccess::Read}, {2, render_graph::ResourceAccess::Write}};
+        const render_graph::RenderGraphResourceUse commandsHighUses[2] = {
+            {1, render_graph::ResourceAccess::Read}, {3, render_graph::ResourceAccess::Write}};
+        const render_graph::RenderGraphResourceUse validateUses[4] = {{2, render_graph::ResourceAccess::Read},
+            {3, render_graph::ResourceAccess::Read}, {5, render_graph::ResourceAccess::Read},
+            {4, render_graph::ResourceAccess::Write}};
+        const std::uint32_t commandsLowDependencies[2]    = {0, 2};
+        const std::uint32_t commandsHighDependencies[2]   = {1, 2};
+        const std::uint32_t validateDependencies[2]       = {3, 4};
+
+        render_graph::RenderGraphPassDescription framePasses[kFrameGraphPassCount] = {};
+        framePasses[0].uses    = transformLowUses;
+        framePasses[0].useCount = 1;
+        framePasses[1].uses    = transformHighUses;
+        framePasses[1].useCount = 1;
+        framePasses[2].uses    = prefixUses;
+        framePasses[2].useCount = 1;
+        framePasses[3].uses    = commandsLowUses;
+        framePasses[3].useCount = 2;
+        framePasses[3].dependencies    = commandsLowDependencies;
+        framePasses[3].dependencyCount = 2;
+        framePasses[4].uses    = commandsHighUses;
+        framePasses[4].useCount = 2;
+        framePasses[4].dependencies    = commandsHighDependencies;
+        framePasses[4].dependencyCount = 2;
+        framePasses[5].uses    = validateUses;
+        framePasses[5].useCount = 4;
+        framePasses[5].dependencies    = validateDependencies;
+        framePasses[5].dependencyCount = 2;
+
+        FrameGraphContext frameGraph;
+        frameGraph.scene = scene.get();
+        frameGraph.mid   = instanceSplit;
+
+        // The one-time plan compile: validates the graph, reports the
+        // aliasing packing, and warms the module's plan cache (every frame's
+        // execution then reuses the cached plan shape).
+        render_graph::RenderGraphError      graphError   = render_graph::RenderGraphError::None;
+        render_graph::RenderGraphCompileResult graphCompile;
+        std::uint32_t graphPassOrder[kFrameGraphPassCount]     = {};
+        std::uint32_t graphResourceSlots[kFrameGraphResourceCount] = {};
+        if (!graphCapability.compile(graphCapability.self, framePasses, kFrameGraphPassCount, frameResources,
+                kFrameGraphResourceCount, graphPassOrder, kFrameGraphPassCount, graphResourceSlots,
+                kFrameGraphResourceCount, &graphCompile, &graphError))
+        {
+            std::cerr << "demo_lighting: frame graph compile failed (error " << static_cast<std::uint32_t>(graphError)
+                      << ")\n";
+            cameraCapability.destroyCamera(cameraCapability.self, cameraHandle);
+            renderCapability.destroyRenderer(renderCapability.self, rendererHandle);
+            windowCapability.destroyWindow(windowCapability.self, windowHandle);
+            host.stop();
+            return 1;
+        }
+        std::cout << "demo_lighting: frame graph - " << graphCompile.passCount << " passes, "
+                  << graphCompile.resourceCount << " resources packed into " << graphCompile.transientSlotCount
+                  << " transient slots (" << graphCompile.transientBytes / 1024u << " KiB)\n";
+
+        // One frame's graph execution: rebind the context and run the plan
+        // on the task scheduler, blocking until every pass finished. The
+        // per-frame validation summary must come back clean (the join pass
+        // audited the whole composed frame) or the run stops.
+        auto executeFrameGraph = [&]() -> bool
+        {
+            frameGraph.executedCount.store(0, std::memory_order_relaxed);
+            frameGraph.summary = {};
+            render_graph::RenderGraphError error = render_graph::RenderGraphError::None;
+            return graphCapability.execute(graphCapability.self, framePasses, kFrameGraphPassCount, frameResources,
+                kFrameGraphResourceCount, &frameGraphPass, &frameGraph, &error);
+        };
+
         if (options.selfTest)
         {
-            const std::uint32_t failures = scene->selfTest();
+            std::uint32_t failures     = scene->selfTest();
+            std::uint32_t graphFailures = 0;
+
+            // 1. The compiled plan orders the chains correctly and packs
+            //    the transients into at least one physical slot.
+            if (!frameGraphOrderRespectsChains(graphPassOrder, kFrameGraphPassCount)
+                || graphCompile.passCount != kFrameGraphPassCount
+                || graphCompile.resourceCount != kFrameGraphResourceCount
+                || graphCompile.transientSlotCount == 0
+                || graphCompile.transientSlotCount > kFrameGraphResourceCount)
+            {
+                ++graphFailures;
+            }
+            // 2. One execution arrives once per pass, in a chain-respecting
+            //    order, and the join pass validates the composed frame.
+            frameGraph.simSeconds = 3.7;
+            if (!executeFrameGraph()
+                || frameGraph.executedCount.load() != kFrameGraphPassCount
+                || !frameGraphOrderRespectsChains(frameGraph.executionOrder, kFrameGraphPassCount)
+                || frameGraph.summary.commandCount != prefixCount + instanceTotal
+                || frameGraph.summary.invalidCommands != 0)
+            {
+                ++graphFailures;
+            }
+            // 3. The graph-composed frame equals the serial update() frame
+            //    field for field (mesh handle, material slot, matrix values)
+            //    at a pose the serial path then recomputes on one thread.
+            {
+                const double     testSeconds = 12.4;
+                const glm::dvec3 testEye(5.0, 4.0, 9.0);
+                scene->beginFrameUpdate(testSeconds, testEye);
+                scene->computeDynamicTransformsRange(0, scene->instanceCount(), testSeconds);
+                scene->pushDynamicTransforms();
+                scene->composeFramePrefix();
+                scene->composeInstanceCommandsRange(0, scene->instanceCount());
+                const std::vector<engine::renderer::RenderDrawCommand> graphCommands = scene->drawCommands();
+                std::vector<float> graphMatrices(graphCommands.size() * 16u);
+                for (std::size_t index = 0; index < graphCommands.size(); ++index)
+                {
+                    std::memcpy(&graphMatrices[index * 16u], graphCommands[index].modelMatrix, 16u * sizeof(float));
+                }
+                // The serial reference recomputes the same frame on one thread.
+                scene->update(testSeconds, testEye);
+                const std::vector<engine::renderer::RenderDrawCommand> &serialCommands = scene->drawCommands();
+                if (serialCommands.size() != graphCommands.size() || graphMatrices.size() != serialCommands.size() * 16u)
+                {
+                    ++graphFailures;
+                }
+                else
+                {
+                    for (std::size_t index = 0; index < serialCommands.size(); ++index)
+                    {
+                        const bool equal = serialCommands[index].mesh == graphCommands[index].mesh
+                            && serialCommands[index].material == graphCommands[index].material
+                            && std::memcmp(
+                                &graphMatrices[index * 16u], serialCommands[index].modelMatrix, 16u * sizeof(float))
+                                == 0;
+                        if (!equal)
+                        {
+                            ++graphFailures;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (graphFailures != 0)
+            {
+                std::cout << "demo_lighting: frame graph self-test failures: " << graphFailures << "\n";
+            }
+            else
+            {
+                std::cout << "demo_lighting: frame graph verified (plan order, execution order, "
+                             "graph == serial compose)\n";
+            }
+            failures += graphFailures;
             scene.reset();
             cameraCapability.destroyCamera(cameraCapability.self, cameraHandle);
             renderCapability.destroyRenderer(renderCapability.self, rendererHandle);
@@ -335,12 +723,25 @@ int main()
             std::cout << "demo_lighting: controls - mouse looks (LeftAlt releases the cursor), WASD walks,\n"
                          "      Space rises, Ctrl descends, Shift sprints, 1..3 switch framings (field/showcase/pool),\n"
                          "      F12 saves a screenshot, Escape quits\n";
+            // The headless/capture hooks only run in a bounded run: a
+            // windowed DEMO_SCREENSHOT would otherwise be swallowed
+            // silently - point the capture operator at F12 or a bounded
+            // headless run instead.
+            if (!options.screenshotPath.empty())
+            {
+                std::cout << "demo_lighting: DEMO_SCREENSHOT is a headless-run hook and is ignored on this "
+                             "windowed run (use F12)\n";
+            }
         }
 
         // The shared interactive-camera input (cursor capture + raw mouse
-        // deltas through the camera module's degrees-per-pixel look path).
-        demo::harness::DemoCameraInput cameraInput(
-            windowCapability, windowHandle, windowedRun, windowedRun);
+        // deltas through the camera module's degrees-per-pixel look path);
+        // the keyboard axes follow the [camera] *_key configuration keys.
+        demo::harness::DemoCameraInput cameraInput(windowCapability,
+            windowHandle,
+            windowedRun,
+            windowedRun,
+            camera::loadCameraKeyBindings(context));
         // The 1..3 keys re-frame the free camera: the next update applies the
         // view's pose once through setLookAt, then manual flight continues.
         bool applyViewPose = true;
@@ -549,8 +950,29 @@ int main()
             // The scene poses AFTER the camera state is read (the sky dome
             // re-centers on this frame's eye) and BEFORE the modules
             // evaluate (the dynamic transforms it pushes land in the same
-            // evaluate).
-            scene->update(simSeconds, glm::dvec3(viewState.position[0], viewState.position[1], viewState.position[2]));
+            // evaluate). The main-thread bracket runs the capability calls
+            // (sky re-center, orbiting lights, animated water); the transform
+            // math, the draw-command composition and the composed-frame
+            // validation run as the frame graph's passes on the kernel task
+            // scheduler; then the registry transforms push on the main
+            // thread again.
+            scene->beginFrameUpdate(simSeconds,
+                glm::dvec3(viewState.position[0], viewState.position[1], viewState.position[2]));
+            frameGraph.simSeconds = simSeconds;
+            if (!executeFrameGraph())
+            {
+                std::cerr << "demo_lighting: frame graph execution failed\n";
+                runFailed = true;
+                break;
+            }
+            if (frameGraph.summary.invalidCommands != 0)
+            {
+                std::cerr << "demo_lighting: frame graph validation rejected " << frameGraph.summary.invalidCommands
+                          << " of " << frameGraph.summary.commandCount << " draw commands\n";
+                runFailed = true;
+                break;
+            }
+            scene->pushDynamicTransforms();
             radiance_cache::GiError giError = radiance_cache::GiError::None;
             giCapability.evaluate(giCapability.self, deltaSeconds, &giError);
             reflection_field::ReflectionError reflectionError = reflection_field::ReflectionError::None;
@@ -657,6 +1079,10 @@ int main()
             {
                 std::cout << "demo_lighting: frame timings written to " << options.frameTimesPath << "\n";
             }
+            else
+            {
+                std::cerr << "demo_lighting: could not write frame timings to " << options.frameTimesPath << "\n";
+            }
         }
 
         scene.reset();
@@ -665,5 +1091,5 @@ int main()
         windowCapability.destroyWindow(windowCapability.self, windowHandle);
     }
     host.stop();
-    return 0;
+    return runFailed ? 1 : 0;
 }

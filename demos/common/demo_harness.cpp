@@ -161,11 +161,22 @@ void FrameTimingRecorder::markDrawDone()
         if (lastAutoFlush_ == Clock::time_point{} || flushElapsed >= kAutoFlushIntervalMilliseconds)
         {
             const std::string temporaryPath = autoFlushPath_ + ".tmp";
-            if (writeCsv(temporaryPath))
+            // Advance the throttle regardless of the write's outcome: a
+            // doomed path (an unwritable directory) would otherwise re-open
+            // the ofstream every frame - the zeroed lastAutoFlush_ guard
+            // never advances on failure, so the throttle never engages.
+            // The final writeCsv at run end still reports the failure.
+            const bool flushed = writeCsv(temporaryPath);
+            if (flushed)
             {
                 std::rename(temporaryPath.c_str(), autoFlushPath_.c_str());
-                lastAutoFlush_ = now;
             }
+            else
+            {
+                autoFlushFailed_ = true;
+                autoFlushPath_.clear();
+            }
+            lastAutoFlush_ = now;
         }
     }
 }

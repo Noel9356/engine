@@ -2,7 +2,8 @@
 //
 // Pairs a StaticBvh (immutable structure, refit-only) with a DynamicAabbTree
 // (moving objects) and merges their query results into one hit list tagged by
-// SceneMobility. Header-only.
+// SceneMobility. Both halves are tunable through SceneSpatialIndexOptions.
+// Header-only.
 
 #pragma once
 
@@ -51,6 +52,15 @@ struct SceneSpatialRayHit
     float distance = 0.0f;
 };
 
+// Tuning for both halves of the scene index: the dynamic tree receives its
+// options directly, and staticBuild is the default buildStatic() recipe (an
+// explicit options argument to buildStatic overrides it for that call).
+struct SceneSpatialIndexOptions
+{
+    DynamicAabbTreeOptions dynamic{};
+    StaticBvhBuildOptions  staticBuild{};
+};
+
 // Caller-owned temporary storage reused across queries to avoid per-query
 // allocations; it holds no data between calls and is reset by every query.
 struct SceneSpatialQueryScratch
@@ -85,14 +95,38 @@ struct SceneSpatialRayScratch
 class SceneSpatialIndex final
 {
 public:
-    // Dynamic side tuning is delegated to the dynamic tree options.
-    explicit SceneSpatialIndex(const DynamicAabbTreeOptions &dynamicOptions = {}) noexcept
+    explicit SceneSpatialIndex(const SceneSpatialIndexOptions &options = {}) noexcept
+        : dynamic_(options.dynamic)
+        , staticBuildOptions_(options.staticBuild)
+    {}
+
+    // Convenience overload tuning only the dynamic half.
+    explicit SceneSpatialIndex(const DynamicAabbTreeOptions &dynamicOptions) noexcept
         : dynamic_(dynamicOptions)
     {}
 
-    // (Re)builds the static half from full items; see StaticBvh::build.
-    bool buildStatic(std::span<const SpatialItem> items, const StaticBvhBuildOptions &options = {})
+    // Adopts the dynamic-tree tuning and the default static build recipe;
+    // neither half is restructured by this call.
+    void setOptions(const SceneSpatialIndexOptions &options) noexcept
     {
+        dynamic_.setOptions(options.dynamic);
+        staticBuildOptions_ = options.staticBuild;
+    }
+
+    [[nodiscard]] SceneSpatialIndexOptions options() const noexcept
+    {
+        return {dynamic_.options(), staticBuildOptions_};
+    }
+
+    // (Re)builds the static half from full items; see StaticBvh::build. Without
+    // an explicit options argument the stored staticBuild recipe is used.
+    bool buildStatic(std::span<const SpatialItem> items) noexcept
+    {
+        return static_.build(items, staticBuildOptions_);
+    }
+    bool buildStatic(std::span<const SpatialItem> items, const StaticBvhBuildOptions &options)
+    {
+        staticBuildOptions_ = options;
         return static_.build(items, options);
     }
 
@@ -146,7 +180,7 @@ public:
         return dynamic_.rebuild();
     }
     [[nodiscard]] bool needsDynamicRebuild(
-        std::uint32_t maximumHeight = 64u, double maximumSurfaceAreaRatio = 0.0) const
+        std::uint32_t maximumHeight = 0u, double maximumSurfaceAreaRatio = 0.0) const
     {
         return dynamic_.needsRebuild(maximumHeight, maximumSurfaceAreaRatio);
     }
@@ -157,21 +191,13 @@ public:
     QueryStatistics query(const Aabb &area, std::vector<SceneSpatialHit> &out, SceneSpatialQueryScratch &scratch,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        scratch.staticIndices.clear();
-        scratch.dynamicHits.clear();
-        QueryStatistics result = static_.query(area, scratch.staticIndices, categoryMask);
-        for (const std::uint32_t index : scratch.staticIndices)
-        {
-            const SpatialItem *item = static_.item(index);
-            if (item != nullptr)
-                out.push_back({SceneMobility::Static, index, invalidProxy, item->userData, item->categoryMask});
-        }
-        const QueryStatistics dynamicStats = dynamic_.query(area, scratch.dynamicHits, categoryMask);
-        result.nodesVisited += dynamicStats.nodesVisited;
-        result.leavesVisited += dynamicStats.leavesVisited;
-        result.hits += dynamicStats.hits;
-        for (const SpatialHit &hit : scratch.dynamicHits)
-            out.push_back({SceneMobility::Dynamic, invalidNode, hit.handle, hit.userData, hit.categoryMask});
+        QueryStatistics result = queryHalf(scratch.staticIndices,
+            [&](std::vector<std::uint32_t> &hits) { return static_.query(area, hits, categoryMask); },
+            [&](std::uint32_t itemIndex) { appendSceneHit(static_.item(itemIndex), itemIndex, out); });
+        accumulateStats(result,
+            queryHalf(scratch.dynamicHits,
+                [&](std::vector<SpatialHit> &hits) { return dynamic_.query(area, hits, categoryMask); },
+                [&](const SpatialHit &hit) { appendSceneHit(hit, out); }));
         return result;
     }
 
@@ -181,21 +207,13 @@ public:
         std::vector<SceneSpatialHit> &out, SceneSpatialQueryScratch &scratch,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        scratch.staticIndices.clear();
-        scratch.dynamicHits.clear();
-        QueryStatistics result = static_.querySphere(center, radius, scratch.staticIndices, categoryMask);
-        for (const std::uint32_t index : scratch.staticIndices)
-        {
-            const SpatialItem *item = static_.item(index);
-            if (item != nullptr)
-                out.push_back({SceneMobility::Static, index, invalidProxy, item->userData, item->categoryMask});
-        }
-        const QueryStatistics dynamicStats = dynamic_.querySphere(center, radius, scratch.dynamicHits, categoryMask);
-        result.nodesVisited += dynamicStats.nodesVisited;
-        result.leavesVisited += dynamicStats.leavesVisited;
-        result.hits += dynamicStats.hits;
-        for (const SpatialHit &hit : scratch.dynamicHits)
-            out.push_back({SceneMobility::Dynamic, invalidNode, hit.handle, hit.userData, hit.categoryMask});
+        QueryStatistics result = queryHalf(scratch.staticIndices,
+            [&](std::vector<std::uint32_t> &hits) { return static_.querySphere(center, radius, hits, categoryMask); },
+            [&](std::uint32_t itemIndex) { appendSceneHit(static_.item(itemIndex), itemIndex, out); });
+        accumulateStats(result,
+            queryHalf(scratch.dynamicHits,
+                [&](std::vector<SpatialHit> &hits) { return dynamic_.querySphere(center, radius, hits, categoryMask); },
+                [&](const SpatialHit &hit) { appendSceneHit(hit, out); }));
         return result;
     }
 
@@ -205,21 +223,13 @@ public:
         SceneSpatialQueryScratch &scratch,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        scratch.staticIndices.clear();
-        scratch.dynamicHits.clear();
-        QueryStatistics result = static_.queryFrustum(frustum, scratch.staticIndices, categoryMask);
-        for (const std::uint32_t index : scratch.staticIndices)
-        {
-            const SpatialItem *item = static_.item(index);
-            if (item != nullptr)
-                out.push_back({SceneMobility::Static, index, invalidProxy, item->userData, item->categoryMask});
-        }
-        const QueryStatistics dynamicStats = dynamic_.queryFrustum(frustum, scratch.dynamicHits, categoryMask);
-        result.nodesVisited += dynamicStats.nodesVisited;
-        result.leavesVisited += dynamicStats.leavesVisited;
-        result.hits += dynamicStats.hits;
-        for (const SpatialHit &hit : scratch.dynamicHits)
-            out.push_back({SceneMobility::Dynamic, invalidNode, hit.handle, hit.userData, hit.categoryMask});
+        QueryStatistics result = queryHalf(scratch.staticIndices,
+            [&](std::vector<std::uint32_t> &hits) { return static_.queryFrustum(frustum, hits, categoryMask); },
+            [&](std::uint32_t itemIndex) { appendSceneHit(static_.item(itemIndex), itemIndex, out); });
+        accumulateStats(result,
+            queryHalf(scratch.dynamicHits,
+                [&](std::vector<SpatialHit> &hits) { return dynamic_.queryFrustum(frustum, hits, categoryMask); },
+                [&](const SpatialHit &hit) { appendSceneHit(hit, out); }));
         return result;
     }
 
@@ -230,17 +240,13 @@ public:
         SceneSpatialRayScratch &scratch,
         std::uint64_t categoryMask = std::numeric_limits<std::uint64_t>::max()) const
     {
-        scratch.staticHits.clear();
-        scratch.dynamicHits.clear();
-        QueryStatistics result = static_.raycast(ray, scratch.staticHits, categoryMask);
-        for (const StaticRayHit &hit : scratch.staticHits)
-            out.push_back({SceneMobility::Static, hit.itemIndex, invalidProxy, hit.userData, hit.categoryMask, hit.distance});
-        const QueryStatistics dynamicStats = dynamic_.raycast(ray, scratch.dynamicHits, categoryMask);
-        result.nodesVisited += dynamicStats.nodesVisited;
-        result.leavesVisited += dynamicStats.leavesVisited;
-        result.hits += dynamicStats.hits;
-        for (const DynamicRayHit &hit : scratch.dynamicHits)
-            out.push_back({SceneMobility::Dynamic, invalidNode, hit.handle, hit.userData, hit.categoryMask, hit.distance});
+        QueryStatistics result = queryHalf(scratch.staticHits,
+            [&](std::vector<StaticRayHit> &hits) { return static_.raycast(ray, hits, categoryMask); },
+            [&](const StaticRayHit &hit) { appendSceneHit(hit, out); });
+        accumulateStats(result,
+            queryHalf(scratch.dynamicHits,
+                [&](std::vector<DynamicRayHit> &hits) { return dynamic_.raycast(ray, hits, categoryMask); },
+                [&](const DynamicRayHit &hit) { appendSceneHit(hit, out); }));
         return result;
     }
 
@@ -263,9 +269,51 @@ public:
     }
 
 private:
+    // Shared body of one scene-index query half: clears the hit buffer, runs
+    // the tree query into it, and appends each hit through the matching
+    // appendSceneHit overload. Returns the half's traversal statistics.
+    template <typename Hits, typename Query, typename Append>
+    QueryStatistics queryHalf(Hits &hits, Query &&query, Append &&append) const
+    {
+        hits.clear();
+        const QueryStatistics stats = query(hits);
+        for (const auto &hit : hits)
+            append(hit);
+        return stats;
+    }
+
+    // Sums the node/leaf/hit counters of `part` into `total`.
+    static void accumulateStats(QueryStatistics &total, const QueryStatistics &part) noexcept
+    {
+        total.nodesVisited += part.nodesVisited;
+        total.leavesVisited += part.leavesVisited;
+        total.hits += part.hits;
+    }
+
+    // Tagged conversions into the scene hit records. A static index whose item
+    // lookup fails contributes nothing (the index is stale only if the tree was
+    // rebuilt mid-iteration, which the single-threaded contract excludes).
+    static void appendSceneHit(const SpatialItem *item, std::uint32_t itemIndex, std::vector<SceneSpatialHit> &out)
+    {
+        if (item != nullptr)
+            out.push_back({SceneMobility::Static, itemIndex, invalidProxy, item->userData, item->categoryMask});
+    }
+    static void appendSceneHit(const SpatialHit &hit, std::vector<SceneSpatialHit> &out)
+    {
+        out.push_back({SceneMobility::Dynamic, invalidNode, hit.handle, hit.userData, hit.categoryMask});
+    }
+    static void appendSceneHit(const StaticRayHit &hit, std::vector<SceneSpatialRayHit> &out)
+    {
+        out.push_back({SceneMobility::Static, hit.itemIndex, invalidProxy, hit.userData, hit.categoryMask, hit.distance});
+    }
+    static void appendSceneHit(const DynamicRayHit &hit, std::vector<SceneSpatialRayHit> &out)
+    {
+        out.push_back({SceneMobility::Dynamic, invalidNode, hit.handle, hit.userData, hit.categoryMask, hit.distance});
+    }
+
     StaticBvh       static_;
     DynamicAabbTree dynamic_;
+    StaticBvhBuildOptions staticBuildOptions_{};
 };
 
 } // namespace engine::spatial
-

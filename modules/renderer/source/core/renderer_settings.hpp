@@ -52,9 +52,27 @@ struct RendererSettings
     std::uint32_t maxFramesInFlight                 = 3;
     std::uint32_t maxPendingUploads                 = 64;
     std::uint32_t maxTexturesPerRenderer            = 256;
-    std::uint32_t maxMaterialSetsPerRenderer        = 256;
+    std::uint32_t maxMaterialSetsPerRenderer         = 256;
     std::size_t   maxPipelineCacheBytes             = 64u * 1024u * 1024u;
     std::uint32_t memoryBudgetUpdateIntervalFrames  = 120;
+
+    // Vulkan staging memory (the fence-recycled upload pool): one block's
+    // byte ceiling and the total pooled-byte ceiling. Requests above the
+    // block size take the one-off buffer path; blocks are dropped rather
+    // than grown past the pool total.
+    std::uint32_t stagingBlockMegabytes            = 16;
+    std::uint32_t stagingPoolMegabytes              = 64;
+    // Swapchain images requested beyond the surface's minimum (clamped by
+    // the surface's maxImageCount at creation and by every recreate).
+    std::uint32_t swapchainExtraImages              = 1;
+    // Material extension blocks per frame slot (set-2 dynamic-offset ring;
+    // distinct fog/mottle/detail tuples in one frame beyond this count fall
+    // back to the all-off block).
+    std::uint32_t materialExtensionBlocks           = 256;
+    // Bounded vkAcquireNextImageKHR wait before a frame is skipped (a fully
+    // occluded or minimized window's presentation engine holds no free
+    // image; the skip keeps the window responsive instead of blocking).
+    std::uint32_t acquireTimeoutMilliseconds        = 250;
 
     // Quality.
     std::uint32_t msaaSamples     = 4;
@@ -152,16 +170,27 @@ struct RendererSettings
     std::uint32_t headlessParallelTransformVertexThreshold = 8192;
     std::uint32_t headlessTilePixels                   = 64;
     std::size_t  headlessMaxBatchTileRecords           = 512u * 1024u;
+    // Cap on the per-draw tile path's record scratch (one record is one
+    // rasterisable fan triangle; draws that would exceed it fall back to
+    // the band/triangle-range paths with identical output).
+    std::size_t  headlessMaxTileRecords                = 1u << 20;
+    // Two-tier GI shading cache gates (GiTileCache): the same-plane and
+    // same-normal tolerances a reused probe-grid ambient sample must pass,
+    // scaling how far the block/quad amortization trusts a cached walk.
+    float        headlessGiPlaneTolerance              = 0.05f;
+    float        headlessGiNormalTolerance             = 0.995f;
 
     // Content-owned clear color (beginFrame with frame == nullptr).
     std::array<float, 4> clearColor = {0.0f, 0.0f, 0.0f, 1.0f};
 };
 
 // Reads one [renderer] settings set from the participant's configuration
-// view. With [renderer] auto_config = true every performance, quality and
-// memory knob is derived from the detected hardware instead (GPU probe,
-// logical processor count, installed RAM) and the other tuning keys have no
-// effect; clear_color stays content-owned and is always honored.
+// view. With [renderer] auto_config = true the knobs deriveHardwareSettings
+// covers are derived from the detected hardware instead (GPU probe, logical
+// processor count, installed RAM; see docs/configuration.md's "Auto config"
+// list) and the other tuning keys have no effect - keys outside the
+// derivation hold their built-in defaults; clear_color stays content-owned
+// and is always honored.
 // Out-of-range numeric values are clamped to their validated ranges with a
 // stderr warning; unknown enum strings warn and fall back.
 RendererSettings readRendererSettings(ParticipantContext &context);

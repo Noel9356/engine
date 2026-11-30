@@ -21,6 +21,7 @@
 #include <engine/renderer/capabilities.hpp>
 #include <engine/renderer/material.hpp>
 #include <engine/renderer/mesh.hpp>
+#include <engine/util/hardware_info.hpp>
 #include <engine/window/capabilities.hpp>
 
 #if defined(__SSSE3__) || defined(__AVX2__) || defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64) \
@@ -761,12 +762,11 @@ void HeadlessBackend::endFrame()
 }
 
 // The presentation bloom pass (see the endFrame call site): bright-pass +
-// quarter-res separable Gaussian + weighted add-back over the locked
-// surface's encoded rows. The decode side of the sRGB grid is a 256-entry
-// inverse table built like srgb_tables' forward tables; the encode side
-// reuses byteEncode so the output quantization matches every other commit
-// path. The pass keeps its scratch across frames (steady-state frames
-// allocate nothing).
+// quarter-res separable low-pass blur + weighted add-back over the locked
+// surface's encoded rows. The decode side of the sRGB grid is the shared
+// srgb_tables::byteDecode table; the encode side reuses byteEncode so the
+// output quantization matches every other commit path. The pass keeps its
+// scratch across frames (steady-state frames allocate nothing).
 void HeadlessBackend::applyPresentationBloom(const window::SurfacePixels &pixels, std::uint32_t columns,
     std::uint32_t rows)
 {
@@ -778,18 +778,10 @@ void HeadlessBackend::applyPresentationBloom(const window::SurfacePixels &pixels
         bloomBright_.assign(smallCount, glm::vec3(0.0f));
         bloomScratch_.assign(smallCount, glm::vec3(0.0f));
     }
-    // Inverse of the fast encode table: fastSrgbEncode quantizes through the
-    // 256-step grid, so the decode of a committed byte is that grid point's
-    // linear value (one shared table, built on first use).
-    static const std::array<float, 256> decode = []
-    {
-        std::array<float, 256> table{};
-        for (std::uint32_t index = 0; index < 256; ++index)
-        {
-            table[index] = std::pow(static_cast<float>(index) / 255.0f, 2.2f);
-        }
-        return table;
-    }();
+    // The shared decode twin of the fast encode table (srgb_tables::
+    // byteDecode): fastSrgbEncode quantizes through the 256-step grid, so the
+    // decode of a committed byte is that grid point's linear value.
+    const float *decode = srgb_tables::byteDecode.values;
     const float threshold = std::clamp(bloomThreshold_, 0.0f, 1.0f);
 
     // Bright pass: each quarter-res cell averages its 4x4 block of output
@@ -836,14 +828,17 @@ void HeadlessBackend::applyPresentationBloom(const window::SurfacePixels &pixels
         }
     }
 
-    // Separable Gaussian: a symmetric 5-tap kernel (exp(-d^2 / (2 * 1.5^2))
-    // normalized over the taps), horizontal into the scratch then vertical
-    // back into the bright buffer. The interior cells (all five taps inside
-    // the line without clamping) run sixteen cells per AVX-512 pass: the
-    // strided vec3 layout is gathered into three channel lanes, the five
-    // taps are five lane-wise multiply-adds per channel in the scalar
-    // loop's tap order, so the wide sums carry the scalar bits. The two
-    // edge cells on each side stay with the clamping scalar loop.
+    // Separable blur: a symmetric 5-tap low-pass kernel (a hand-tuned
+    // center-weighted table, not a closed-form Gaussian - the center three
+    // taps sit near a sigma-1.06 Gaussian while the outer taps are raised
+    // for a slightly wider reach), normalized over the taps, horizontal into
+    // the scratch then vertical back into the bright buffer. The interior
+    // cells (all five taps inside the line without clamping) run sixteen
+    // cells per AVX-512 pass: the strided vec3 layout is gathered into three
+    // channel lanes, the five taps are five lane-wise multiply-adds per
+    // channel in the scalar loop's tap order, so the wide sums carry the
+    // scalar bits. The two edge cells on each side stay with the clamping
+    // scalar loop.
     constexpr float kKernel[5] = {0.093099f, 0.228636f, 0.356530f, 0.228636f, 0.093099f};
     const auto blurAxis = [&](bool horizontal)
     {
@@ -887,11 +882,16 @@ void HeadlessBackend::applyPresentationBloom(const window::SurfacePixels &pixels
         for (std::uint32_t lineIndex = 0; lineIndex < other; ++lineIndex)
         {
             // Scalar edge cells: the first two and the last two cells of the
-            // line (their taps clamp).
+            // line (their taps clamp). The last-two ordering mirrors the
+            // first-two (last cell first, second-to-last second): the gate
+            // values keep every cell blurred at the small interior counts -
+            // at interior == 3 the old ordering blurred cell interior-2
+            // twice and left the LAST cell unprocessed, leaking the previous
+            // frame's scratch there.
             blurCellScalar(lineIndex, 0u);
             if (interior > 1u) blurCellScalar(lineIndex, 1u);
+            if (interior > 1u) blurCellScalar(lineIndex, interior - 1u);
             if (interior > 2u) blurCellScalar(lineIndex, interior - 2u);
-            if (interior > 3u) blurCellScalar(lineIndex, interior - 1u);
 #if ENGINE_WIDE_SHADING_AVX512
             if (wideBlur && interior >= 4u + 16u)
             {
@@ -1066,7 +1066,7 @@ void HeadlessBackend::applyPresentationBloom(const window::SurfacePixels &pixels
                         laneBytes[lane] = static_cast<float>(pixel[lane * 4u + channel]);
                     }
                     const __m512 linear = _mm512_add_ps(
-                        widepresentation::decodeBytesWide(decode.data(), _mm512_load_ps(laneBytes)),
+                        widepresentation::decodeBytesWide(decode, _mm512_load_ps(laneBytes)),
                         _mm512_load_ps(glareLane[channel]));
                     const __m512 encoded = widepresentation::encodeLinearWide(encodeFloats.data(), linear);
                     // encodeLinearWide gathers the BYTE values (as floats);
@@ -1161,10 +1161,7 @@ void processScalarCameraPixel(std::uint8_t *pixel, std::uint32_t x, std::uint32_
     // across exports. Applied at the final quantization below, so
     // every path that produced the row's values (the tent resolve,
     // the film blend) passes through it exactly once.
-    constexpr std::uint8_t kBayer8x8[64] = {0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58,
-        26, 12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22, 3, 35, 11, 43, 1, 33, 9,
-        41, 51, 19, 59, 27, 49, 17, 57, 25, 15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53,
-        21};
+    constexpr const std::uint8_t *kBayer8x8 = shading::bayer8x8;
     // Luminance-shaped amplitude: the full half-quantum offset stays where
     // banding lives (the bright smooth gradients the dither exists for) and
     // scales down toward black, where a half-quantum step is a large
@@ -1191,15 +1188,9 @@ void processScalarCameraPixel(std::uint8_t *pixel, std::uint32_t x, std::uint32_
 void HeadlessBackend::applyCameraResponse(const window::SurfacePixels &pixels, std::uint32_t columns,
     std::uint32_t rows)
 {
-    static const std::array<float, 256> decode = []
-    {
-        std::array<float, 256> table{};
-        for (std::uint32_t index = 0; index < 256; ++index)
-        {
-            table[index] = std::pow(static_cast<float>(index) / 255.0f, 2.2f);
-        }
-        return table;
-    }();
+    // The shared decode twin of the fast encode table (srgb_tables::
+    // byteDecode); the presentation passes' one decode table.
+    const float *decode = srgb_tables::byteDecode.values;
 
     const float contrast   = cameraContrast_ > 0.05f ? cameraContrast_ : 1.0f;
     const float vignette   = std::clamp(cameraVignette_, 0.0f, 1.0f);
@@ -1248,19 +1239,34 @@ void HeadlessBackend::applyCameraResponse(const window::SurfacePixels &pixels, s
                     alignas(64) float decodedLane[3][16];
                     for (int channel = 0; channel < 3; ++channel)
                     {
-                        const __m512 decoded = widepresentation::decodeBytesWide(decode.data(),
+                        const __m512 decoded = widepresentation::decodeBytesWide(decode,
                             _mm512_load_ps(laneBytes[channel]));
                         _mm512_store_ps(decodedLane[channel], decoded);
                     }
                     alignas(64) float gainLane[16];
                     alignas(64) float ditherLane[16];
-                    constexpr std::uint8_t kBayer8x8[64] = {0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24,
-                        50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
-                        3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25, 15, 47, 7, 39,
-                        13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21};
+                    constexpr const std::uint8_t *kBayer8x8 = shading::bayer8x8;
                     for (int lane = 0; lane < 16; ++lane)
                     {
                         const std::uint32_t laneX = x + static_cast<std::uint32_t>(lane);
+                        // The scalar path's grain-luma domain: the linear
+                        // value AFTER the contrast (with its clamp) and the
+                        // vignette multiply. The wide kernel used to shape
+                        // the grain from the raw decoded luma, which
+                        // diverged from the scalar amplitude whenever
+                        // contrast or vignette is active - a visible grain
+                        // seam inside one row wherever the wide blocks and
+                        // the scalar tail split the columns, and different
+                        // bytes for the same frame on hosts without AVX-512.
+                        float shapedR = decodedLane[0][lane];
+                        float shapedG = decodedLane[1][lane];
+                        float shapedB = decodedLane[2][lane];
+                        if (contrast != 1.0f)
+                        {
+                            shapedR = std::clamp((shapedR - kPivot) * contrast + kPivot, 0.0f, 1.0f);
+                            shapedG = std::clamp((shapedG - kPivot) * contrast + kPivot, 0.0f, 1.0f);
+                            shapedB = std::clamp((shapedB - kPivot) * contrast + kPivot, 0.0f, 1.0f);
+                        }
                         float gain = 1.0f;
                         if (vignette > 0.0f)
                         {
@@ -1268,7 +1274,11 @@ void HeadlessBackend::applyCameraResponse(const window::SurfacePixels &pixels, s
                                 = (static_cast<float>(laneX) + 0.5f) / static_cast<float>(columns) * 2.0f - 1.0f;
                             const float radius = std::sqrt(normalizedX * normalizedX + normalizedY * normalizedY);
                             const float t = glm::smoothstep(0.45f, 1.35f, radius);
-                            gain *= 1.0f - vignette * t;
+                            const float vignetteGain = 1.0f - vignette * t;
+                            gain *= vignetteGain;
+                            shapedR *= vignetteGain;
+                            shapedG *= vignetteGain;
+                            shapedB *= vignetteGain;
                         }
                         if (grain > 0.0f)
                         {
@@ -1277,8 +1287,7 @@ void HeadlessBackend::applyCameraResponse(const window::SurfacePixels &pixels, s
                             state *= 0x2545F491u;
                             state ^= state >> 13;
                             const float noise = static_cast<float>(state & 0x00FFFFFFu) * (1.0f / 16777216.0f) - 0.5f;
-                            const float luma = decodedLane[0][lane] * 0.299f + decodedLane[1][lane] * 0.587f
-                                + decodedLane[2][lane] * 0.114f;
+                            const float luma = shapedR * 0.299f + shapedG * 0.587f + shapedB * 0.114f;
                             const float midtone = 4.0f * luma * (1.0f - luma);
                             gain *= 1.0f + grain * (0.35f + 0.65f * midtone) * noise;
                         }
@@ -1299,7 +1308,7 @@ void HeadlessBackend::applyCameraResponse(const window::SurfacePixels &pixels, s
                     // clamp between contrast and gain lives in the kernel).
                     for (int channel = 0; channel < 3; ++channel)
                     {
-                        const __m512 processed = widepresentation::cameraResponseWide(decode.data(),
+                        const __m512 processed = widepresentation::cameraResponseWide(decode,
                             srgb_tables::floatEncode.values, _mm512_load_ps(laneBytes[channel]),
                             _mm512_set1_ps(contrast), _mm512_set1_ps(kPivot * (1.0f - contrast)),
                             _mm512_load_ps(gainLane), _mm512_load_ps(ditherLane));
@@ -1319,7 +1328,7 @@ void HeadlessBackend::applyCameraResponse(const window::SurfacePixels &pixels, s
                 {
                     std::uint8_t *pixel = row + static_cast<std::size_t>(x) * 4u;
                     processScalarCameraPixel(pixel, x, y, columns, normalizedY, contrast, vignette, grain,
-                        frameSeed, decode.data());
+                        frameSeed, decode);
                 }
                 continue;
             }
@@ -1328,7 +1337,7 @@ void HeadlessBackend::applyCameraResponse(const window::SurfacePixels &pixels, s
             {
                 std::uint8_t *pixel = row + static_cast<std::size_t>(x) * 4u;
                 processScalarCameraPixel(pixel, x, y, columns, normalizedY, contrast, vignette, grain,
-                    frameSeed, decode.data());
+                    frameSeed, decode);
             }
         }
     };
@@ -1784,13 +1793,28 @@ void HeadlessBackend::recordSunShadowCaster(MeshHandle mesh, const float *modelM
     {
         return;
     }
-    if (material.unlit || material.opacity < 0.999f)
+    if (material.unlit)
     {
         return;
     }
     sunshadows::SunShadowCaster caster;
     caster.mesh = mesh;
     std::memcpy(caster.transform, modelMatrix, sizeof(caster.transform));
+    if (material.opacity < 0.999f)
+    {
+        // A transparent draw casts only as an attenuating sheet: the
+        // sunShadowTransmittance the material carries is the fraction of
+        // the sun its sheet passes through (water, gauze), and the focused
+        // remainder is the caustics module's to carry; a transparent draw
+        // WITHOUT a transmittance keeps the historical no-caster contract.
+        if (material.sunShadowTransmittance <= 0.0f)
+        {
+            return;
+        }
+        caster.transmittance = std::clamp(material.sunShadowTransmittance, 0.0f, 1.0f);
+        sunShadowCasters_.push_back(caster);
+        return;
+    }
     // Alpha-cutout draws (vegetation cards) keep their sprite mask: the
     // caster rasterizer samples the card's alpha so the shadow is the
     // silhouette the sun sees, not the full quad.
@@ -1829,6 +1853,12 @@ std::uint64_t HeadlessBackend::sunShadowCastersHash() const
         std::uint32_t cutoffBits = 0;
         std::memcpy(&cutoffBits, &caster.alphaCutoff, sizeof(cutoffBits));
         hash ^= cutoffBits;
+        hash *= 0x00000100000001B3ull;
+        // The caster's transmittance belongs to the state hash too: a
+        // sheet re-tuned from 0.3 to 0.6 must rebuild the map it attenuates.
+        std::uint32_t transmittanceBits = 0;
+        std::memcpy(&transmittanceBits, &caster.transmittance, sizeof(transmittanceBits));
+        hash ^= transmittanceBits;
         hash *= 0x00000100000001B3ull;
         // The caster's geometry generation, not just its (mesh, transform)
         // pair: updateMeshVertices replaces a mesh's positions without
@@ -1898,6 +1928,7 @@ std::vector<sunshadows::SunShadowGeometry> HeadlessBackend::sunShadowGeometries(
         const HeadlessMesh &mesh = found->second;
         sunshadows::SunShadowGeometry geometry;
         geometry.positions            = mesh.positions.data();
+        geometry.transmittance       = caster.transmittance;
         geometry.positionCount        = mesh.positions.size() / 3;
         geometry.indices              = mesh.indices.data();
         geometry.indexCount           = mesh.indices.size();
@@ -1905,7 +1936,9 @@ std::vector<sunshadows::SunShadowGeometry> HeadlessBackend::sunShadowGeometries(
         // Alpha-cutout resolution: the texture table lookup mirrors the mesh
         // lookup (a destroyed texture drops the cutout, and the hash above
         // already keys the rebuild on the swap). The RGBA8 upload copy is the
-        // cutout mask the color path's own alpha test reads.
+        // cutout mask the color path's own alpha test reads; the address mode
+        // and the pow2 wrap masks ride along so the cutout's texel wrap
+        // matches the color sampler's for every texture size.
         if (caster.alphaCutoff > 0.0f && caster.alphaTexture != invalidTexture)
         {
             const auto textureFound = textures.find(caster.alphaTexture);
@@ -1917,6 +1950,9 @@ std::vector<sunshadows::SunShadowGeometry> HeadlessBackend::sunShadowGeometries(
                 geometry.alphaTexels = textureFound->second.pixels.data();
                 geometry.alphaWidth  = textureFound->second.width;
                 geometry.alphaHeight = textureFound->second.height;
+                geometry.alphaAddress    = textureFound->second.address;
+                geometry.alphaWrapMaskX  = textureFound->second.wrapMaskX;
+                geometry.alphaWrapMaskY  = textureFound->second.wrapMaskY;
                 geometry.alphaCutoff = caster.alphaCutoff;
             }
         }
@@ -2040,13 +2076,25 @@ void HeadlessBackend::updateSunShadowMap()
 
     if (skyShadowsEnabled_)
     {
+        // The sky map drops the attenuating casters: skylight passes through
+        // a transparent sheet unfiltered, so the ambient's grounding comes
+        // only from what actually stands between a point and the open sky.
+        std::vector<sunshadows::SunShadowGeometry> opaqueGeometries;
+        opaqueGeometries.reserve(geometries.size());
+        for (const sunshadows::SunShadowGeometry &geometry : geometries)
+        {
+            if (geometry.transmittance <= 0.0f)
+            {
+                opaqueGeometries.push_back(geometry);
+            }
+        }
         const std::uint64_t hash = skyShadowStateHash();
         if (!skyShadowMap_.valid || hash != skyShadowBuiltHash_)
         {
             // Zenith direction: the sky's radiance arrives from straight
             // above, so the map measures what stands between each point and
             // the open sky.
-            buildShadowMapInParallel(skyShadowMap_, geometries, glm::vec3(0.0f, 1.0f, 0.0f),
+            buildShadowMapInParallel(skyShadowMap_, opaqueGeometries, glm::vec3(0.0f, 1.0f, 0.0f),
                 haveReceiverBox ? &receiverMin : nullptr,
                 haveReceiverBox ? &receiverMax : nullptr);
             skyShadowBuiltHash_ = hash;
@@ -2106,6 +2154,30 @@ void HeadlessBackend::buildShadowMapInParallel(sunshadows::SunShadowMap &map,
         sunshadows::buildSunShadowMap(map, geometries, shadowMapResolution_, direction, receiverMin, receiverMax);
         return;
     }
+    // Concurrent workers update the cells through one packed 64-bit value
+    // (depth bits above the winner's transmittance bits) when the build
+    // carries attenuating casters, so the pair can never tear between two
+    // winning writers; the unpack below splits the joined values into the
+    // map's depth and attenuation channels. Without an attenuation channel
+    // the workers exchange the depth alone. A scratch that cannot be
+    // allocated falls back to the serial build, which is always correct.
+    std::vector<std::uint64_t> packedCells;
+    std::uint64_t             *packedCellsPointer = nullptr;
+    if (map.hasAttenuation)
+    {
+        try
+        {
+            const std::size_t cellCount = static_cast<std::size_t>(map.resolution) * map.resolution;
+            packedCells.assign(cellCount,
+                (static_cast<std::uint64_t>(0x3F800000u) << 32u) | 0x3F800000u); // pack(1.0f, 1.0f)
+            packedCellsPointer = packedCells.data();
+        }
+        catch (const std::bad_alloc &)
+        {
+            sunshadows::buildSunShadowMap(map, geometries, shadowMapResolution_, direction, receiverMin, receiverMax);
+            return;
+        }
+    }
     const std::size_t casters = geometries.size();
     const std::size_t grain   = (casters + workers - 1u) / workers;
     TaskGroup        group;
@@ -2118,14 +2190,25 @@ void HeadlessBackend::buildShadowMapInParallel(sunshadows::SunShadowMap &map,
             break;
         }
         if (!taskScheduler_->schedule(group,
-                [&map, &geometries, begin, end]()
-                { sunshadows::sunShadowRasterCasters<true>(map, geometries, begin, end); }))
+                [&map, &geometries, begin, end, packedCellsPointer]()
+                { sunshadows::sunShadowRasterCasters<true>(map, geometries, begin, end, packedCellsPointer); }))
         {
-            sunshadows::sunShadowRasterCasters<true>(map, geometries, begin, end);
+            sunshadows::sunShadowRasterCasters<true>(map, geometries, begin, end, packedCellsPointer);
         }
     }
-    sunshadows::sunShadowRasterCasters<true>(map, geometries, 0u, std::min<std::size_t>(casters, grain));
+    sunshadows::sunShadowRasterCasters<true>(map, geometries, 0u, std::min<std::size_t>(casters, grain), packedCellsPointer);
     group.wait(*taskScheduler_);
+    if (packedCellsPointer != nullptr)
+    {
+        const std::size_t cellCount = static_cast<std::size_t>(map.resolution) * map.resolution;
+        for (std::size_t cell = 0; cell < cellCount; ++cell)
+        {
+            std::uint32_t depthBits       = static_cast<std::uint32_t>(packedCells[cell] >> 32u);
+            std::uint32_t attenuationBits = static_cast<std::uint32_t>(packedCells[cell] & 0xFFFFFFFFu);
+            std::memcpy(&map.depth[cell], &depthBits, sizeof(depthBits));
+            std::memcpy(&map.attenuation[cell], &attenuationBits, sizeof(attenuationBits));
+        }
+    }
     map.valid = true;
 }
 
@@ -2348,6 +2431,14 @@ bool HeadlessBackend::createTexture(TextureHandle id, const TextureDescription &
         reportError(error, RenderError::InvalidTexture);
         return false;
     }
+    if (textures.size() >= maximumTextures_)
+    {
+        std::fprintf(stderr,
+            "renderer module: renderer already holds %u textures; texture creation rejected\n",
+            (unsigned)maximumTextures_);
+        reportError(error, RenderError::CreationFailed);
+        return false;
+    }
     try
     {
         HeadlessTexture texture;
@@ -2464,6 +2555,22 @@ bool HeadlessBackend::createBlockTexture(TextureHandle id, const BlockTextureDes
         reportError(error, RenderError::InvalidTexture);
         return false;
     }
+    // The mip walk shifts the base extent down by the level index: a chain
+    // longer than the dimensions can represent would shift out of range
+    // (undefined) - and the block sizes it claims never match a real file.
+    if (description.levelCount > maximumKtxMipLevels)
+    {
+        reportError(error, RenderError::InvalidTexture);
+        return false;
+    }
+    if (textures.size() >= maximumTextures_)
+    {
+        std::fprintf(stderr,
+            "renderer module: renderer already holds %u textures; texture creation rejected\n",
+            (unsigned)maximumTextures_);
+        reportError(error, RenderError::CreationFailed);
+        return false;
+    }
     if (textures.find(id) != textures.end())
     {
         reportError(error, RenderError::CreationFailed);
@@ -2547,7 +2654,10 @@ void HeadlessBackend::destroyTexture(TextureHandle texture)
 // actual frame work.
 std::uint32_t HeadlessBackend::parallelWorkerCount() const noexcept
 {
-    const unsigned hardware = std::thread::hardware_concurrency();
+    // logicalProcessorCount() honors the process affinity mask, unlike
+    // std::thread::hardware_concurrency() (a 32-core host restricted to 8
+    // cores would otherwise oversubscribe the raster workers).
+    const std::uint32_t hardware = util::logicalProcessorCount();
     if (hardware <= 1u)
         return 1u;
     const std::uint32_t workers = taskScheduler_ != nullptr ? taskScheduler_->runningWorkerCountHint() : 0u;
@@ -3887,7 +3997,16 @@ bool HeadlessBackend::prepareRasterization(const HeadlessMesh &mesh, const float
         // means it, declared convention or not.
         if (material.frontFaceWinding > 0.0f || material.frontFaceWinding < 0.0f)
         {
-            outSetup.frontSign          = material.frontFaceWinding;
+            // The declared convention is an object-space property, but the
+            // cull test compares a WORLD-space cross product against the
+            // view direction, and a mirroring model matrix flips that cross
+            // product's sign (((M a) x (M b)) . (M c) = det(M) . ((a x b) . c)
+            // - the identity the vote path below memoizes on). The declared
+            // sign therefore follows the transform's handedness exactly like
+            // the voted sign does, so a mirrored draw of the same mesh culls
+            // the same faces its rigid twin does.
+            outSetup.frontSign          = material.frontFaceWinding
+                * (glm::determinant(glm::mat3(outSetup.model)) < 0.0f ? -1.0f : 1.0f);
             outSetup.enableBackFaceCull = backFaceCullingEnabled_; // winding convention declared; culling stays config-gated
         }
         else if (!outSetup.unlit && backFaceCullingEnabled_ && outSetup.useTransformCache && mesh.boundsValid
@@ -4080,12 +4199,12 @@ void HeadlessBackend::rasterizeTriangles(const HeadlessMesh &mesh, const RasterS
                 corners[corner].clip                 = transformed.clip;
                 corners[corner].worldPosition        = transformed.worldPosition;
                 corners[corner].worldNormal          = unlit ? glm::vec3(0.0f) : transformed.worldNormal;
-                // Unlit draws skip per-pixel position interpolation, so the
-                // corners' world positions were dropped - except when the
-                // draw declares its winding: the per-triangle cull test
-                // reads them (see prepareRasterization).
-                if (unlit && !setup.enableBackFaceCull)
-                    corners[corner].worldPosition = glm::vec3(0.0f);
+                // World positions always ride the corners: the per-triangle
+                // cull test reads them for declared-winding draws, and the
+                // per-pixel fog and surface-mottle blocks interpolate them
+                // for lit AND unlit draws alike (a distant emissive card
+                // fogs like the terrain behind it). Only the normal is
+                // droppable - nothing outside the lit branch reads it.
             }
             else
             {
@@ -4121,11 +4240,7 @@ void HeadlessBackend::rasterizeTriangles(const HeadlessMesh &mesh, const RasterS
                 }
                 else
                 {
-                    corners[corner].worldNormal   = glm::vec3(0.0f);
-                    if (!setup.enableBackFaceCull)
-                    {
-                        corners[corner].worldPosition = glm::vec3(0.0f);
-                    }
+                    corners[corner].worldNormal = glm::vec3(0.0f);
                 }
             }
             corners[corner].color = glm::make_vec3(colorData + vertexIndex * 3);
@@ -4472,9 +4587,19 @@ void HeadlessBackend::rasterizeTriangles(const HeadlessMesh &mesh, const RasterS
                         // (transmissive commits read it; see the transparent
                         // commit below). Reset per pixel because the shading
                         // site only sets it when the field sample returned a
-                        // traced response.
+                        // traced response. bandFieldRadiance carries the
+                        // traced share the shading site added into `shaded`
+                        // so the commit's refused footprint can shade the
+                        // analytic-only value.
                         bool bandFieldTraced = false;
                         float bandFieldCoverage = 0.0f;
+                        glm::vec3 bandFieldRadiance(0.0f);
+                        // The transmissive commit's second variant (the
+                        // refused share's analytic surface) and the analytic
+                        // environment specular it carries; both live at loop
+                        // scope because the tail below walks them.
+                        glm::vec3 shadedAnalytic(0.0f);
+                        bool inlineFieldTracedScope = false;
                         if (setup.fur)
                         {
                             // Jittered strand field (furStrandField <->
@@ -4670,10 +4795,14 @@ void HeadlessBackend::rasterizeTriangles(const HeadlessMesh &mesh, const RasterS
                             // traced answer scales the analytic environment
                             // specular out - the field's response already
                             // contains the surface's specular-environment
-                            // share, and the two terms must not double.
+                            // share, and the two terms must not double. The
+                            // unscaled analytic term exports for the
+                            // transmissive commit's refused share (the run
+                            // kernel's exported envSpecular, same values).
                             bool inlineFieldTraced = false;
                             float inlineFieldCoverage = 0.0f;
                             glm::vec3 inlineFieldRadiance(0.0f);
+                            glm::vec3 inlineEnvSpecular(0.0f);
                             if (preparedReflectionField_.valid)
                             {
                                 inlineFieldRadiance = sampleReflectionField(preparedReflectionField_,
@@ -4696,7 +4825,8 @@ void HeadlessBackend::rasterizeTriangles(const HeadlessMesh &mesh, const RasterS
                                 setup.opacity,
                                 setup.sheenFactor,
                                 effectiveGiSample,
-                                inlineFieldTraced ? 0.0f : 1.0f);
+                                inlineFieldTraced ? 0.0f : 1.0f,
+                                &inlineEnvSpecular);
                             // Indirect specular (reflection_field field hook):
                             // the field texel this pixel projects into carries
                             // the expected GGX-lobe response of its material,
@@ -4712,9 +4842,26 @@ void HeadlessBackend::rasterizeTriangles(const HeadlessMesh &mesh, const RasterS
                             // inside the transmissive surface.
                             bandFieldTraced = inlineFieldTraced;
                             bandFieldCoverage = inlineFieldCoverage;
+                            bandFieldRadiance = inlineFieldRadiance;
                             if (inlineFieldTraced)
                             {
                                 shaded += inlineFieldRadiance;
+                            }
+                            // The transmissive commit splits the pixel at the
+                            // traced footprint's coverage between the traced
+                            // composite (above) and the refused share's
+                            // classic shaded surface: the analytic variant
+                            // carries the analytic environment specular the
+                            // traced footprint scaled out (the run kernel's
+                            // commitRunLane split, same values). Both
+                            // variants walk the emissive/fog/tone-map tail
+                            // below - the tone map is nonlinear, so the
+                            // refused share cannot be reconstructed from the
+                            // traced one afterwards.
+                            if (inlineFieldTraced)
+                            {
+                                inlineFieldTracedScope = true;
+                                shadedAnalytic = shaded - inlineFieldRadiance + inlineEnvSpecular;
                             }
                             }
                         }
@@ -4723,11 +4870,21 @@ void HeadlessBackend::rasterizeTriangles(const HeadlessMesh &mesh, const RasterS
                         {
                             if (hasEmissiveMap)
                             {
-                                shaded += emissiveColor * emissiveMap->sampleTrilinear(interpolatedUv.x, interpolatedUv.y, uvDerivativeX, uvDerivativeY);
+                                const glm::vec3 emissiveSample = emissiveColor
+                                    * emissiveMap->sampleTrilinear(interpolatedUv.x, interpolatedUv.y, uvDerivativeX, uvDerivativeY);
+                                shaded += emissiveSample;
+                                if (inlineFieldTracedScope)
+                                {
+                                    shadedAnalytic += emissiveSample;
+                                }
                             }
                             else
                             {
                                 shaded += emissiveColor;
+                                if (inlineFieldTracedScope)
+                                {
+                                    shadedAnalytic += emissiveColor;
+                                }
                             }
                         }
                         // Distance fog (MeshMaterial's fog triple; see
@@ -4743,12 +4900,20 @@ void HeadlessBackend::rasterizeTriangles(const HeadlessMesh &mesh, const RasterS
                                           -glm::length(interpolatedPosition - cameraPosition_)
                                           / setup.fogScaleMeters));
                             shaded = glm::mix(shaded, setup.fogColor, fogWeight);
+                            if (inlineFieldTracedScope)
+                            {
+                                shadedAnalytic = glm::mix(shadedAnalytic, setup.fogColor, fogWeight);
+                            }
                         }
                         // Output transform: tone map here; the commit paths
                         // encode to bytes (see encodeColorRgba; the CPU
                         // raster always writes UNORM targets; see
                         // SRGB_OUTPUT in mesh.frag for the GPU-side switch).
                         shaded = toneMapColor(shaded, environment_.exposure, environment_.toneMapping);
+                        if (inlineFieldTracedScope)
+                        {
+                            shadedAnalytic = toneMapColor(shadedAnalytic, environment_.exposure, environment_.toneMapping);
+                        }
 
                         if (setup.fur)
                         {
@@ -4820,39 +4985,60 @@ void HeadlessBackend::rasterizeTriangles(const HeadlessMesh &mesh, const RasterS
                                     continue;
                                 }
                             }
-                            // Transmissive commit, unified with the classic
-                            // blend (the tile path's twin comment carries the
-                            // rationale): the shaded value - analytic plus the
-                            // traced response when the footprint resolved one -
-                            // composites at the material's opacity, keeping the
-                            // opaque pass's background (a pool floor and its
-                            // caustic net) visible through the interface.
-                            if (true)
+                            // Transmissive commit, the mesh.frag
+                            // outputAlpha twin weighted by the traced
+                            // footprint's coverage (the sampler's
+                            // documented composite): the traced footprint
+                            // carries the interface's reflected AND refracted
+                            // share, so it commits opaquely there (blending
+                            // the raw background in as well would show the
+                            // scene behind twice), while the refused footprint
+                            // keeps the classic encoded-space alpha blend at
+                            // the material's opacity TIMES the base-color
+                            // map's texel alpha (a textured transparent
+                            // sprite - foam patch, mist bank - fades per texel
+                            // instead of compositing as a solid card). The
+                            // coverage blend keeps the two composites from
+                            // showing side by side as faceted shards at the
+                            // traced/neutral boundary.
+                            const float tracedFootprint = bandFieldTraced ? bandFieldCoverage : 0.0f;
+                            if (tracedFootprint < 1.0f)
                             {
-                                // No traced response (outside the traced
-                                // roughness band, or no reflection module):
-                                // the classic encoded-space alpha blend, with
-                                // the material's opacity TIMES the base-color
-                                // map's texel alpha as the blend factor (the
-                                // mesh.frag oColor.a twin: uCloth.w * texel.a
-                                // on the GPU side) - a textured transparent
-                                // sprite (foam patch, mist bank) fades per
-                                // texel instead of compositing as a solid
-                                // card. Fully transparent texels skip the
-                                // blend entirely.
                                 const float texelAlpha = setup.hasBaseColorMap
                                     ? setup.baseColorMap->sampleAlpha(interpolatedUv.x, interpolatedUv.y)
                                     : 1.0f;
                                 const float effectiveOpacity = setup.opacity * texelAlpha;
                                 if (effectiveOpacity > 0.0039f)
                                 {
-                                    const glm::vec3 encoded = fastSrgbEncode(glm::max(shaded, glm::vec3(0.0f)));
+                                    // The refused footprint shades the analytic
+                                    // variant only (the classic shaded surface
+                                    // with the analytic environment specular the
+                                    // traced footprint scaled out; the tail
+                                    // above walked both variants through the
+                                    // same emissive/fog/tone-map stages); the
+                                    // traced share belongs to the traced
+                                    // footprint below.
+                                    const glm::vec3 analytic = glm::max(
+                                        bandFieldTraced ? shadedAnalytic : shaded, glm::vec3(0.0f));
+                                    const glm::vec3 encoded = fastSrgbEncode(analytic);
                                     const float   oneMinus = 1.0f - effectiveOpacity;
                                     pixel[0] = toByte(encoded.x * effectiveOpacity + static_cast<float>(pixel[0]) / 255.0f * oneMinus);
                                     pixel[1] = toByte(encoded.y * effectiveOpacity + static_cast<float>(pixel[1]) / 255.0f * oneMinus);
                                     pixel[2] = toByte(encoded.z * effectiveOpacity + static_cast<float>(pixel[2]) / 255.0f * oneMinus);
                                     pixel[3] = 255;
                                 }
+                            }
+                            if (tracedFootprint > 0.0f)
+                            {
+                                // Traced share: commit the full shaded value
+                                // (analytic + traced response) over the pixel
+                                // at the traced footprint's weight.
+                                const glm::vec3 encodedTraced = fastSrgbEncode(glm::max(shaded, glm::vec3(0.0f)));
+                                const float   keep = 1.0f - tracedFootprint;
+                                pixel[0] = toByte(encodedTraced.x * tracedFootprint + static_cast<float>(pixel[0]) / 255.0f * keep);
+                                pixel[1] = toByte(encodedTraced.y * tracedFootprint + static_cast<float>(pixel[1]) / 255.0f * keep);
+                                pixel[2] = toByte(encodedTraced.z * tracedFootprint + static_cast<float>(pixel[2]) / 255.0f * keep);
+                                pixel[3] = 255;
                             }
                             rasterized = true;
                             weightA += weightADx;
@@ -4976,10 +5162,10 @@ std::size_t HeadlessBackend::prepareFanTriangles(
             corners[corner].clip                 = transformed.clip;
             corners[corner].worldPosition        = transformed.worldPosition;
             corners[corner].worldNormal          = unlit ? glm::vec3(0.0f) : transformed.worldNormal;
-            // Keep world positions for declared-winding unlit draws (the
-            // per-triangle cull test reads them; see rasterizeTriangles).
-            if (unlit && !enableBackFaceCull)
-                corners[corner].worldPosition = glm::vec3(0.0f);
+            // World positions always ride the corners, the serial path's
+            // rule: the cull test reads them for declared-winding draws,
+            // and the per-pixel fog/mottle blocks interpolate them for
+            // unlit draws too (see rasterizeTriangles).
         }
         else
         {
@@ -4997,11 +5183,7 @@ std::size_t HeadlessBackend::prepareFanTriangles(
             }
             else
             {
-                corners[corner].worldNormal   = glm::vec3(0.0f);
-                if (!enableBackFaceCull)
-                {
-                    corners[corner].worldPosition = glm::vec3(0.0f);
-                }
+                corners[corner].worldNormal = glm::vec3(0.0f);
             }
         }
         corners[corner].color = glm::make_vec3(colorData + vertexIndex * 3);
@@ -5299,7 +5481,8 @@ bool HeadlessBackend::resolveGiAmbient(const glm::vec3 &position, const glm::vec
 
 glm::vec3 HeadlessBackend::shadeTrianglePixel(const RasterSetup &setup, const TileBinRecord &record, float weightA,
     float weightB, float inverseWA, float inverseWB, float inverseWC, bool *outFieldTraced, float *outFieldCoverage,
-    const GiAmbientSample *giSample, const glm::vec3 *interpolatedPair, const glm::vec3 *geometryNormalPair) const
+    const GiAmbientSample *giSample, const glm::vec3 *interpolatedPair, const glm::vec3 *geometryNormalPair,
+    glm::vec3 *outFieldRadiance) const
 {
     const RasterVertex &cornerA = record.corners[0];
     const RasterVertex &cornerB = record.corners[1];
@@ -5553,6 +5736,13 @@ glm::vec3 HeadlessBackend::shadeTrianglePixel(const RasterSetup &setup, const Ti
         if (outFieldCoverage != nullptr)
         {
             *outFieldCoverage = fieldCoverage;
+        }
+        if (outFieldRadiance != nullptr)
+        {
+            // The traced share added into the return value (zero when the
+            // footprint refused): the transmissive commit's refused
+            // footprint subtracts it to shade the analytic value only.
+            *outFieldRadiance = fieldTraced ? fieldRadiance : glm::vec3(0.0f);
         }
     }
 
@@ -5844,9 +6034,10 @@ bool HeadlessBackend::rasterizeFanRecord(const RasterSetup &setup, const TileBin
                     }
                 }
                 float fieldCoverage = 0.0f;
+                glm::vec3 fieldRadiance(0.0f);
                 const glm::vec3 shaded
                     = shadeTrianglePixel(setup, record, weightA, weightB, inverseWA, inverseWB, inverseWC,
-                        &fieldTraced, &fieldCoverage, giSample, positionHint, geometryHint);
+                        &fieldTraced, &fieldCoverage, giSample, positionHint, geometryHint, &fieldRadiance);
 
                 if (setup.transparent)
                 {
@@ -5863,43 +6054,53 @@ bool HeadlessBackend::rasterizeFanRecord(const RasterSetup &setup, const TileBin
                     const glm::vec2 transparentUv = transparentA * record.corners[0].uv
                         + transparentB * record.corners[1].uv + transparentC * record.corners[2].uv;
                     std::uint8_t *pixel = colorBuffer + pixelIndex * 4;
-                    // Transmissive commit, unified with the classic blend: the
-                    // shaded value (analytic, plus the reflection field's
-                    // traced response when the footprint resolved one) blends
-                    // over the framebuffer at the material's opacity, exactly
-                    // like the untraced path below. Replacing the background
-                    // outright with the traced response used to hide
-                    // everything the opaque pass had already drawn under the
-                    // interface - a pool's floor and its caustic net - behind
-                    // an opaque-looking sheet; at opacity o the composite is
-                    // o*(analytic + traced share) + (1-o)*background, which
-                    // keeps the transmitted floor visible while the traced
-                    // share adds the interface's reflected and refracted
-                    // light. Depth writes stay off: co-transmissive surfaces
-                    // stack through the field's chains, not through
-                    // occlusion.
-                    if (true)
+                    // Transmissive commit, the mesh.frag outputAlpha twin
+                    // weighted by the traced footprint's coverage (the
+                    // sampler's documented composite): the traced footprint
+                    // carries the interface's reflected AND refracted share,
+                    // so it commits opaquely there (blending the raw
+                    // background in as well would show the scene behind
+                    // twice), while the refused footprint keeps the classic
+                    // encoded-space alpha blend at the material's opacity
+                    // (the sequential core's rule and mesh.frag's oColor.a
+                    // twin, with the base-color map's texel alpha). Tile
+                    // ownership keeps the per-pixel order equal to the
+                    // submission order, so co-transparent surfaces stack
+                    // far-to-near exactly as the sequential path blends them.
+                    // Depth writes stay off: co-transmissive surfaces stack
+                    // through the field's chains, not through occlusion.
                     {
-                        // No traced response here (the surface is outside the
-                        // traced roughness band, or the reflection module is
-                        // absent): the classic alpha blend over the
-                        // framebuffer, with the material's opacity TIMES the
-                        // base-color map's texel alpha (the sequential core's
-                        // rule and mesh.frag's oColor.a twin). Tile ownership
-                        // keeps the per-pixel order equal to the submission
-                        // order, so co-transparent surfaces stack far-to-near
-                        // exactly as the sequential path blends them.
-                        const float texelAlpha = setup.hasBaseColorMap
-                            ? setup.baseColorMap->sampleAlpha(transparentUv.x, transparentUv.y)
-                            : 1.0f;
-                        const float effectiveOpacity = setup.opacity * texelAlpha;
-                        if (effectiveOpacity > 0.0039f)
+                        const float tracedFootprint = fieldTraced ? fieldCoverage : 0.0f;
+                        if (tracedFootprint < 1.0f)
                         {
-                            const glm::vec3 encoded = fastSrgbEncode(glm::max(shaded, glm::vec3(0.0f)));
-                            const float     oneMinus = 1.0f - effectiveOpacity;
-                            pixel[0] = toByte(encoded.x * effectiveOpacity + static_cast<float>(pixel[0]) / 255.0f * oneMinus);
-                            pixel[1] = toByte(encoded.y * effectiveOpacity + static_cast<float>(pixel[1]) / 255.0f * oneMinus);
-                            pixel[2] = toByte(encoded.z * effectiveOpacity + static_cast<float>(pixel[2]) / 255.0f * oneMinus);
+                            const float texelAlpha = setup.hasBaseColorMap
+                                ? setup.baseColorMap->sampleAlpha(transparentUv.x, transparentUv.y)
+                                : 1.0f;
+                            const float effectiveOpacity = setup.opacity * texelAlpha;
+                            if (effectiveOpacity > 0.0039f)
+                            {
+                                // The refused footprint shades the analytic
+                                // value only; the traced share belongs to the
+                                // traced footprint below.
+                                const glm::vec3 analytic = glm::max(shaded - fieldRadiance, glm::vec3(0.0f));
+                                const glm::vec3 encoded = fastSrgbEncode(analytic);
+                                const float     oneMinus = 1.0f - effectiveOpacity;
+                                pixel[0] = toByte(encoded.x * effectiveOpacity + static_cast<float>(pixel[0]) / 255.0f * oneMinus);
+                                pixel[1] = toByte(encoded.y * effectiveOpacity + static_cast<float>(pixel[1]) / 255.0f * oneMinus);
+                                pixel[2] = toByte(encoded.z * effectiveOpacity + static_cast<float>(pixel[2]) / 255.0f * oneMinus);
+                                pixel[3] = 255;
+                            }
+                        }
+                        if (tracedFootprint > 0.0f)
+                        {
+                            // Traced share: commit the full shaded value
+                            // (analytic + traced response) over the pixel at
+                            // the traced footprint's weight.
+                            const glm::vec3 encodedTraced = fastSrgbEncode(glm::max(shaded, glm::vec3(0.0f)));
+                            const float     keep = 1.0f - tracedFootprint;
+                            pixel[0] = toByte(encodedTraced.x * tracedFootprint + static_cast<float>(pixel[0]) / 255.0f * keep);
+                            pixel[1] = toByte(encodedTraced.y * tracedFootprint + static_cast<float>(pixel[1]) / 255.0f * keep);
+                            pixel[2] = toByte(encodedTraced.z * tracedFootprint + static_cast<float>(pixel[2]) / 255.0f * keep);
                             pixel[3] = 255;
                         }
                     }
@@ -6001,8 +6202,9 @@ bool HeadlessBackend::rasterizeFanRecordRuns(const RasterSetup &setup, const Til
     // sampling it per pixel is wasted work.
     const float alphaCutoffActive
         = (setup.alphaCutoff > 0.0f && !setup.transparent && setup.hasBaseColorMap) ? setup.alphaCutoff : 0.0f;
-    // The shaded pixel's reflection-field response flag (transmissive
-    // commits read it; see the transparent commit below).
+    // The leftover-column tail's reflection-field response flag (the
+    // per-sample shadeTrianglePixel call below writes it; the transmissive
+    // commit reads it).
     bool fieldTraced = false;
     // Two-tier amortization of the probe-grid ambient (see GiTileCache): only
     // draws whose shading normal IS the interpolated geometry normal can
@@ -6099,34 +6301,48 @@ bool HeadlessBackend::rasterizeFanRecordRuns(const RasterSetup &setup, const Til
     runContext.toneMapInside = !(setup.hasEmissive || setup.fogAsymptote > 0.0f
         || (preparedReflectionField_.valid && !setup.unlit));
 
-    // The commit both paths share: transparent draws blend over the
-    // framebuffer, opaque draws write depth and the packed color. The depth
-    // value is the caller's interpolated sample depth.
-    const auto commitSample = [&](const glm::vec3 &shaded, float sampleDepth, std::size_t index, bool sampleFieldTraced)
+    // The commit both paths share: transparent draws run the coverage-weighted
+    // transmissive composite (the mesh.frag outputAlpha twin; the tile path's
+    // twin comment carries the full rationale), opaque draws write depth and
+    // the packed color. The depth value is the caller's interpolated sample
+    // depth. `shadedAnalytic` carries the lane's value WITHOUT the traced
+    // response (the refused footprint's classic blend; identical to
+    // `shadedTraced` when the footprint refused), `shadedTraced` the value
+    // WITH it, and fieldCoverage the traced footprint fraction the composite
+    // splits at. Run records never carry a base-color map
+    // (recordRunsEligible keeps textured transparent draws on the per-sample
+    // cores), so the refused footprint's blend factor is the material's
+    // opacity alone; the skip below the 1/255 alpha threshold mirrors the
+    // per-sample cores so the same draw's tail columns and its run lanes
+    // agree.
+    const auto commitSample = [&](const glm::vec3 &shadedAnalytic, const glm::vec3 &shadedTraced, float sampleDepth,
+        std::size_t index, float fieldCoverage)
     {
         if (setup.transparent)
         {
             std::uint8_t *pixel = colorBuffer + index * 4;
-            // Transmissive commit, unified with the classic blend (the tile
-            // path's twin comment carries the full rationale): the shaded
-            // value - analytic, plus the reflection field's traced response
-            // when the footprint resolved one - composites at the material's
-            // opacity, so the opaque pass's background (a pool floor and its
-            // caustic net) stays visible through the interface instead of
-            // hiding behind the traced response rendered as an opaque sheet.
-            // Run records never carry a base-color map (recordRunsEligible
-            // keeps textured transparent draws on the per-sample cores), so
-            // the blend factor is the material's opacity alone; the skip
-            // below the 1/255 alpha threshold mirrors the per-sample cores so
-            // the same draw's tail columns and its run lanes agree.
-            static_cast<void>(sampleFieldTraced);
-            if (setup.opacity > 0.0039f)
+            // The traced footprint carries the interface's reflected AND
+            // refracted share, so it commits opaquely there (blending the raw
+            // background in as well would show the scene behind twice); the
+            // refused footprint keeps the classic blend of the analytic value
+            // at the material's opacity.
+            const float tracedFootprint = fieldCoverage;
+            if (tracedFootprint < 1.0f && setup.opacity > 0.0039f)
             {
-                const glm::vec3 encoded = fastSrgbEncode(glm::max(shaded, glm::vec3(0.0f)));
+                const glm::vec3 encoded = fastSrgbEncode(glm::max(shadedAnalytic, glm::vec3(0.0f)));
                 const float     oneMinus = 1.0f - setup.opacity;
                 pixel[0] = toByte(encoded.x * setup.opacity + static_cast<float>(pixel[0]) / 255.0f * oneMinus);
                 pixel[1] = toByte(encoded.y * setup.opacity + static_cast<float>(pixel[1]) / 255.0f * oneMinus);
                 pixel[2] = toByte(encoded.z * setup.opacity + static_cast<float>(pixel[2]) / 255.0f * oneMinus);
+                pixel[3] = 255;
+            }
+            if (tracedFootprint > 0.0f)
+            {
+                const glm::vec3 encodedTraced = fastSrgbEncode(glm::max(shadedTraced, glm::vec3(0.0f)));
+                const float     keep = 1.0f - tracedFootprint;
+                pixel[0] = toByte(encodedTraced.x * tracedFootprint + static_cast<float>(pixel[0]) / 255.0f * keep);
+                pixel[1] = toByte(encodedTraced.y * tracedFootprint + static_cast<float>(pixel[1]) / 255.0f * keep);
+                pixel[2] = toByte(encodedTraced.z * tracedFootprint + static_cast<float>(pixel[2]) / 255.0f * keep);
                 pixel[3] = 255;
             }
         }
@@ -6136,7 +6352,7 @@ bool HeadlessBackend::rasterizeFanRecordRuns(const RasterSetup &setup, const Til
             {
                 depthBuffer[index] = sampleDepth;
             }
-            *reinterpret_cast<std::uint32_t *>(colorBuffer + index * 4) = encodeColorRgba(shaded);
+            *reinterpret_cast<std::uint32_t *>(colorBuffer + index * 4) = encodeColorRgba(shadedTraced);
         }
         wrote = true;
     };
@@ -6146,15 +6362,19 @@ bool HeadlessBackend::rasterizeFanRecordRuns(const RasterSetup &setup, const Til
     // kernel's exported analytic environment specular for this lane: when the
     // traced reflection field answers, its response REPLACES the term (the
     // field already carries the surface's specular-environment share), so the
-    // epilogue subtracts it before adding the traced radiance - the per-sample
-    // path's envSpecularScale handoff, in subtract form.
+    // traced variant swaps it for the field radiance - the per-sample path's
+    // envSpecularScale handoff, in subtract form. Both variants (with and
+    // without the traced response) walk the same emissive/fog/transform
+    // stages, because the transmissive commit splits the pixel between them
+    // at the traced footprint's coverage and the tone map is nonlinear.
     const auto commitRunLane = [&](const glm::vec3 &shaded, float sampleDepth, std::size_t index,
         const float laneWeightA_, const float laneWeightB_, const float runRoughness, const glm::vec2 &laneUv,
         const glm::vec2 &laneUvDerivativeX, const glm::vec2 &laneUvDerivativeY,
         const glm::vec3 &envSpecular = glm::vec3(0.0f))
     {
-        glm::vec3 shadedOut = shaded;
-        bool      sampleFieldTraced = false;
+        glm::vec3 shadedAnalytic = shaded;
+        glm::vec3 shadedTraced = shaded;
+        float fieldCoverage = 0.0f;
         if (preparedReflectionField_.valid && !setup.unlit)
         {
             // The reflection field's add is the whole composite (see the
@@ -6172,24 +6392,30 @@ bool HeadlessBackend::rasterizeFanRecordRuns(const RasterSetup &setup, const Til
             const float roughnessClamped = std::clamp(runRoughness, minimumRoughness, 1.0f);
             bool traced = false;
             const glm::vec3 fieldRadiance
-                = sampleReflectionField(preparedReflectionField_, pixelPosition, roughnessClamped, &traced);
+                = sampleReflectionField(preparedReflectionField_, pixelPosition, roughnessClamped, &traced, &fieldCoverage);
             if (traced)
             {
-                shadedOut += fieldRadiance - envSpecular;
+                shadedTraced += fieldRadiance - envSpecular;
             }
-            sampleFieldTraced = traced;
+            else
+            {
+                fieldCoverage = 0.0f;
+            }
         }
         if (setup.hasEmissive)
         {
+            glm::vec3 emissive(0.0f);
             if (hasEmissiveMap)
             {
-                shadedOut += setup.emissiveColor
+                emissive = setup.emissiveColor
                     * setup.emissiveMap->sampleTrilinear(laneUv.x, laneUv.y, laneUvDerivativeX, laneUvDerivativeY);
             }
             else
             {
-                shadedOut += setup.emissiveColor;
+                emissive = setup.emissiveColor;
             }
+            shadedAnalytic += emissive;
+            shadedTraced += emissive;
         }
         // Distance fog (MeshMaterial's fog triple; shadeTrianglePixel's
         // twin block): per-lane, in linear space, after every add. The
@@ -6208,15 +6434,17 @@ bool HeadlessBackend::rasterizeFanRecordRuns(const RasterSetup &setup, const Til
                 + correctedC * cornerC.worldPosition;
             const float fogWeight = setup.fogAsymptote
                 * (1.0f - std::exp(-glm::length(lanePosition - cameraPosition_) / setup.fogScaleMeters));
-            shadedOut = glm::mix(shadedOut, setup.fogColor, fogWeight);
+            shadedAnalytic = glm::mix(shadedAnalytic, setup.fogColor, fogWeight);
+            shadedTraced = glm::mix(shadedTraced, setup.fogColor, fogWeight);
         }
         // The run kernel already applied the output transform (exposure +
         // tone map) unless it deferred it behind the linear-space adds above.
         if (!runContext.toneMapInside)
         {
-            shadedOut = toneMapColor(shadedOut, environment_.exposure, environment_.toneMapping);
+            shadedAnalytic = toneMapColor(shadedAnalytic, environment_.exposure, environment_.toneMapping);
+            shadedTraced = toneMapColor(shadedTraced, environment_.exposure, environment_.toneMapping);
         }
-        commitSample(shadedOut, sampleDepth, index, sampleFieldTraced);
+        commitSample(shadedAnalytic, shadedTraced, sampleDepth, index, fieldCoverage);
     };
 
     // Scratch for the 4-wide runs below, hoisted out of the scan loops: the
@@ -6787,9 +7015,13 @@ bool HeadlessBackend::rasterizeFanRecordRuns(const RasterSetup &setup, const Til
                         // The scalar path consults the sky map only where the
                         // lane's shading normal points up (normal.y > 0): the
                         // wide call computes every lane, and the mask keeps
-                        // the downward lanes at full visibility.
-                        const __m512 vis = wideshading::sunShadowVisibilityWide(skyShadowMap_, posX, posY, posZ,
-                            visibilityNormalX, visibilityNormalY, visibilityNormalZ, shadowFilterRadiusTexels_);
+                        // the downward lanes at full visibility. The filter is
+                        // the sky map's own six-tap hexagon twin - not the sun
+                        // filter that previously stood in here - so the
+                        // ambient's contact band keeps the same width on every
+                        // CPU vector width.
+                        const __m512 vis = wideshading::skyShadowVisibilityFilteredWide(skyShadowMap_, posX, posY,
+                            posZ, visibilityNormalX, visibilityNormalY, visibilityNormalZ, shadowFilterRadiusTexels_);
                         alignas(64) float visLane[16];
                         _mm512_store_ps(visLane, vis);
                         const __mmask16 upward = _mm512_cmp_ps_mask(visibilityNormalY, _mm512_setzero_ps(), _CMP_GT_OQ);
@@ -7315,9 +7547,10 @@ bool HeadlessBackend::rasterizeFanRecordRuns(const RasterSetup &setup, const Til
                     }
                 }
                 float fieldCoverage = 0.0f;
+                glm::vec3 fieldRadiance(0.0f);
                 const glm::vec3 shaded
                     = shadeTrianglePixel(setup, record, weightA, weightB, inverseWA, inverseWB, inverseWC,
-                        &fieldTraced, &fieldCoverage, giSample, positionHint, geometryHint);
+                        &fieldTraced, &fieldCoverage, giSample, positionHint, geometryHint, &fieldRadiance);
 
                 if (setup.transparent)
                 {
@@ -7334,43 +7567,53 @@ bool HeadlessBackend::rasterizeFanRecordRuns(const RasterSetup &setup, const Til
                     const glm::vec2 transparentUv = transparentA * record.corners[0].uv
                         + transparentB * record.corners[1].uv + transparentC * record.corners[2].uv;
                     std::uint8_t *pixel = colorBuffer + pixelIndex * 4;
-                    // Transmissive commit, unified with the classic blend: the
-                    // shaded value (analytic, plus the reflection field's
-                    // traced response when the footprint resolved one) blends
-                    // over the framebuffer at the material's opacity, exactly
-                    // like the untraced path below. Replacing the background
-                    // outright with the traced response used to hide
-                    // everything the opaque pass had already drawn under the
-                    // interface - a pool's floor and its caustic net - behind
-                    // an opaque-looking sheet; at opacity o the composite is
-                    // o*(analytic + traced share) + (1-o)*background, which
-                    // keeps the transmitted floor visible while the traced
-                    // share adds the interface's reflected and refracted
-                    // light. Depth writes stay off: co-transmissive surfaces
-                    // stack through the field's chains, not through
-                    // occlusion.
-                    if (true)
+                    // Transmissive commit, the mesh.frag outputAlpha twin
+                    // weighted by the traced footprint's coverage (the
+                    // sampler's documented composite): the traced footprint
+                    // carries the interface's reflected AND refracted share,
+                    // so it commits opaquely there (blending the raw
+                    // background in as well would show the scene behind
+                    // twice), while the refused footprint keeps the classic
+                    // encoded-space alpha blend at the material's opacity
+                    // (the sequential core's rule and mesh.frag's oColor.a
+                    // twin, with the base-color map's texel alpha). Tile
+                    // ownership keeps the per-pixel order equal to the
+                    // submission order, so co-transparent surfaces stack
+                    // far-to-near exactly as the sequential path blends them.
+                    // Depth writes stay off: co-transmissive surfaces stack
+                    // through the field's chains, not through occlusion.
                     {
-                        // No traced response here (the surface is outside the
-                        // traced roughness band, or the reflection module is
-                        // absent): the classic alpha blend over the
-                        // framebuffer, with the material's opacity TIMES the
-                        // base-color map's texel alpha (the sequential core's
-                        // rule and mesh.frag's oColor.a twin). Tile ownership
-                        // keeps the per-pixel order equal to the submission
-                        // order, so co-transparent surfaces stack far-to-near
-                        // exactly as the sequential path blends them.
-                        const float texelAlpha = setup.hasBaseColorMap
-                            ? setup.baseColorMap->sampleAlpha(transparentUv.x, transparentUv.y)
-                            : 1.0f;
-                        const float effectiveOpacity = setup.opacity * texelAlpha;
-                        if (effectiveOpacity > 0.0039f)
+                        const float tracedFootprint = fieldTraced ? fieldCoverage : 0.0f;
+                        if (tracedFootprint < 1.0f)
                         {
-                            const glm::vec3 encoded = fastSrgbEncode(glm::max(shaded, glm::vec3(0.0f)));
-                            const float     oneMinus = 1.0f - effectiveOpacity;
-                            pixel[0] = toByte(encoded.x * effectiveOpacity + static_cast<float>(pixel[0]) / 255.0f * oneMinus);
-                            pixel[1] = toByte(encoded.y * effectiveOpacity + static_cast<float>(pixel[1]) / 255.0f * oneMinus);
-                            pixel[2] = toByte(encoded.z * effectiveOpacity + static_cast<float>(pixel[2]) / 255.0f * oneMinus);
+                            const float texelAlpha = setup.hasBaseColorMap
+                                ? setup.baseColorMap->sampleAlpha(transparentUv.x, transparentUv.y)
+                                : 1.0f;
+                            const float effectiveOpacity = setup.opacity * texelAlpha;
+                            if (effectiveOpacity > 0.0039f)
+                            {
+                                // The refused footprint shades the analytic
+                                // value only; the traced share belongs to the
+                                // traced footprint below.
+                                const glm::vec3 analytic = glm::max(shaded - fieldRadiance, glm::vec3(0.0f));
+                                const glm::vec3 encoded = fastSrgbEncode(analytic);
+                                const float     oneMinus = 1.0f - effectiveOpacity;
+                                pixel[0] = toByte(encoded.x * effectiveOpacity + static_cast<float>(pixel[0]) / 255.0f * oneMinus);
+                                pixel[1] = toByte(encoded.y * effectiveOpacity + static_cast<float>(pixel[1]) / 255.0f * oneMinus);
+                                pixel[2] = toByte(encoded.z * effectiveOpacity + static_cast<float>(pixel[2]) / 255.0f * oneMinus);
+                                pixel[3] = 255;
+                            }
+                        }
+                        if (tracedFootprint > 0.0f)
+                        {
+                            // Traced share: commit the full shaded value
+                            // (analytic + traced response) over the pixel at
+                            // the traced footprint's weight.
+                            const glm::vec3 encodedTraced = fastSrgbEncode(glm::max(shaded, glm::vec3(0.0f)));
+                            const float     keep = 1.0f - tracedFootprint;
+                            pixel[0] = toByte(encodedTraced.x * tracedFootprint + static_cast<float>(pixel[0]) / 255.0f * keep);
+                            pixel[1] = toByte(encodedTraced.y * tracedFootprint + static_cast<float>(pixel[1]) / 255.0f * keep);
+                            pixel[2] = toByte(encodedTraced.z * tracedFootprint + static_cast<float>(pixel[2]) / 255.0f * keep);
                             pixel[3] = 255;
                         }
                     }
@@ -7545,6 +7788,11 @@ void HeadlessBackend::rasterizeTileRecords(
         // The thread-local keeps its capacity across tiles and frames, so a
         // steady-state tile costs one allocation-free clear.
         static thread_local GiTileCache tileCache;
+        // The thread-local cache instance shares the backend's configured
+        // gates (renderer.headless_gi_plane_tolerance / _normal_tolerance);
+        // two float writes per owned tile keep them current per thread.
+        tileCache.planeTolerance   = giTilePlaneTolerance_;
+        tileCache.normalTolerance  = giTileNormalTolerance_;
         if (preparedProbeGrid_.valid)
         {
             tileCache.resetForTile(tileWidth_, tileHeight_);

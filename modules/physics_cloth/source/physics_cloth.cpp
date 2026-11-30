@@ -651,6 +651,15 @@ private:
         cloth.preStepVelocities.resize(cloth.velocities.size());
         std::copy(cloth.positions.begin(), cloth.positions.end(), cloth.preStepPositions.begin());
         std::copy(cloth.velocities.begin(), cloth.velocities.end(), cloth.preStepVelocities.begin());
+        // Tearing mutates constraint flags mid-step, so the rollback path
+        // snapshots them too: a step that officially never happened must not
+        // leave tears behind (the broken count is a published statistic).
+        cloth.preStepBroken.assign(cloth.constraints.size(), 0u);
+        cloth.preStepBrokenCount = cloth.brokenConstraintCount;
+        for (std::size_t constraint = 0; constraint < cloth.constraints.size(); ++constraint)
+        {
+            cloth.preStepBroken[constraint] = cloth.constraints[constraint].broken ? 1u : 0u;
+        }
         for (std::uint32_t substep = 0; substep < substeps; ++substep)
         {
             // XPBD accumulators reset at substep start (one solve per substep
@@ -672,8 +681,6 @@ private:
             resolveCollisions(cloth);
             finalizeSubstepVelocities(cloth, substepDelta, frictionRetention);
         }
-        cloth.lastContactCount = static_cast<std::uint32_t>(
-            std::count(cloth.contactFlags.begin(), cloth.contactFlags.end(), std::uint8_t{1}));
         bool finite = true;
         for (const double value : cloth.positions)
         {
@@ -695,9 +702,19 @@ private:
         {
             std::copy(cloth.preStepPositions.begin(), cloth.preStepPositions.end(), cloth.positions.begin());
             std::copy(cloth.preStepVelocities.begin(), cloth.preStepVelocities.end(), cloth.velocities.begin());
+            for (std::size_t constraint = 0; constraint < cloth.constraints.size(); ++constraint)
+            {
+                cloth.constraints[constraint].broken = cloth.preStepBroken[constraint] != 0u;
+            }
+            cloth.brokenConstraintCount = cloth.preStepBrokenCount;
             cloth.sleepTimer = 0.0;
             return false;
         }
+        // The per-step contact readout publishes only executed steps: the
+        // contact scratch of a rolled-back step belongs to a step that
+        // officially never happened, so the previous step's count stays.
+        cloth.lastContactCount = static_cast<std::uint32_t>(
+            std::count(cloth.contactFlags.begin(), cloth.contactFlags.end(), std::uint8_t{1}));
         cloth.stepsSimulated += 1;
         cloth.substepsExecuted += substeps;
         const auto stepEnd         = std::chrono::steady_clock::now();
@@ -755,7 +772,7 @@ private:
         setError(error, ClothError::None);
         if (rigid_ == nullptr)
         {
-            setError(error, ClothError::InvalidHandle);
+            setError(error, ClothError::SimulationFailure);
             return invalidCloth;
         }
         if (description == nullptr || description->columns < 2 || description->rows < 2)
@@ -847,16 +864,17 @@ private:
                     static_cast<double>(column) * description->spacing,
                     0.0,
                     static_cast<double>(row) * description->spacing};
-                const math::Vec3 world = description->transform.position + math::multiplyMatrixVector(rotation, local);
-                cloth.positions[index] = world.x;
-                cloth.positions[index + 1]         = world.y;
-                cloth.positions[index + 2]         = world.z;
-                cloth.previousPositions[index]     = world.x;
-                cloth.previousPositions[index + 1] = world.y;
-                cloth.previousPositions[index + 2] = world.z;
-                cloth.pinPositions[index]          = world.x;
-                cloth.pinPositions[index + 1]      = world.y;
-                cloth.pinPositions[index + 2]      = world.z;
+                const math::Vec3 worldPosition
+                    = description->transform.position + math::multiplyMatrixVector(rotation, local);
+                cloth.positions[index] = worldPosition.x;
+                cloth.positions[index + 1]         = worldPosition.y;
+                cloth.positions[index + 2]         = worldPosition.z;
+                cloth.previousPositions[index]     = worldPosition.x;
+                cloth.previousPositions[index + 1] = worldPosition.y;
+                cloth.previousPositions[index + 2] = worldPosition.z;
+                cloth.pinPositions[index]          = worldPosition.x;
+                cloth.pinPositions[index + 1]      = worldPosition.y;
+                cloth.pinPositions[index + 2]      = worldPosition.z;
             }
         }
 
@@ -1220,8 +1238,17 @@ private:
             return false;
         }
         collisionResults_.resize(collisionQueries_.size());
-        rigid_->collideSpheres(rigid_->self, cloth->world, collisionQueries_.data(),
+        const std::uint32_t processed = rigid_->collideSpheres(rigid_->self, cloth->world, collisionQueries_.data(),
             static_cast<std::uint32_t>(collisionQueries_.size()), collisionResults_.data());
+        if (processed < collisionQueries_.size())
+        {
+            // The provider wrote nothing (the rigid world is gone) and
+            // resize() keeps the previous call's contents - the same hazard
+            // the shared batched helper neutralizes. Reading stale hits here
+            // would wake a resting cloth off garbage, so a short count means
+            // no wake: nothing can overlap a world that no longer exists.
+            return false;
+        }
         for (const engine::physics_rigid::SphereOverlapResult &result : collisionResults_)
         {
             if (result.hit && result.depth > 0.0)

@@ -152,10 +152,12 @@ constexpr std::uint32_t vkFormatBc7Unorm       = 145u;
 constexpr std::uint32_t vkFormatBc7Srgb        = 146u;
 constexpr std::uint32_t vkFormatR8Unorm        = 9u;
 constexpr std::uint32_t vkFormatR8G8Unorm      = 16u;
+constexpr std::uint32_t vkFormatR8G8B8Unorm    = 23u;
 constexpr std::uint32_t vkFormatR8G8B8A8Unorm  = 37u;
 constexpr std::uint32_t vkFormatR8G8B8A8Srgb   = 43u;
 constexpr std::uint32_t vkFormatR8Srgb         = 11u;
-constexpr std::uint32_t vkFormatR8G8Srgb       = 23u;
+constexpr std::uint32_t vkFormatR8G8Srgb       = 22u;
+constexpr std::uint32_t vkFormatR8G8B8Srgb     = 29u;
 constexpr std::uint32_t vkFormatBc6HUfloat      = 143u;
 constexpr std::uint32_t vkFormatBc6HSfloat      = 144u;
 constexpr std::uint32_t vkFormatBc2Unorm       = 109u;
@@ -246,6 +248,29 @@ ktx_transcode_fmt_e chooseTranscodeTarget(const BlockTextureFormatSupport &suppo
     return KTX_TTF_RGBA32;
 }
 
+// True when the backend consumes the given block format natively (the
+// createBlockTexture path); the loader consults this before handing a raw
+// block payload to the backend, so an unsupported format takes the software
+// RGBA path the loader's contract promises instead of failing creation.
+bool backendSupportsBlockFormat(const BlockTextureFormatSupport &support, BlockTextureFormat format) noexcept
+{
+    switch (format)
+    {
+    case BlockTextureFormat::Bc1Rgb:
+        return support.bc1;
+    case BlockTextureFormat::Bc3Rgba:
+        return support.bc3;
+    case BlockTextureFormat::Bc4R:
+        return support.bc4;
+    case BlockTextureFormat::Bc5Rg:
+        return support.bc5;
+    case BlockTextureFormat::Bc7Rgba:
+    default:
+        break;
+    }
+    return support.bc7;
+}
+
 // True when the KTX1 file's glInternalFormat is one this loader consumes
 // (checked via libktx's ktxTexture1 -> vkFormat translation happening
 // inside ktxTexture_CreateFromNamedFile; a KTX1 that cannot be mapped is
@@ -256,10 +281,21 @@ bool acceptedTextureShape(const ktxTexture *texture)
         && texture->baseDepth <= 1;
 }
 
+// True when reading byteCount bytes at offset from the loaded image buffer
+// stays inside the buffer libktx allocated for the texture (exactly
+// texture.dataSize bytes, filled by the file read). The level index's
+// per-level byte lengths are file-declared values that libktx does not
+// cross-check against the texture's geometry for raw (non-supercompressed)
+// payloads, so every read this loader performs bounds itself here.
+bool withinImageBuffer(ktx_size_t offset, ktx_size_t byteCount, ktx_size_t dataSize)
+{
+    return offset <= dataSize && dataSize - offset >= byteCount;
+}
+
 // Copies every level's block payload out of a (transcoded or raw) texture
 // into the destination buffer with per-level sizes. Returns false on
-// sizes the loader refuses (a level larger than the base level, or a total
-// that overflows the size_t address space).
+// sizes the loader refuses (a level whose bytes fall outside the loaded
+// image buffer, or a total that overflows the size_t address space).
 bool gatherBlockLevels(ktxTexture2 &texture, BlockTextureFormat format, std::vector<std::uint8_t> &outBlocks,
     std::vector<std::uint64_t> &outLevelBytes)
 {
@@ -279,6 +315,10 @@ bool gatherBlockLevels(ktxTexture2 &texture, BlockTextureFormat format, std::vec
         const std::size_t   levelSize
             = static_cast<std::size_t>(blockCount(levelWidth)) * blockCount(levelHeight) * blockBytes(format);
         if (levelSize == 0 || totalBytes + levelSize < totalBytes)
+        {
+            return false;
+        }
+        if (!withinImageBuffer(offset, levelSize, texture.dataSize))
         {
             return false;
         }
@@ -303,8 +343,8 @@ bool gatherBlockLevels(ktxTexture2 &texture, BlockTextureFormat format, std::vec
 
 // RGBA path for an uncompressed (or RGBA32-transcoded) texture: copies the
 // level-0 plane as canonical RGBA8. Returns false when the texture's data
-// does not describe a single RGBA8 plane (unexpected after the checks
-// above).
+// does not describe a single RGBA8 plane inside the loaded image buffer
+// (unexpected after the checks above).
 bool gatherRgbaLevel0(ktxTexture2 &texture, std::vector<std::uint8_t> &outRgba)
 {
     ktx_size_t offset = 0;
@@ -312,9 +352,45 @@ bool gatherRgbaLevel0(ktxTexture2 &texture, std::vector<std::uint8_t> &outRgba)
     {
         return false;
     }
-    const std::size_t pixels = static_cast<std::size_t>(texture.baseWidth) * texture.baseHeight;
-    outRgba.resize(pixels * 4);
-    std::memcpy(outRgba.data(), ktxTexture_GetData(reinterpret_cast<ktxTexture *>(&texture)) + offset, pixels * 4);
+    const std::size_t planeBytes = static_cast<std::size_t>(texture.baseWidth) * texture.baseHeight * 4;
+    if (!withinImageBuffer(offset, planeBytes, texture.dataSize))
+    {
+        return false;
+    }
+    outRgba.resize(planeBytes);
+    std::memcpy(outRgba.data(), ktxTexture_GetData(reinterpret_cast<ktxTexture *>(&texture)) + offset, planeBytes);
+    return true;
+}
+
+// RGBA path for an uncompressed single/two/three-channel plane: expands the
+// file's tightly packed R8/RG8/RGB8 level-0 bytes into canonical RGBA8 with
+// prepareTextureData's channel semantics (R8 grayscale, RG8 -> (r, g, 0),
+// RGB8 -> (r, g, b); alpha 255). bytesPerTexel is 1, 2 or 3.
+bool gatherExpandedRgbaLevel0(
+    ktxTexture2 &texture, std::uint32_t bytesPerTexel, std::vector<std::uint8_t> &outRgba)
+{
+    ktx_size_t offset = 0;
+    if (ktxTexture_GetImageOffset(reinterpret_cast<ktxTexture *>(&texture), 0, 0, 0, &offset) != KTX_SUCCESS)
+    {
+        return false;
+    }
+    const std::size_t texelCount = static_cast<std::size_t>(texture.baseWidth) * texture.baseHeight;
+    const std::size_t planeBytes = texelCount * bytesPerTexel;
+    if (!withinImageBuffer(offset, planeBytes, texture.dataSize))
+    {
+        return false;
+    }
+    outRgba.resize(texelCount * 4);
+    const std::uint8_t *plane = ktxTexture_GetData(reinterpret_cast<ktxTexture *>(&texture)) + offset;
+    for (std::size_t texel = 0; texel < texelCount; ++texel)
+    {
+        std::uint8_t *rgba = outRgba.data() + texel * 4;
+        const std::uint8_t *source = plane + texel * bytesPerTexel;
+        rgba[0] = source[0];
+        rgba[1] = bytesPerTexel >= 2 ? source[1] : source[0];
+        rgba[2] = bytesPerTexel >= 3 ? source[2] : (bytesPerTexel == 1 ? source[0] : 0);
+        rgba[3] = 255;
+    }
     return true;
 }
 
@@ -443,6 +519,17 @@ bool loadKtxTexture(const char *filePath, const BlockTextureFormatSupport &suppo
         reportError(error, RenderError::InvalidTexture);
         return false;
     }
+    // The level walk shifts the base extent by the level index (both here
+    // and in the backends' block-texture paths); a chain beyond the texel
+    // cap's representable maximum would shift out of range, and no
+    // conforming file carries one.
+    if (texture2->numLevels > maximumKtxMipLevels)
+    {
+        failureReason = "the texture's mip level count exceeds what its "
+                        + std::to_string(maximumKtxTextureSize) + "-texel dimension cap can represent";
+        reportError(error, RenderError::InvalidTexture);
+        return false;
+    }
 
     try
     {
@@ -505,13 +592,15 @@ bool loadKtxTexture(const char *filePath, const BlockTextureFormatSupport &suppo
         }
         else
         {
-            // Raw payload: consume block formats natively (the Vulkan
-            // backend uploads them as-is), and everything else through the
-            // RGBA path when the plane is RGBA8.
+            // Raw payload: consume block formats natively when the backend
+            // samples them (the Vulkan path uploads the bytes as-is), and
+            // software-decode to RGBA otherwise (the documented fallback for
+            // machines without the format); everything non-block runs through
+            // the RGBA path when the plane is RGBA8.
             const std::uint32_t vkFormat = texture2->vkFormat;
             BlockTextureFormat blockFormat = BlockTextureFormat::Bc7Rgba;
             const char *const  blockReason = blockFormatForVkFormat(vkFormat, blockFormat);
-            if (blockReason == nullptr)
+            if (blockReason == nullptr && backendSupportsBlockFormat(support, blockFormat))
             {
                 out.storage   = KtxLoadedTexture::Storage::Blocks;
                 out.format    = blockFormat;
@@ -525,11 +614,68 @@ bool loadKtxTexture(const char *filePath, const BlockTextureFormatSupport &suppo
                     return false;
                 }
             }
+            else if (blockReason == nullptr)
+            {
+                // A block-compressed payload the backend cannot sample: the
+                // loader's contract promises RGBA storage via a software decode
+                // of the base level (the mip chain regenerates through the
+                // backend's own filter, exactly like the Basis-RGBA path).
+                if (!gatherBlockLevels(*texture2, blockFormat, out.blocks, out.levelBytes))
+                {
+                    failureReason = "the raw block levels could not be gathered";
+                    reportError(error, RenderError::InvalidTexture);
+                    return false;
+                }
+                decodeBlockLevelToRgba(out.blocks.data(), blockFormat, texture2->baseWidth, texture2->baseHeight, out.rgba);
+                out.storage     = KtxLoadedTexture::Storage::Rgba;
+                out.description = TextureDescription{
+                    .width   = texture2->baseWidth,
+                    .height  = texture2->baseHeight,
+                    .pixels  = out.rgba.data(),
+                    .filter  = filter,
+                    .address = address,
+                };
+                out.mean = rgbaMean(out.rgba);
+                out.blocks.clear();
+                out.levelBytes.clear();
+                reportError(error, RenderError::None);
+                return true;
+            }
             else if (vkFormat == vkFormatR8G8B8A8Unorm || vkFormat == vkFormatR8G8B8A8Srgb)
             {
                 if (!gatherRgbaLevel0(*texture2, out.rgba))
                 {
                     failureReason = "the uncompressed RGBA plane could not be read";
+                    reportError(error, RenderError::InvalidTexture);
+                    return false;
+                }
+                out.storage     = KtxLoadedTexture::Storage::Rgba;
+                out.description = TextureDescription{
+                    .width   = texture2->baseWidth,
+                    .height  = texture2->baseHeight,
+                    .pixels  = out.rgba.data(),
+                    .filter  = filter,
+                    .address = address,
+                };
+                out.mean = rgbaMean(out.rgba);
+                reportError(error, RenderError::None);
+                return true;
+            }
+            else if (vkFormat == vkFormatR8Unorm || vkFormat == vkFormatR8Srgb || vkFormat == vkFormatR8G8Unorm
+                || vkFormat == vkFormatR8G8Srgb || vkFormat == vkFormatR8G8B8Unorm || vkFormat == vkFormatR8G8B8Srgb)
+            {
+                // Uncompressed single/two/three-channel planes expand into
+                // canonical RGBA8 (the header contract's "uncompressed files
+                // pass through"; prepareTextureData consumes every expansion
+                // the RGBA path supports, so a mask/roughness KTX loads like
+                // its PNG equivalent).
+                const std::uint32_t bytesPerTexel
+                    = (vkFormat == vkFormatR8Unorm || vkFormat == vkFormatR8Srgb) ? 1u
+                        : (vkFormat == vkFormatR8G8Unorm || vkFormat == vkFormatR8G8Srgb) ? 2u
+                                                                                         : 3u;
+                if (!gatherExpandedRgbaLevel0(*texture2, bytesPerTexel, out.rgba))
+                {
+                    failureReason = "the uncompressed single-channel plane could not be read";
                     reportError(error, RenderError::InvalidTexture);
                     return false;
                 }
@@ -552,6 +698,19 @@ bool loadKtxTexture(const char *filePath, const BlockTextureFormatSupport &suppo
                 return false;
             }
         }
+
+        // Block path: level-0 mean through a software decode of the base
+        // level. The decode allocates the level-0 RGBA expansion (up to the
+        // texel limit squared times four), so it runs inside the bad_alloc
+        // guard above: the loader's contract reports rejections through
+        // outError, and a bad_alloc crossing the capability boundary would
+        // terminate the consumer's frame loop.
+        if (out.storage == KtxLoadedTexture::Storage::Blocks)
+        {
+            std::vector<std::uint8_t> level0;
+            decodeBlockLevelToRgba(out.blocks.data(), out.format, out.width, out.height, level0);
+            out.mean = rgbaMean(level0);
+        }
     }
     catch (const std::bad_alloc &)
     {
@@ -559,13 +718,6 @@ bool loadKtxTexture(const char *filePath, const BlockTextureFormatSupport &suppo
         return false;
     }
 
-    // Block path: level-0 mean through a software decode of the base level.
-    if (out.storage == KtxLoadedTexture::Storage::Blocks)
-    {
-        std::vector<std::uint8_t> level0;
-        decodeBlockLevelToRgba(out.blocks.data(), out.format, out.width, out.height, level0);
-        out.mean = rgbaMean(level0);
-    }
     reportError(error, RenderError::None);
     return true;
 }

@@ -39,8 +39,10 @@ namespace engine
 namespace renderer
 {
 
-// Frames in flight used when the caller passes 0.
-inline constexpr std::uint32_t defaultMaxFramesInFlight = 2;
+// Frames in flight used when the caller passes 0; mirrors the documented
+// [renderer] max_frames_in_flight default so a default-constructed backend
+// and a default-configured renderer agree.
+inline constexpr std::uint32_t defaultMaxFramesInFlight = 3;
 
 // One Vulkan renderer == one window surface. create() is the factory used by
 // renderer.cpp; it runs the full device/swapchain/pipeline bring-up and returns
@@ -56,6 +58,8 @@ public:
         bool gpuTimestampsEnabled, std::uint32_t instanceStreamMegabytes, bool textureMipmapsEnabled,
         float anisotropyLevel, std::uint32_t msaaSamples, bool srgbOutput,
         std::uint32_t maximumTextures, std::uint32_t maximumMaterialSets, std::size_t pipelineCacheMaxBytes,
+        std::uint32_t stagingBlockMegabytes, std::uint32_t stagingPoolMegabytes, std::uint32_t swapchainExtraImages,
+        std::uint32_t materialExtensionBlocks, std::uint32_t acquireTimeoutMilliseconds,
         window::VulkanSurfaceCapability *vulkanSurface, RenderError *error,
         SwapchainPresentMode presentMode = SwapchainPresentMode::Auto);
 
@@ -230,12 +234,20 @@ private:
         VmaAllocation indexAllocation  = nullptr;
         void         *indexMapping     = nullptr;
         VkDeviceSize  indexCapacity    = 0; // bytes
-        // Buffers a mid-frame growth step replaced (drawOverlay can run
-        // several times per frame; a later call's data can outgrow the
-        // capacity an earlier call's recorded commands already bind).
-        // Destroyed at the slot's next beginFrame, after the fence wait
-        // proves those commands complete - the dynamic-mesh staging path's
-        // retired list is the same pattern.
+        // Bump-allocate cursors: drawOverlay can run several times per frame,
+        // and each call's vertex/index data appends after the previous
+        // calls' ranges instead of overwriting them at offset 0 - an earlier
+        // call's recorded draws bind the buffer at its own base offset and
+        // keep reading its own data at submit. Reset at the slot's
+        // beginFrame, after the fence wait proves those draws complete (the
+        // instance ring's per-frame cursor is the same lifecycle).
+        VkDeviceSize  vertexCursor     = 0; // bytes consumed this frame slot
+        VkDeviceSize  indexCursor      = 0; // bytes consumed this frame slot
+        // Buffers a mid-frame growth step replaced (a later call's appended
+        // data can outgrow the capacity an earlier call's recorded commands
+        // already bind). Destroyed at the slot's next beginFrame, after the
+        // fence wait proves those commands complete - the dynamic-mesh
+        // staging path's retired list is the same pattern.
         struct RetiredBuffer
         {
             VkBuffer      buffer     = VK_NULL_HANDLE;

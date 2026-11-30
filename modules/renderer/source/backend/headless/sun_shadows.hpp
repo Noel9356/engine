@@ -24,6 +24,9 @@
 #pragma once
 
 #include "finite_math.hpp"
+#include "shading_constants.hpp"
+
+#include <engine/renderer/capabilities.hpp>
 
 #include <glm/geometric.hpp>
 #include <glm/glm.hpp>
@@ -34,6 +37,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -58,6 +62,10 @@ struct SunShadowCaster
     // table at geometry-build time, exactly like the mesh handle.
     float         alphaCutoff = 0.0f;
     std::uint32_t alphaTexture = 0;
+    // Attenuating casters (see SunShadowGeometry::transmittance): the
+    // fraction of the sun a transparent sheet lets through; 0 keeps the
+    // historical fully-opaque caster.
+    float         transmittance = 0.0f;
 };
 
 // Geometry + placement one caster resolves to at build time. The caller
@@ -80,12 +88,29 @@ struct SunShadowGeometry
     // nearest-sample alpha falls below the cutoff does not enter the depth
     // map - the card casts its SPRITE silhouette instead of the full quad
     // (a solid quad shadow is a rotating slab under every billboard stand,
-    // and a rotating shadow is the one thing a light cannot produce).
+    // and a rotating shadow is the one thing a light cannot produce). The
+    // address mode and the pow2 wrap masks travel with the borrowed texels
+    // (the HeadlessTexture sampler's own twin) so the cutout wrap matches
+    // the color path for every texture size, not just powers of two.
     const float         *uvs              = nullptr;
     const std::uint8_t *alphaTexels       = nullptr;
     std::uint32_t        alphaWidth       = 0;
     std::uint32_t        alphaHeight      = 0;
+    TextureAddress      alphaAddress     = TextureAddress::Repeat;
+    std::uint32_t        alphaWrapMaskX  = 0;
+    std::uint32_t        alphaWrapMaskY  = 0;
     float                alphaCutoff      = 0.0f;
+    // Attenuating casting: a value in (0, 1] makes this caster a transparent
+    // sheet that passes that fraction of the sun through instead of
+    // blocking it - the mean transmission of water or gauze whose focused
+    // remainder the caustics module of the radiance_cache carries (the tap
+    // under such a caster reads the fraction as its visibility; the
+    // sky-visibility map never takes attenuating casters, so skylight stays
+    // unfiltered). 0 keeps the fully opaque caster. The build only
+    // maintains the map's attenuation channel when some caster carries a
+    // positive transmittance (maps without one stay bit-identical to the
+    // historical depth-only pipeline).
+    float                transmittance    = 0.0f;
 };
 
 // The built shadow map: an orthographic depth buffer looking from the scene
@@ -98,6 +123,14 @@ struct SunShadowMap
 {
     std::uint32_t     resolution = 0;
     std::vector<float> depth;      // row-major, resolution * resolution, 1 = empty
+    // Parallel attenuation channel (see SunShadowGeometry::transmittance):
+    // the depth winner's sun transmittance - 1 for an empty cell, the
+    // sheet's fraction for an attenuating winner, 0 for an opaque winner.
+    // Allocated ONLY when the build carries at least one attenuating caster
+    // (hasAttenuation), so caster sets without one keep the historical
+    // depth-only memory and bit-identical taps.
+    std::vector<float> attenuation;
+    bool              hasAttenuation = false;
     glm::vec3         sunDirection{0.0f, 1.0f, 0.0f};
 
     // Light-space frame: origin at the fit box's light-space center, forward
@@ -277,6 +310,28 @@ inline bool sunShadowFitMap(SunShadowMap &map, const std::vector<SunShadowGeomet
 
     map.depth.assign(static_cast<std::size_t>(resolution) * resolution, 1.0f);
 
+    // The attenuation channel exists only when the build carries an
+    // attenuating caster (a transparent sheet delegating its sun
+    // transport): caster sets without one keep the historical depth-only
+    // layout and the taps never read a channel that is not there.
+    map.hasAttenuation = false;
+    for (const SunShadowGeometry &caster : casters)
+    {
+        if (caster.transmittance > 0.0f)
+        {
+            map.hasAttenuation = true;
+            break;
+        }
+    }
+    if (map.hasAttenuation)
+    {
+        map.attenuation.assign(static_cast<std::size_t>(resolution) * resolution, 1.0f);
+    }
+    else
+    {
+        map.attenuation.clear();
+    }
+
     return true;
 }
 
@@ -288,7 +343,7 @@ inline bool sunShadowFitMap(SunShadowMap &map, const std::vector<SunShadowGeomet
 // order-independent).
 template <bool AtomicStore>
 inline void sunShadowRasterCasters(SunShadowMap &map, const std::vector<SunShadowGeometry> &casters,
-    std::size_t begin, std::size_t end)
+    std::size_t begin, std::size_t end, std::uint64_t *packedCells = nullptr)
 {
     const std::uint32_t resolution = map.resolution;
     const float invHalfWidth  = 1.0f / map.halfWidth;
@@ -314,6 +369,98 @@ inline void sunShadowRasterCasters(SunShadowMap &map, const std::vector<SunShado
             continue;
         }
         const glm::mat4 model = glm::make_mat4(caster.transformColumnMajor);
+        // The caster's attenuation follows the depth winner: an attenuating
+        // sheet that wins a cell leaves its transmittance there, an opaque
+        // winner resets the cell to fully blocked. The channel exists only
+        // under hasAttenuation (see sunShadowFitMap); concurrent builders
+        // update it through the packed cell (below), never a plain store.
+        const bool usePackedCells = packedCells != nullptr;
+        float     *attenuationRow = map.hasAttenuation && !usePackedCells ? map.attenuation.data() : nullptr;
+        const float casterTransmittance = caster.transmittance;
+        const auto storeCell = [&](std::size_t cellIndex, float depth)
+        {
+            // The conservative raster epsilon admits samples a hair outside
+            // the triangle, where the extrapolated depth overshoots the
+            // corners' [0, 1] span in both directions. Clamping keeps the
+            // packed path's bit-pattern ordering exact - a negative depth's
+            // sign bit would order it above every stored value (including
+            // the empty cell's 1.0), so parallel and serial builds would
+            // disagree at silhouette texels - and costs the serial path
+            // nothing (both paths then compare the same values).
+            depth = glm::clamp(depth, 0.0f, 1.0f);
+            if (usePackedCells)
+            {
+                // Concurrent workers with an attenuation channel: the depth
+                // and the winner's transmittance form one pair, so they are
+                // committed as one 64-bit compare-exchange (high half = the
+                // depth's bits, low half = the attenuation's bits). Depths
+                // are finite non-negative, where IEEE-754 bit patterns order
+                // exactly like their values, so the unsigned half-word
+                // compare is the float compare. A separate plain
+                // transmittance store could interleave with another
+                // worker's winning depth update and leave a mixed pair
+                // behind (and would be a data race in itself).
+                static_assert(sizeof(float) == sizeof(std::uint32_t), "IEEE-754 binary32 float expected");
+                std::uint32_t depthBits         = 0;
+                std::uint32_t attenuationBits   = 0;
+                std::memcpy(&depthBits, &depth, sizeof(depthBits));
+                std::memcpy(&attenuationBits, &casterTransmittance, sizeof(attenuationBits));
+                const std::uint64_t desired = (static_cast<std::uint64_t>(depthBits) << 32u) | attenuationBits;
+                std::atomic_ref<std::uint64_t> cell(packedCells[cellIndex]);
+                std::uint64_t                  expected = cell.load(std::memory_order_relaxed);
+                while (depthBits < static_cast<std::uint32_t>(expected >> 32u))
+                {
+                    if (cell.compare_exchange_weak(expected, desired, std::memory_order_relaxed, std::memory_order_relaxed))
+                    {
+                        break;
+                    }
+                }
+                return;
+            }
+            float &cell = map.depth[cellIndex];
+            if constexpr (AtomicStore)
+            {
+                // Concurrent workers may hold this cell in their own CAS
+                // loop: read through the atomic_ref so the test and the
+                // compare-exchange observe one consistent object (a plain
+                // read would be a data race against their stores). The
+                // re-load inside the CAS loop stays the authority; this gate
+                // only skips provably-occluded texels.
+                std::atomic_ref<float> atomicCell(cell);
+                if (depth < atomicCell.load(std::memory_order_relaxed))
+                {
+                    float expected = atomicCell.load(std::memory_order_relaxed);
+                    while (depth < expected)
+                    {
+                        if (atomicCell.compare_exchange_weak(
+                                expected, depth, std::memory_order_relaxed, std::memory_order_relaxed))
+                        {
+                            if (attenuationRow != nullptr)
+                            {
+                                // Depth-only concurrent path (no packed
+                                // scratch supplied): the attenuation stays at
+                                // its initial fully-open value; callers that
+                                // carry attenuating casters always provide
+                                // the scratch instead.
+                                attenuationRow[cellIndex] = casterTransmittance;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                if (depth < cell)
+                {
+                    cell = depth;
+                    if (attenuationRow != nullptr)
+                    {
+                        attenuationRow[cellIndex] = casterTransmittance;
+                    }
+                }
+            }
+        };
 
         const std::size_t triangleCount = caster.indexCount / 3;
         // Cutout state hoisted per caster: three uv pairs per triangle are
@@ -428,7 +575,6 @@ inline void sunShadowRasterCasters(SunShadowMap &map, const std::vector<SunShado
 
             for (std::int32_t row = rowBegin; row <= rowEnd; ++row)
             {
-                float *depthRow = map.depth.data() + static_cast<std::size_t>(row) * resolution;
                 const float sampleY = (static_cast<float>(row) + 0.5f) / mapSize;
                 for (std::int32_t column = columnBegin; column <= columnEnd; ++column)
                 {
@@ -447,13 +593,64 @@ inline void sunShadowRasterCasters(SunShadowMap &map, const std::vector<SunShado
                     // the cutoff is a hole in the sprite - no depth store.
                     // Nearest (not bilinear) matches the color path's cutout
                     // semantics: a hard mask, stable under map resolution.
+                    // The texel wrap follows the texture's own addressing
+                    // (the HeadlessTexture::wrappedCoordinate twin: the pow2
+                    // mask when the extent is a power of two, the modulo
+                    // wrap otherwise - `& extent-1` alone is only the pow2
+                    // case, and a non-pow2 cutout mask read the wrong texels
+                    // past the extent).
                     if (cutout)
                     {
-                        const glm::vec2 uv = triUv[0] * w0 + triUv[1] * w1 + triUv[2] * w2;
+                        glm::vec2 uv = triUv[0] * w0 + triUv[1] * w1 + triUv[2] * w2;
+                        // The texture's own addressing contract
+                        // (HeadlessTexture::sample, whose twin this path
+                        // claims): wrap/clamp in the FLOAT domain before the
+                        // texel scale, so the int32 casts below land in range
+                        // for every finite uv - a huge-but-finite tiling uv
+                        // would overflow the raw scale, and a non-finite one
+                        // (a degenerate interpolation) converts through int32
+                        // undefined. A non-finite uv shades no texel, like
+                        // the projection guards above.
+                        if (!isFinite(uv.x) || !isFinite(uv.y))
+                        {
+                            continue;
+                        }
+                        if (caster.alphaAddress == TextureAddress::Repeat)
+                        {
+                            uv.x -= std::floor(uv.x);
+                            uv.y -= std::floor(uv.y);
+                        }
+                        else
+                        {
+                            uv.x = std::clamp(uv.x, 0.0f, 1.0f);
+                            uv.y = std::clamp(uv.y, 0.0f, 1.0f);
+                        }
+                        // Nearest (not bilinear) matches the color path's
+                        // cutout semantics: a hard mask, stable under map
+                        // resolution. The wrap below stays as the pow2/extent
+                        // belt the wrappedCoordinate twin documents (the
+                        // float-domain wrap already lands the coordinate in
+                        // [0, extent)).
+                        const auto wrapAxis = [address = caster.alphaAddress](std::int32_t coordinate,
+                                                                    std::uint32_t extent,
+                                                                    std::uint32_t pow2Mask) -> std::uint32_t
+                        {
+                            const std::int32_t limit = static_cast<std::int32_t>(extent);
+                            if (address == TextureAddress::Repeat)
+                            {
+                                if (pow2Mask != 0u)
+                                {
+                                    return static_cast<std::uint32_t>(coordinate) & pow2Mask;
+                                }
+                                const std::int32_t wrapped = coordinate % limit;
+                                return static_cast<std::uint32_t>(wrapped < 0 ? wrapped + limit : wrapped);
+                            }
+                            return static_cast<std::uint32_t>(std::clamp(coordinate, 0, limit - 1));
+                        };
                         const std::int32_t texelX = static_cast<std::int32_t>(uv.x * static_cast<float>(alphaW));
                         const std::int32_t texelY = static_cast<std::int32_t>(uv.y * static_cast<float>(alphaH));
-                        const std::uint32_t wrappedX = static_cast<std::uint32_t>(texelX & static_cast<std::int32_t>(alphaW - 1u));
-                        const std::uint32_t wrappedY = static_cast<std::uint32_t>(texelY & static_cast<std::int32_t>(alphaH - 1u));
+                        const std::uint32_t wrappedX = wrapAxis(texelX, alphaW, caster.alphaWrapMaskX);
+                        const std::uint32_t wrappedY = wrapAxis(texelY, alphaH, caster.alphaWrapMaskY);
                         const std::uint8_t alpha
                             = caster.alphaTexels[(static_cast<std::size_t>(wrappedY) * alphaW + wrappedX) * 4u + 3u];
                         if (static_cast<float>(alpha) * (1.0f / 255.0f) < cutoff)
@@ -462,37 +659,9 @@ inline void sunShadowRasterCasters(SunShadowMap &map, const std::vector<SunShado
                         }
                     }
                     const float depth = w0 * unit[0].z + w1 * unit[1].z + w2 * unit[2].z;
-                    float &cell = depthRow[static_cast<std::uint32_t>(column)];
-                    if constexpr (AtomicStore)
-                    {
-                        // Concurrent workers may hold this cell in their own
-                        // CAS loop: read through the atomic_ref so the test and
-                        // the compare-exchange observe one consistent object
-                        // (a plain read would be a data race against their
-                        // stores). The re-load inside the CAS loop stays the
-                        // authority; this gate only skips provably-occluded
-                        // texels.
-                        std::atomic_ref<float> atomicCell(cell);
-                        if (depth < atomicCell.load(std::memory_order_relaxed))
-                        {
-                            float expected = atomicCell.load(std::memory_order_relaxed);
-                            while (depth < expected)
-                            {
-                                if (atomicCell.compare_exchange_weak(
-                                        expected, depth, std::memory_order_relaxed, std::memory_order_relaxed))
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        if (depth < cell)
-                        {
-                            cell = depth;
-                        }
-                    }
+                    storeCell(static_cast<std::size_t>(row) * resolution
+                              + static_cast<std::uint32_t>(column),
+                        depth);
                 }
             }
         }
@@ -519,6 +688,21 @@ inline void buildSunShadowMap(SunShadowMap &map, const std::vector<SunShadowGeom
 // sun angles is the acne source), and the depth comparison carries a
 // slope-scaled bias in unit depth. Points outside the map's fit (the camera
 // looking past the caster union) and an invalid map read as fully lit.
+//
+// Slope-scaled depth bias shared by the two visibility filters below: the
+// constant term lifts flat receivers off the caster plane, the slope term
+// widens the lift toward grazing light so the map's quantization cannot
+// show through as acne. The pair deliberately stays small - the sun-facing
+// half of the stack (the normal offset below) already moved the comparison
+// off the caster's plane, and every meter of depth the bias erases here is
+// a meter the contact shadow loses at the base of small props (a low sun's
+// shadows are the grounding the eye reads first).
+inline float shadowSlopeBias(const SunShadowMap &map, float nDotL)
+{
+    const float slope = std::sqrt(std::max(0.0f, 1.0f - nDotL * nDotL));
+    return (1.0f + 2.0f * slope) * map.texelWorldSize / map.depthExtent;
+}
+
 inline float sunShadowVisibility(const SunShadowMap &map, const glm::vec3 &worldPosition,
     const glm::vec3 &normal, float filterRadiusTexels)
 {
@@ -531,7 +715,15 @@ inline float sunShadowVisibility(const SunShadowMap &map, const glm::vec3 &world
     {
         return 1.0f; // facing away from the sun: the shading weight is already zero
     }
-    const float offsetScale = 1.5f * map.texelWorldSize / std::max(nDotL, 0.35f);
+    // Normal-offset bias, capped at 2.5 texels of world displacement: the
+    // unbounded 1.5/max(nDotL, 0.35) form moves the lookup 4+ texels
+    // sideways at a grazing sun (a 10-degree elevation reads 0.7 m on a
+    // 0.16 m texel map), detaching every contact shadow from its caster
+    // (peter-panning - the "floating objects" read); the cap keeps the
+    // offset where it belongs - one to two texels off the caster's own
+    // plane - and the slope-scaled depth bias below covers the residual
+    // acne the shorter offset lets through.
+    const float offsetScale = std::min(1.5f / std::max(nDotL, 0.35f), 2.5f) * map.texelWorldSize;
     const glm::vec3 offsetPosition = worldPosition + normal * offsetScale;
 
     const glm::vec3 delta   = offsetPosition - map.origin;
@@ -543,9 +735,7 @@ inline float sunShadowVisibility(const SunShadowMap &map, const glm::vec3 &world
         return 1.0f;
     }
 
-    const float slope      = std::sqrt(std::max(0.0f, 1.0f - nDotL * nDotL));
-    const float bias       = (2.0f + 3.0f * slope) * map.texelWorldSize / map.depthExtent;
-    const float refDepth   = depth - bias;
+    const float refDepth   = depth - shadowSlopeBias(map, nDotL);
     const float mapSize    = static_cast<float>(map.resolution);
     const float compareRamp = 1.5f * map.texelWorldSize / map.depthExtent;
     const float invRamp     = compareRamp > 1.0e-9f ? 1.0f / compareRamp : 0.0f;
@@ -559,13 +749,24 @@ inline float sunShadowVisibility(const SunShadowMap &map, const glm::vec3 &world
         {
             return 1.0f;
         }
-        const float stored = map.depth[static_cast<std::size_t>(row) * map.resolution
-            + static_cast<std::uint32_t>(column)];
+        const std::size_t cell = static_cast<std::size_t>(row) * map.resolution
+            + static_cast<std::uint32_t>(column);
+        const float stored = map.depth[cell];
         // Soft depth compare: instead of the hard lit/blocked step (whose
         // quantization the 4-tap average cannot hide), the comparison ramps
         // over roughly one texel's worth of depth, so penumbra edges shade
         // smoothly and the disk taps blend spatially.
-        return glm::clamp((stored - refDepth) * invRamp + 0.5f, 0.0f, 1.0f);
+        const float lit = glm::clamp((stored - refDepth) * invRamp + 0.5f, 0.0f, 1.0f);
+        // An attenuating caster owning the cell passes its transmittance
+        // through instead of blocking: the endpoints stay exact (blocked
+        // opaque tap 0, empty tap 1) and a sheet's fraction rides the
+        // depth ramp's soft edge.
+        if (map.hasAttenuation)
+        {
+            const float attenuation = map.attenuation[cell];
+            return attenuation + (1.0f - attenuation) * lit;
+        }
+        return lit;
     };
     // Raw stored depth at a tap (for the blocker search): taps outside the
     // map count as unoccluded sky (1.0 = empty).
@@ -605,12 +806,8 @@ inline float sunShadowVisibility(const SunShadowMap &map, const glm::vec3 &world
     // up along a shadow edge (the "offset copies" read a repeated ring
     // layout gives), and because the hash is a pure function of the world
     // position the pattern is stable frame to frame - no temporal shimmer.
-    static constexpr float kPoissonX[12] = {-0.326f, -0.406f, -0.794f, 0.212f, 0.713f, -0.078f,
-        0.484f, -0.156f, -0.601f, 0.970f, 0.532f, -0.473f};
-    static constexpr float kPoissonY[12] = {-0.588f, 0.234f, 0.187f, 0.740f, -0.366f, -0.646f,
-        0.344f, 0.916f, 0.425f, 0.006f, -0.711f, 0.047f};
-    static constexpr float kBlockerX[4] = {-0.408f, 0.408f, -0.245f, 0.573f};
-    static constexpr float kBlockerY[4] = {0.408f, -0.408f, 0.522f, -0.139f};
+    // The tap geometry itself lives in shading_constants.hpp (the wide
+    // kernel's lanes gather through the same disk).
 
     const float positionHash = std::fmod(
         std::sin(worldPosition.x * 12.9898f + worldPosition.y * 78.233f + worldPosition.z * 37.719f) * 43758.5453f,
@@ -642,8 +839,10 @@ inline float sunShadowVisibility(const SunShadowMap &map, const glm::vec3 &world
     float blockerHits = 0.0f;
     for (std::uint32_t tap = 0; tap < 4; ++tap)
     {
-        const float bx = sampleU + cosA * kBlockerX[tap] * filterRadiusTexels - sinA * kBlockerY[tap] * filterRadiusTexels;
-        const float by = sampleV + sinA * kBlockerX[tap] * filterRadiusTexels + cosA * kBlockerY[tap] * filterRadiusTexels;
+        const float bx = sampleU + cosA * shading::blockerDiskX[tap] * filterRadiusTexels
+            - sinA * shading::blockerDiskY[tap] * filterRadiusTexels;
+        const float by = sampleV + sinA * shading::blockerDiskX[tap] * filterRadiusTexels
+            + cosA * shading::blockerDiskY[tap] * filterRadiusTexels;
         const float stored = tapDepth(bx, by);
         if (stored < refDepth)
         {
@@ -671,14 +870,14 @@ inline float sunShadowVisibility(const SunShadowMap &map, const glm::vec3 &world
     const float tapPhase = radiusHash01;
     for (std::uint32_t tap = 0; tap < 12; ++tap)
     {
-        const float px = cosA * kPoissonX[tap] - sinA * kPoissonY[tap];
-        const float py = sinA * kPoissonX[tap] + cosA * kPoissonY[tap];
+        const float px = cosA * shading::poissonDiskX[tap] - sinA * shading::poissonDiskY[tap];
+        const float py = sinA * shading::poissonDiskX[tap] + cosA * shading::poissonDiskY[tap];
         // Per-tap radius jitter: an independent 0.72..1.28 scale per tap from
         // a cheap fract-hash chain (one multiply-add pair per tap - a sin
         // here would cost more than the depth gather it steers; the golden-
         // ratio stride decorrelates neighboring taps the way an irrational
         // rotation does).
-        const float tapHash = tapPhase * 7.61f + static_cast<float>(tap) * 0.61803398875f;
+        const float tapHash = tapPhase * 7.61f + static_cast<float>(tap) * shading::goldenRatio;
         const float tapJitter = 1.0f + 0.28f * (2.0f * (tapHash - std::floor(tapHash)) - 1.0f);
         sum += tapLit(sampleU + px * radius * tapJitter, sampleV + py * radius * tapJitter);
     }
@@ -705,7 +904,10 @@ inline float skyShadowVisibilityFiltered(const SunShadowMap &map, const glm::vec
     {
         return 1.0f;
     }
-    const float offsetScale = 1.5f * map.texelWorldSize / std::max(nDotL, 0.35f);
+    // The same 2.5-texel-capped normal offset the sun sampler applies (see
+    // sunShadowVisibility): grazing suns keep the ambient's contact bands
+    // attached to their casters the same way.
+    const float offsetScale = std::min(1.5f / std::max(nDotL, 0.35f), 2.5f) * map.texelWorldSize;
     const glm::vec3 offsetPosition = worldPosition + normal * offsetScale;
 
     const glm::vec3 delta = offsetPosition - map.origin;
@@ -717,9 +919,7 @@ inline float skyShadowVisibilityFiltered(const SunShadowMap &map, const glm::vec
         return 1.0f;
     }
 
-    const float slope       = std::sqrt(std::max(0.0f, 1.0f - nDotL * nDotL));
-    const float bias        = (2.0f + 3.0f * slope) * map.texelWorldSize / map.depthExtent;
-    const float refDepth    = depth - bias;
+    const float refDepth    = depth - shadowSlopeBias(map, nDotL);
     const float mapSize     = static_cast<float>(map.resolution);
     const float compareRamp = 1.5f * map.texelWorldSize / map.depthExtent;
     const float invRamp     = compareRamp > 1.0e-9f ? 1.0f / compareRamp : 0.0f;
@@ -733,9 +933,16 @@ inline float skyShadowVisibilityFiltered(const SunShadowMap &map, const glm::vec
         {
             return 1.0f;
         }
-        const float stored = map.depth[static_cast<std::size_t>(row) * map.resolution
-            + static_cast<std::uint32_t>(column)];
-        return glm::clamp((stored - refDepth) * invRamp + 0.5f, 0.0f, 1.0f);
+        const std::size_t cell = static_cast<std::size_t>(row) * map.resolution
+            + static_cast<std::uint32_t>(column);
+        const float stored = map.depth[cell];
+        const float lit = glm::clamp((stored - refDepth) * invRamp + 0.5f, 0.0f, 1.0f);
+        if (map.hasAttenuation)
+        {
+            const float attenuation = map.attenuation[cell];
+            return attenuation + (1.0f - attenuation) * lit;
+        }
+        return lit;
     };
 
     const float sampleU = u * mapSize - 0.5f;
@@ -745,11 +952,12 @@ inline float skyShadowVisibilityFiltered(const SunShadowMap &map, const glm::vec
         return tapLit(sampleU, sampleV);
     }
 
-    // Six-tap rotated hexagonal disk at one-and-a-half times the configured
-    // radius: the ambient's own scale, not a penumbra estimate, so the wider
-    // fixed footprint simply smooths harder than the sun path.
-    static constexpr float kHexX[6] = {1.0f, 0.5f, -0.5f, -1.0f, -0.5f, 0.5f};
-    static constexpr float kHexY[6] = {0.0f, 0.866f, 0.866f, 0.0f, -0.866f, -0.866f};
+    // Six-tap rotated hexagonal disk (shading::hexDisk in
+    // shading_constants.hpp) at one-and-a-half times the configured radius:
+    // the ambient's own scale, not a penumbra estimate, so the wider fixed
+    // footprint simply smooths harder than the sun path. The wide shading
+    // kernel gathers through the same hexagon
+    // (wideshading::skyShadowVisibilityFilteredWide).
     const float positionHash = std::fmod(
         std::sin(worldPosition.x * 12.9898f + worldPosition.y * 78.233f + worldPosition.z * 37.719f) * 43758.5453f,
         1.0f);
@@ -762,8 +970,8 @@ inline float skyShadowVisibilityFiltered(const SunShadowMap &map, const glm::vec
     float sum = 0.0f;
     for (std::uint32_t tap = 0; tap < 6; ++tap)
     {
-        const float px = cosA * kHexX[tap] - sinA * kHexY[tap];
-        const float py = sinA * kHexX[tap] + cosA * kHexY[tap];
+        const float px = cosA * shading::hexDiskX[tap] - sinA * shading::hexDiskY[tap];
+        const float py = sinA * shading::hexDiskX[tap] + cosA * shading::hexDiskY[tap];
         sum += tapLit(sampleU + px * radius, sampleV + py * radius);
     }
     return sum * (1.0f / 6.0f);

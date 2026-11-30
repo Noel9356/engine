@@ -397,9 +397,10 @@ bool giGridIrradiance(vec3 position, vec3 normal, out vec3 giIrradiance, out flo
 const float kFieldNeutralRoughness = 1.0;
 const float kFieldRoughnessBand    = 0.15;
 
-vec3 sampleReflectionField(vec3 worldPosition, float pixelRoughness, out bool traced)
+vec3 sampleReflectionField(vec3 worldPosition, float pixelRoughness, out bool traced, out float coverage)
 {
     traced = false;
+    coverage = 0.0;
     if (frameData.uFieldMeta.w < 0.5 || pixelRoughness > frameData.uFieldMeta.z)
     {
         return vec3(0.0);
@@ -413,13 +414,27 @@ vec3 sampleReflectionField(vec3 worldPosition, float pixelRoughness, out bool tr
     const float height = frameData.uFieldMeta.y;
     const float u = (clip.x / clip.w * 0.5 + 0.5) * width - 0.5;
     const float v = (0.5 - clip.y / clip.w * 0.5) * height - 0.5;
-    if (u < 0.0 || v < 0.0 || u > width - 1.0 || v > height - 1.0)
+    // Conjunction form (all four comparisons must HOLD): a NaN coordinate
+    // fails `u >= 0.0` and is rejected, while the disjunction form it
+    // replaces (`u < 0.0 || ...`) lets NaN slip through every comparison and
+    // continue into the ivec2 floor cast - an undefined conversion and a wild
+    // texelFetch. NaN can still arise here with a finite matrix when extreme
+    // world positions overflow the projection and the terms cancel.
+    if (!(u >= 0.0 && v >= 0.0 && u <= width - 1.0 && v <= height - 1.0))
     {
         return vec3(0.0);
     }
     const ivec2 base = ivec2(floor(vec2(u, v)));
     const ivec2 far  = min(base + ivec2(1), ivec2(width, height) - ivec2(1));
-    const vec2  fraction = vec2(u, v) - vec2(base);
+    // Smoothstep per axis: the field spans screen_scale screen pixels per
+    // texel, and plain bilinear weights carry each texel's diamond as a
+    // screen-aligned lattice at exactly that pitch - the blocky, gridded
+    // look a half-resolution reflection field shows on chrome, glass and
+    // water even at distance. The curve keeps the blend's endpoints while
+    // making the joins C1, rounding the texel boundaries away without
+    // blurring the traced response (the CPU twin's curve).
+    const vec2 fractionRaw = vec2(u, v) - vec2(base);
+    const vec2  fraction   = fractionRaw * fractionRaw * (3.0 - 2.0 * fractionRaw);
 
     const vec4 t00 = texelFetch(uReflectionField, base, 0);
     const vec4 t10 = texelFetch(uReflectionField, ivec2(far.x, base.y), 0);
@@ -441,6 +456,12 @@ vec3 sampleReflectionField(vec3 worldPosition, float pixelRoughness, out bool tr
         return vec3(0.0);
     }
     traced = true;
+    // The traced footprint fraction (the CPU sampler's outCoverage):
+    // transmissive draws blend their traced composite against the classic
+    // alpha blend by this coverage instead of switching on `any texel
+    // survived` - a hard switch at the traced/neutral boundary shows the two
+    // very different composites side by side as faceted shards.
+    coverage = weightSum;
     return (t00.rgb * w00 + t10.rgb * w10 + t01.rgb * w01 + t11.rgb * w11) / weightSum;
 }
 
@@ -598,13 +619,14 @@ void main()
 
     const vec3  f0           = mix(vec3(0.04), baseColor, metallic);
     const vec3  sunRadiance  = frameData.uSunColor.rgb * frameData.uSunColor.a * frameData.uSunDirection.w;
-    // Transparent surfaces scatter only the share they keep off the
-    // transmitted path, so the diffuse terms scale by the opacity (the
-    // pbrShade twin in source/core/pbr_shading.hpp; the transmitted share
-    // lives in the reflection field and the alpha blend, never in the
-    // surface's own diffuse response).
-    const float opacityFactor = clamp(pushData.uCloth.w, 0.0, 1.0);
-    const vec3  diffuse      = baseColor * (1.0 - metallic) / PI * opacityFactor;
+    // The diffuse terms carry NO opacity factor (the pbrShade twin in
+    // source/core/pbr_shading.hpp; see the module docs' "Transparent draws"):
+    // the opacity reaches the output exactly once, through the fixed-function
+    // blend on oColor.a. The transmitted share of a transparent surface
+    // lives in the reflection field and that blend, never in the surface's
+    // own diffuse response - scaling it here would composite the diffuse at
+    // opacity squared and diverge from the CPU rasterizer's image.
+    const vec3  diffuse      = baseColor * (1.0 - metallic) / PI;
 
     const vec3 sunContribution = shadeDirectLight(
         normal, view, lightDirection, sunRadiance, diffuse, f0, baseColor, roughness, sheenFactor, nDotV);
@@ -619,7 +641,7 @@ void main()
     // ambient and the probe-grid GI are diffuse integrals, so they scale by
     // (1 - metallic) exactly like the direct-lighting diffuse above
     // (pbrShade keeps the twin of this factor).
-    const vec3 diffuseAlbedo = baseColor * (1.0 - metallic) * opacityFactor;
+    const vec3 diffuseAlbedo = baseColor * (1.0 - metallic);
     const vec3 upColor   = frameData.uAmbientSky.rgb * frameData.uAmbientSky.a;
     const vec3 downColor = frameData.uAmbientGround.rgb * frameData.uAmbientSky.a;
     const vec3 hemispheric = mix(downColor, upColor, normal.y * 0.5 + 0.5) * diffuseAlbedo * occlusion;
@@ -669,8 +691,18 @@ void main()
             attenuation = rangeFade * rangeFade / distanceSquared;
             if (lightType == 2)
             {
+                // The CPU twin's clamped-denominator form (direct_light_shading.hpp):
+                // a degenerate cone (inner == outer) divides by zero in the raw
+                // smoothstep - undefined, and the NaN attenuation passes the
+                // `attenuation <= 0.0` skip (a NaN comparison is false) and
+                // shades into color. The clamped form degrades to a
+                // deterministic 0/1 hard step at the cone edge.
                 const float coneCosine = dot(-lightDirection, light.directionRange.xyz);
-                attenuation *= smoothstep(light.spotParameters.y, light.spotParameters.x, coneCosine);
+                const float coneT = clamp(
+                    (coneCosine - light.spotParameters.y) / max(light.spotParameters.x - light.spotParameters.y, 1.0e-5),
+                    0.0,
+                    1.0);
+                attenuation *= coneT * coneT * (3.0 - 2.0 * coneT);
             }
         }
         const vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.a * attenuation;
@@ -690,15 +722,21 @@ void main()
     // The analytic environment specular (the rasterizer's envSpecularScale
     // handoff twin) applies wherever the field did NOT answer - the field's
     // traced response already contains the surface's specular-environment
-    // share, and the two terms must not double.
-    bool fieldTraced = false;
+    // share, and the two terms must not double. Both terms stay held apart:
+    // the transmissive commit below splits the pixel at the traced
+    // footprint's coverage between the traced composite and the refused
+    // share's classic shaded surface, so the two variants each walk the
+    // nonlinear tail (emissive, fog, tone map) - the run kernel's
+    // commitRunLane split, same values.
+    bool  fieldTraced         = false;
+    float fieldCoverage       = 0.0;
+    vec3  fieldRadiance       = vec3(0.0);
+    vec3  analyticEnvSpecular = vec3(0.0);
     if (pushData.uEmissive.a <= 0.5)
     {
-        color += sampleReflectionField(vWorldPosition, roughness, fieldTraced);
-        if (!fieldTraced)
-        {
-            color += envSpecular(normal, view, roughness, f0, nDotV, upColor, downColor, occlusion);
-        }
+        analyticEnvSpecular = envSpecular(normal, view, roughness, f0, nDotV, upColor, downColor, occlusion);
+        fieldRadiance = sampleReflectionField(vWorldPosition, roughness, fieldTraced, fieldCoverage);
+        color += fieldTraced ? fieldRadiance : analyticEnvSpecular;
     }
 
     // Unlit surfaces (sky dome, sun disc) skip shading and show their
@@ -729,7 +767,11 @@ void main()
     // conditional on SRGB_OUTPUT (specialization constant, default 0):
     //   0 = UNORM target, manual pow(1/2.2) gamma (original behavior).
     //   1 = _SRGB target, hardware does the conversion (skip manual gamma).
-    // Default 0 = safe = original behavior.
+    // Default 0 = safe = original behavior. The traced variant's tail runs
+    // here; a transmissive draw with a traced response re-runs it below for
+    // the refused share's variant. The linear value stays captured for that
+    // second walk (the tail's stages are nonlinear).
+    const vec3 colorLinearBeforeTransform = color;
     color = toneMap(color * frameData.uToneMapping.x, frameData.uToneMapping.y);
     if (SRGB_OUTPUT == 0)
     {
@@ -741,15 +783,43 @@ void main()
     // pipeline's SRC_ALPHA blend matches the headless rasterizer's
     // opacity-times-texel-alpha commit: foam patches and mist banks with
     // soft alpha textures fade per texel, opaque draws ignore the channel.
-    // A transmissive surface with a traced field response commits opaque
-    // instead: the field's response already carries the interface's
-    // reflected share and the refracted transmitted share, so blending the
-    // raw background in as well would double it (the rasterizer's
-    // transmissive-commit twin).
-    float outputAlpha = pushData.uCloth.w * baseColorSample.a;
-    if (pushData.uCloth.w < 1.0 && fieldTraced)
+    // A transmissive surface with a traced field response splits the commit
+    // at the traced footprint's coverage (the rasterizer's transmissive-commit
+    // twin): the traced footprint carries the interface's reflected AND
+    // refracted share, so it commits opaquely there (blending the raw
+    // background in as well would show the scene behind twice), while the
+    // refused footprint keeps the classic blend of the analytic variant at
+    // the material's opacity. Expressed through the fixed-function SRC_ALPHA
+    // blend: the coverage-weighted color premultiplies by its own effective
+    // alpha (coverage + refused share), so the blend reproduces the
+    // rasterizer's two-stage composite exactly; opaque draws commit the
+    // traced composite fully.
+    const float texelAlpha   = pushData.uCloth.w * baseColorSample.a;
+    float       outputAlpha  = texelAlpha;
+    vec3        outputColor  = color;
+    if (fieldTraced && pushData.uCloth.w < 1.0)
     {
-        outputAlpha = 1.0;
+        // The refused share's variant: the classic shaded surface with the
+        // analytic environment specular the traced footprint scaled out,
+        // walked through the same nonlinear tail (the tone map is
+        // nonlinear, so the refused share cannot be reconstructed from the
+        // traced one afterwards).
+        vec3 refused = colorLinearBeforeTransform - fieldRadiance + analyticEnvSpecular;
+        refused = toneMap(refused * frameData.uToneMapping.x, frameData.uToneMapping.y);
+        if (SRGB_OUTPUT == 0)
+        {
+            refused = pow(max(refused, vec3(0.0)), vec3(1.0 / 2.2));
+        }
+        const float alpha = fieldCoverage + (1.0 - fieldCoverage) * texelAlpha;
+        if (alpha > 0.0)
+        {
+            outputColor = (fieldCoverage * color + (1.0 - fieldCoverage) * texelAlpha * refused) / alpha;
+        }
+        else
+        {
+            outputColor = vec3(0.0);
+        }
+        outputAlpha = alpha;
     }
-    oColor = vec4(color, outputAlpha);
+    oColor = vec4(outputColor, outputAlpha);
 }

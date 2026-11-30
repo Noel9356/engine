@@ -357,9 +357,14 @@ enum class UiSelectableFlags : std::uint32_t
     AllowItemOverlap    = 1u << 4
 };
 
-// Bit flags for openPopup / beginPopup: mouse button triggers and overlay
-// behaviour. MouseButtonLeft/Right/Middle are mouse-button masks for the
-// openPopup-style helpers.
+// Bit flags for openPopup and the openPopup-style helpers: mouse-button
+// triggers and open behaviour. beginPopup/beginPopupModal accept the enum for
+// call-site symmetry; its bits are open-request options with no Begin-side
+// meaning, so the popup window keeps ImGui's own defaults. The
+// beginPopupContextItem/Window/Void helpers trigger on exactly one mouse
+// button: a single MouseButton* bit selects it, and no selection or a
+// composite mask falls back to the right button (the context-menu
+// convention).
 enum class UiPopupFlags : std::uint32_t
 {
     None                       = 0,
@@ -447,7 +452,9 @@ enum class UiTableFlags : std::uint32_t
     SizingMask                        = (1u << 13) | (1u << 14) | (1u << 15) | (1u << 16)
 };
 
-// Bit flags for tableSetupColumn.
+// Bit flags for tableSetupColumn. The IsEnabled/IsVisible/IsSorted/IsHovered
+// bits are status flags: the table column queries report them and
+// tableSetupColumn ignores them.
 enum class UiTableColumnFlags : std::uint32_t
 {
     None                       = 0,
@@ -532,7 +539,8 @@ enum class UiTableBgTarget : std::uint32_t
 // data (vertex/index/command counts); exceeding a maximum fails endFrame with
 // CapacityExceeded. globalScale scales the style and the font size.
 // iniFilename, when non-null and non-empty, overrides the module-level ini
-// path; the caller owns the storage and it must outlive the context.
+// path; the string is copied into the context, so the caller's storage may be
+// freed once createContext returns.
 // defaultFontSize sizes the built-in default font (0 keeps ImGui's 13 px).
 // initialStyle applies StyleColorsDark/Light/Classic after creation.
 struct UiContextDescription

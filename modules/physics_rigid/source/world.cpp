@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -106,13 +107,25 @@ void StateSnapshot::capture(const World &world)
     rotations.resize(world.bodies.size());
     linearVelocities.resize(world.bodies.size());
     angularVelocities.resize(world.bodies.size());
+    forceAccumulators.resize(world.bodies.size());
+    torqueAccumulators.resize(world.bodies.size());
+    awakeFlags.resize(world.bodies.size());
+    sleepTimers.resize(world.bodies.size());
+    lodBands.resize(world.bodies.size());
     for (std::size_t index = 0; index < world.bodies.size(); ++index)
     {
         positions[index]         = world.bodies[index].transform.position;
         rotations[index]         = world.bodies[index].transform.rotation;
         linearVelocities[index]  = world.bodies[index].linearVelocity;
         angularVelocities[index] = world.bodies[index].angularVelocity;
+        forceAccumulators[index] = world.bodies[index].forceAccumulator;
+        torqueAccumulators[index] = world.bodies[index].torqueAccumulator;
+        awakeFlags[index]        = world.bodies[index].awake ? 1u : 0u;
+        sleepTimers[index]       = world.bodies[index].sleepTimer;
+        lodBands[index]          = world.bodies[index].lodBand;
     }
+    pendingTriggerEventCount = world.pendingTriggerEvents.size();
+    triggerEventOverflow     = world.triggerEventOverflow;
 }
 
 void StateSnapshot::restore(World &world) const
@@ -123,6 +136,49 @@ void StateSnapshot::restore(World &world) const
         world.bodies[index].transform.rotation = rotations[index];
         world.bodies[index].linearVelocity     = linearVelocities[index];
         world.bodies[index].angularVelocity    = angularVelocities[index];
+        // Forces clear during every pipeline pass, so the rollback must put
+        // the pending accumulators back: a consumer that queues a force for
+        // one step and steps into divergence re-applies it on the retry
+        // instead of losing it to a step that officially never happened.
+        world.bodies[index].forceAccumulator  = forceAccumulators[index];
+        world.bodies[index].torqueAccumulator = torqueAccumulators[index];
+        // An island that fell asleep in an earlier substep of the failed
+        // step must return to its pre-step awake flag: the restored
+        // velocities can be non-zero, and a sleeping body carrying motion
+        // never integrates or wakes on its own.
+        world.bodies[index].awake      = awakeFlags[index] != 0u;
+        world.bodies[index].sleepTimer = sleepTimers[index];
+        world.bodies[index].lodBand    = lodBands[index];
+        // The diverged pass refreshed AABBs from non-finite positions; the
+        // restored transforms are finite again, so the bounds recompute
+        // here keeps the next broadphase pass free of NaN cell casts.
+        refreshBodyAabb(world.bodies[index]);
+    }
+    // Trigger events appended by earlier substeps of the failed step are
+    // rolled back with everything else: the queue returns to its pre-step
+    // length and the overflow flag to its pre-step state.
+    world.pendingTriggerEvents.resize(pendingTriggerEventCount);
+    world.triggerEventOverflow = triggerEventOverflow;
+    // Warm-start state: the failed passes solved impulses against a state
+    // that no longer exists, so every manifold point and joint accumulator
+    // restarts from zero - the canonical fresh-solve initial guess, which
+    // the solver always accepts.
+    for (auto &manifoldEntry : world.manifolds)
+    {
+        PersistedManifold &manifold = manifoldEntry.second;
+        for (std::uint32_t pointIndex = 0; pointIndex < manifold.pointCount; ++pointIndex)
+        {
+            PersistedContactPoint &point = manifold.points[pointIndex];
+            point.normalImpulse         = 0.0;
+            point.tangentImpulse1       = 0.0;
+            point.tangentImpulse2       = 0.0;
+            point.tangent1             = math::Vec3{};
+            point.tangent2             = math::Vec3{};
+        }
+    }
+    for (Joint &joint : world.joints)
+    {
+        resetJointWarmStart(joint);
     }
 }
 
@@ -224,6 +280,24 @@ bool validateBodyDescription(const World &world, const SimulationSettings &setti
     body.userTag         = description.userTag;
     body.sleepTimer      = 0.0;
 
+    // The mass source is recorded for EVERY kind, not only dynamic bodies:
+    // a body created Static or Kinematic can be promoted to Dynamic through
+    // setBodyKind, which re-derives the mass properties from the stored
+    // source (density above zero wins over the explicit mass, mirroring the
+    // description). A description carrying neither usable source simply
+    // records none, and promoting that body is rejected instead of silently
+    // producing a zero-mass dynamic body that integrates gravity but ignores
+    // every contact.
+    if (std::isfinite(description.density) && description.density > 0.0)
+    {
+        body.densitySource      = description.density;
+        body.explicitMassSource = 0.0;
+    }
+    else if (std::isfinite(description.mass) && description.mass > 0.0)
+    {
+        body.densitySource      = 0.0;
+        body.explicitMassSource = description.mass;
+    }
     // Only dynamic bodies carry mass; static and kinematic bodies stay at
     // zero inverse mass regardless of the description's density fields.
     if (body.kind == BodyKind::Dynamic)
@@ -254,8 +328,6 @@ bool validateBodyDescription(const World &world, const SimulationSettings &setti
             inertia.x > 0.0 ? 1.0 / inertia.x : 0.0,
             inertia.y > 0.0 ? 1.0 / inertia.y : 0.0,
             inertia.z > 0.0 ? 1.0 / inertia.z : 0.0};
-        body.densitySource      = description.density > 0.0 ? description.density : 0.0;
-        body.explicitMassSource = description.density > 0.0 ? 0.0 : description.mass;
     }
     body.awake = body.kind != BodyKind::Static;
 
@@ -500,19 +572,63 @@ bool stepPipeline(World &world, double fixedDeltaSeconds, StepScratch &scratch)
             }
             const std::uint64_t pairKey   = makePairKey(planeBody.handle, body.handle);
             PersistedManifold  &persisted = world.manifolds[pairKey];
-            persisted.pairKey             = pairKey;
-            persisted.bodyIndexA          = std::min(planeIndex, bodyIndex);
-            persisted.bodyIndexB          = std::max(planeIndex, bodyIndex);
-            persisted.normal              = fresh.normal;
-            persisted.ageSteps            = 0;
-            persisted.pointCount          = 0;
-            for (std::uint32_t pointIndex = 0; pointIndex < fresh.pointCount; ++pointIndex)
+            // Plane manifolds warm start exactly like the solid pairs: the
+            // fresh points match the persisted points by anchor proximity and
+            // inherit their accumulated normal and tangent impulses plus the
+            // tangent basis they were accumulated along. Plane contacts are
+            // the most common resting contacts in a scene, and rebuilding
+            // their points with zero impulses every step would re-converge
+            // them from scratch - the exact behavior the persistent manifold
+            // store exists to avoid.
+            PersistedContactPoint carried[4];
+            std::uint32_t         carriedCount = persisted.pointCount;
+            for (std::uint32_t pointIndex = 0; pointIndex < carriedCount; ++pointIndex)
+            {
+                carried[pointIndex] = persisted.points[pointIndex];
+            }
+            persisted.pairKey        = pairKey;
+            persisted.bodyIndexA     = std::min(planeIndex, bodyIndex);
+            persisted.bodyIndexB     = std::max(planeIndex, bodyIndex);
+            persisted.normal         = fresh.normal;
+            persisted.ageSteps       = 0;
+            persisted.pointCount     = 0;
+            const double matchRadius = std::max(settings.contactSlop * 4.0, 0.02);
+            const double matchRadiusSquared = matchRadius * matchRadius;
+            for (std::uint32_t freshIndex = 0; freshIndex < fresh.pointCount; ++freshIndex)
             {
                 PersistedContactPoint target;
-                target.anchorA                           = fresh.points[pointIndex].pointA;
-                target.anchorB                           = fresh.points[pointIndex].pointB;
-                target.tangent1                          = math::Vec3{};
-                target.tangent2                          = math::Vec3{};
+                target.anchorA            = fresh.points[freshIndex].pointA;
+                target.anchorB            = fresh.points[freshIndex].pointB;
+                target.normalImpulse      = 0.0;
+                target.tangentImpulse1    = 0.0;
+                target.tangentImpulse2    = 0.0;
+                double       bestDistance = matchRadiusSquared;
+                std::int32_t bestCarried  = -1;
+                for (std::uint32_t candidateIndex = 0; candidateIndex < carriedCount; ++candidateIndex)
+                {
+                    const double distanceA = math::lengthSquared(carried[candidateIndex].anchorA - target.anchorA);
+                    const double distanceB = math::lengthSquared(carried[candidateIndex].anchorB - target.anchorB);
+                    const double distance  = std::max(distanceA, distanceB);
+                    if (distance < bestDistance)
+                    {
+                        bestDistance = distance;
+                        bestCarried  = static_cast<std::int32_t>(candidateIndex);
+                    }
+                }
+                if (bestCarried >= 0)
+                {
+                    target.normalImpulse   = carried[bestCarried].normalImpulse;
+                    target.tangentImpulse1 = carried[bestCarried].tangentImpulse1;
+                    target.tangentImpulse2 = carried[bestCarried].tangentImpulse2;
+                    target.tangent1        = carried[bestCarried].tangent1;
+                    target.tangent2        = carried[bestCarried].tangent2;
+                    carried[bestCarried]   = carried[--carriedCount];
+                }
+                else
+                {
+                    target.tangent1 = math::Vec3{};
+                    target.tangent2 = math::Vec3{};
+                }
                 persisted.points[persisted.pointCount++] = target;
             }
         }
@@ -1035,7 +1151,7 @@ bool validateTriggerDescription(
     {
         return setFailure(PhysicsError::InvalidDescription);
     }
-    if (!math::isFinite(description.transform.position))
+    if (!math::isFinite(description.transform.position) || !math::isFinite(description.transform.rotation))
     {
         return setFailure(PhysicsError::InvalidDescription);
     }
@@ -1199,10 +1315,20 @@ bool rayCastWorldIgnoring(const World &world, const math::Vec3 &origin, const ma
         return false;
     }
     const math::Vec3 normalizedDirection = direction * (1.0 / directionLength);
-    const double     scaledMaximum       = maximumDistance * directionLength;
+    // The reach and the reported distance are both meters: the shape tests
+    // run against the normalized direction, so their raw distances already
+    // carry meters and the acceptance cap needs no scaling. (Scaling the
+    // cap and the result by the caller's direction magnitude would make an
+    // unnormalized direction reach |d| x further and report |d| x less than
+    // the true travel, contradicting the meters contract the header
+    // documents for "normalized internally".)
     bool             hit                 = false;
-    double           bestDistance        = scaledMaximum;
-    RayHit           bestHit;
+    double           bestDistance        = maximumDistance;
+    // Value-initialized: the whole record (padding included) starts defined,
+    // so the caller's byte image is fully defined whatever the field fill
+    // leaves (the memcmp-based determinism checks the module's contract
+    // invites rely on that).
+    RayHit           bestHit{};
     for (const Body &body : world.bodies)
     {
         bool skipBody = false;
@@ -1227,7 +1353,7 @@ bool rayCastWorldIgnoring(const World &world, const math::Vec3 &origin, const ma
             {
                 bestDistance     = distance;
                 bestHit.body     = body.handle;
-                bestHit.distance = distance / directionLength;
+                bestHit.distance = distance;
                 bestHit.point    = origin + normalizedDirection * distance;
                 bestHit.normal   = body.shape.planeNormal
                                  * (math::dot(body.shape.planeNormal, normalizedDirection) > 0.0 ? -1.0 : 1.0);
@@ -1273,7 +1399,7 @@ bool rayCastWorldIgnoring(const World &world, const math::Vec3 &origin, const ma
         {
             bestDistance     = distance;
             bestHit.body     = body.handle;
-            bestHit.distance = distance / directionLength;
+            bestHit.distance = distance;
             bestHit.point    = origin + normalizedDirection * distance;
             // Normal from the shape surface toward the ray origin.
             const math::Vec3 surfaceDelta = bestHit.point - body.transform.position;
@@ -1382,7 +1508,9 @@ bool sphereCastWorld(const World &world, const math::Vec3 &start, const math::Ve
     {
         return false;
     }
-    SweepHit result;
+    // Value-initialized so the whole record (padding included) starts
+    // defined - see fillWorldStatistics for the same rule.
+    SweepHit result{};
     result.body     = bestBody;
     result.distance = bestDistance;
     result.point    = start + direction * bestDistance;
@@ -1456,7 +1584,9 @@ std::uint32_t collideSpheresWorld(const World &world, const SphereOverlapQuery *
     for (std::uint32_t index = 0; index < queryCount; ++index)
     {
         const SphereOverlapQuery &query = queries[index];
-        SphereOverlapResult       result;
+        // Value-initialized so the whole record (padding included) starts
+        // defined - see fillWorldStatistics for the same rule.
+        SphereOverlapResult       result{};
         math::Vec3                normal;
         double                    depth = 0.0;
         BodyHandle                body  = invalidBody;
@@ -1478,7 +1608,17 @@ std::uint32_t collideSpheresWorld(const World &world, const SphereOverlapQuery *
 
 void fillWorldStatistics(const World &world, WorldStatistics &outStatistics)
 {
-    WorldStatistics statistics;
+    // The record's padding bytes are defined (zeroed) before the field fill:
+    // struct assignment into the caller's record copies members and would
+    // otherwise leave the gaps between the aligned fields carrying the
+    // caller's buffer contents, so two semantically identical statistic
+    // records could compare unequal byte for byte.
+    // Value-initialized so the record's padding bytes start defined: struct
+    // assignment into the caller's record copies members and would otherwise
+    // leave the gaps between the aligned fields carrying the caller's buffer
+    // contents, so two semantically identical statistic records could compare
+    // unequal byte for byte.
+    WorldStatistics statistics{};
     statistics.bodyCount = static_cast<std::uint32_t>(world.bodies.size());
     for (const Body &body : world.bodies)
     {

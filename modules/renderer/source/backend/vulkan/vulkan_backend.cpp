@@ -235,7 +235,9 @@ std::unique_ptr<RenderBackend> VulkanBackend::create(window::WindowHandle surfac
     DevicePreference devicePreference, bool frustumCullingEnabled, bool backFaceCullingEnabled,
     bool gpuTimestampsEnabled, std::uint32_t instanceStreamMegabytes, bool textureMipmapsEnabled, float anisotropyLevel,
     std::uint32_t msaaSamples, bool srgbOutput, std::uint32_t maximumTextures, std::uint32_t maximumMaterialSets,
-    std::size_t pipelineCacheMaxBytes, window::VulkanSurfaceCapability *vulkanSurface, RenderError *error,
+    std::size_t pipelineCacheMaxBytes, std::uint32_t stagingBlockMegabytes, std::uint32_t stagingPoolMegabytes,
+    std::uint32_t swapchainExtraImages, std::uint32_t materialExtensionBlocks, std::uint32_t acquireTimeoutMilliseconds,
+    window::VulkanSurfaceCapability *vulkanSurface, RenderError *error,
     SwapchainPresentMode presentMode)
 {
     auto backend                               = std::unique_ptr<VulkanBackend>(new VulkanBackend());
@@ -254,7 +256,14 @@ std::unique_ptr<RenderBackend> VulkanBackend::create(window::WindowHandle surfac
     backend->instanceBufferCapacity_ = static_cast<VkDeviceSize>(boundedInstanceStreamMb) * 1024ull * 1024ull;
 
     backend->device_
-        = VulkanDeviceContext::create(surface, validation, devicePreference, maxPendingUploads, vulkanSurface, error);
+        = VulkanDeviceContext::create(surface,
+            validation,
+            devicePreference,
+            maxPendingUploads,
+            static_cast<std::uint64_t>(stagingBlockMegabytes) * 1024ull * 1024ull,
+            static_cast<std::uint64_t>(stagingPoolMegabytes) * 1024ull * 1024ull,
+            vulkanSurface,
+            error);
     if (backend->device_ == nullptr)
     {
         return nullptr;
@@ -267,6 +276,11 @@ std::unique_ptr<RenderBackend> VulkanBackend::create(window::WindowHandle surfac
     backend->swapchain_ = std::make_unique<VulkanSwapchain>(*backend->device_, backend->device_->surface(), vsync);
     backend->swapchain_->setPresentMode(presentMode);
     backend->swapchain_->setSrgbOutput(backend->srgbOutput_);
+    // Presentation plumbing from the [renderer] keys (clamped at the
+    // reader): the images requested beyond the surface minimum, and the
+    // bounded acquire wait before a frame is skipped.
+    backend->swapchain_->setExtraImages(swapchainExtraImages);
+    backend->swapchain_->setAcquireTimeoutMilliseconds(acquireTimeoutMilliseconds);
     if (!backend->swapchain_->pickFormats())
     {
         std::fprintf(stderr, "renderer module: no supported surface/depth format\n");
@@ -384,7 +398,8 @@ std::unique_ptr<RenderBackend> VulkanBackend::create(window::WindowHandle surfac
             textureMipmapsEnabled,
             backend->anisotropyLevel_,
             maximumTextures,
-            maximumMaterialSets))
+            maximumMaterialSets,
+            materialExtensionBlocks))
     {
         reportError(error, RenderError::CreationFailed);
         return nullptr;
@@ -700,7 +715,12 @@ void VulkanBackend::abandonAcquiredImage(bool slotFenceWasReset)
         return;
     }
     frames_->resetImageAvailableSemaphore();
-    if (slotFenceWasReset && device_ != nullptr && device_->queue() != VK_NULL_HANDLE)
+    // Fence path only: the timeline path's slot fence stays at its initial
+    // signaled state (submissions signal the timeline semaphore alone), so
+    // the empty re-arm submit would be invalid usage against an already
+    // signaled fence - and nothing needs re-arming there.
+    if (slotFenceWasReset && device_ != nullptr && device_->queue() != VK_NULL_HANDLE
+        && device_->timelineSemaphore() == VK_NULL_HANDLE)
     {
         const VkFence fence = frames_->inFlightFence();
         if (fence != VK_NULL_HANDLE)
@@ -988,6 +1008,11 @@ void VulkanBackend::beginFrame(const FrameParameters &frame)
                 "renderer module: could not stage the reflection field; this frame keeps the previous one\n");
         }
     }
+    // The frame set's binding 2 refreshes here (the slot's fence has retired
+    // its previous submission): a resize or the neutral fallback rebinds this
+    // slot onto the view its own frame samples, never updating a set another
+    // slot's in-flight submission still binds.
+    resources_->refreshReflectionFieldBinding(frames_->currentFrame());
     const bool fieldUsable = fieldStaged
         || resources_->reflectionFieldCurrent(frames_->currentFrame(), pendingFieldRevision_);
 
@@ -1074,6 +1099,11 @@ void VulkanBackend::beginFrame(const FrameParameters &frame)
     }
     if (acquireResult == VK_ERROR_OUT_OF_DATE_KHR)
     {
+        // The dirty-path twin of the pending-export flush: this recreate
+        // destroys the readback buffer with any export the last endFrame
+        // recorded, so complete the file write first (the flush waits the
+        // recording slot's fence, which is exactly "the copy finished").
+        flushPendingExport(true);
         if (!swapchain_->recreate(pipeline_->dynamicRenderingEnabled() ? VK_NULL_HANDLE : pipeline_->renderPass(),
                 viewportWidth_,
                 viewportHeight_,
@@ -1147,7 +1177,15 @@ void VulkanBackend::beginFrame(const FrameParameters &frame)
         }
     }
     swapchain_->setImagesInFlight(imageIndex, useTimeline ? VK_NULL_HANDLE : frames_->inFlightFence());
-    frames_->resetFrameSlotFence();
+    // Fence path: unfence the slot just before resubmitting. Timeline path:
+    // the slot fence never participates (submissions signal the timeline
+    // semaphore alone and pass VK_NULL_HANDLE), and resetting it here would
+    // leave a fence nothing will ever signal - waitForAll's teardown wait
+    // would block forever.
+    if (!useTimeline)
+    {
+        frames_->resetFrameSlotFence();
+    }
 
     VkCommandBuffer                command = frames_->commandBuffer();
     const VkCommandBufferBeginInfo beginInfo{
@@ -1410,13 +1448,9 @@ void VulkanBackend::drawMesh(MeshHandle mesh, const float *modelMatrix, const Me
         const float     worldScale
             = std::sqrt(glm::dot(basisX, basisX) + glm::dot(basisY, basisY) + glm::dot(basisZ, basisZ));
         const float worldRadius = vulkanMesh->boundsRadius * worldScale;
-        for (const glm::vec4 &plane : frustumPlanes_)
+        if (sphereOutsideFrustum(frustumPlanes_.data(), worldCenter, worldRadius))
         {
-            const float signedDistance = glm::dot(plane, worldCenter);
-            if (std::isfinite(signedDistance) && signedDistance < -worldRadius)
-            {
-                return;
-            }
+            return;
         }
     }
 
@@ -1436,7 +1470,11 @@ void VulkanBackend::drawMesh(MeshHandle mesh, const float *modelMatrix, const Me
     push.emissive[3]          = material.unlit ? 1.0f : 0.0f;
     push.cloth[0]             = glm::clamp(material.sheenFactor, 0.0f, 1.0f);
     push.cloth[1]             = material.doubleSided ? 1.0f : 0.0f;
-    push.cloth[2]             = glm::clamp(material.alphaCutoff, 0.0f, 1.0f);
+    // Alpha cutout applies to opaque textured draws only (the material
+    // contract and the headless rasterizer's gate): transparent draws blend
+    // by texel alpha, so their cutoff stays 0 or the shader would discard
+    // texels the CPU backend composites.
+    push.cloth[2]             = material.opacity < 1.0f ? 0.0f : glm::clamp(material.alphaCutoff, 0.0f, 1.0f);
     push.cloth[3]             = glm::clamp(material.opacity, 0.0f, 1.0f);
     if (!hasLastPushConstants_ || std::memcmp(&push, &lastPushConstants_, sizeof(PushConstants)) != 0)
     {
@@ -1543,15 +1581,7 @@ std::uint32_t VulkanBackend::streamInstanceMatrices(bool boundsValid, float boun
         const float     worldScale
             = std::sqrt(glm::dot(basisX, basisX) + glm::dot(basisY, basisY) + glm::dot(basisZ, basisZ));
         const float worldRadius = boundsRadius * worldScale;
-        for (const glm::vec4 &plane : frustumPlanes_)
-        {
-            const float signedDistance = glm::dot(plane, worldCenter);
-            if (std::isfinite(signedDistance) && signedDistance < -worldRadius)
-            {
-                return false;
-            }
-        }
-        return true;
+        return !sphereOutsideFrustum(frustumPlanes_.data(), worldCenter, worldRadius);
     };
 
     for (std::uint32_t index = 0; index < instanceCount; ++index)
@@ -1688,7 +1718,9 @@ void VulkanBackend::drawMeshInstances(
         push.emissive[3]          = material.unlit ? 1.0f : 0.0f;
         push.cloth[0]             = glm::clamp(material.sheenFactor, 0.0f, 1.0f);
         push.cloth[1]             = material.doubleSided ? 1.0f : 0.0f;
-        push.cloth[2]             = glm::clamp(material.alphaCutoff, 0.0f, 1.0f);
+        // Alpha cutout applies to opaque textured draws only (see
+        // drawMesh's push block).
+        push.cloth[2]             = material.opacity < 1.0f ? 0.0f : glm::clamp(material.alphaCutoff, 0.0f, 1.0f);
         push.cloth[3]             = glm::clamp(material.opacity, 0.0f, 1.0f);
         if (!hasLastPushConstants_ || std::memcmp(&push, &lastPushConstants_, sizeof(PushConstants)) != 0)
         {
@@ -1782,15 +1814,7 @@ void VulkanBackend::drawMeshInstances(
             const float     worldScale
                 = std::sqrt(glm::dot(basisX, basisX) + glm::dot(basisY, basisY) + glm::dot(basisZ, basisZ));
             const float worldRadius = vulkanMesh->boundsRadius * worldScale;
-            for (const glm::vec4 &plane : frustumPlanes_)
-            {
-                const float signedDistance = glm::dot(plane, worldCenter);
-                if (std::isfinite(signedDistance) && signedDistance < -worldRadius)
-                {
-                    return false;
-                }
-            }
-            return true;
+            return !sphereOutsideFrustum(frustumPlanes_.data(), worldCenter, worldRadius);
         };
         std::uint32_t skipped = 0;
         for (std::uint32_t index = 0; index < instanceCount; ++index)
@@ -1852,13 +1876,9 @@ void VulkanBackend::drawFur(MeshHandle mesh, const float *modelMatrix, const Mes
         const float     worldScale
             = std::sqrt(glm::dot(basisX, basisX) + glm::dot(basisY, basisY) + glm::dot(basisZ, basisZ));
         const float worldRadius = (vulkanMesh->boundsRadius + std::max(params.furHeight, 0.0f)) * worldScale;
-        for (const glm::vec4 &plane : frustumPlanes_)
+        if (sphereOutsideFrustum(frustumPlanes_.data(), worldCenter, worldRadius))
         {
-            const float signedDistance = glm::dot(plane, worldCenter);
-            if (std::isfinite(signedDistance) && signedDistance < -worldRadius)
-            {
-                return;
-            }
+            return;
         }
     }
 
@@ -2094,15 +2114,7 @@ void VulkanBackend::drawFurInstances(MeshHandle mesh, const float *modelMatrices
             const float     worldScale
                 = std::sqrt(glm::dot(basisX, basisX) + glm::dot(basisY, basisY) + glm::dot(basisZ, basisZ));
             const float worldRadius = vulkanMesh->boundsRadius * worldScale;
-            for (const glm::vec4 &plane : frustumPlanes_)
-            {
-                const float signedDistance = glm::dot(plane, worldCenter);
-                if (std::isfinite(signedDistance) && signedDistance < -worldRadius)
-                {
-                    return false;
-                }
-            }
-            return true;
+            return !sphereOutsideFrustum(frustumPlanes_.data(), worldCenter, worldRadius);
         };
         std::uint32_t skipped = 0;
         for (std::uint32_t index = 0; index < instanceCount; ++index)
@@ -2140,7 +2152,6 @@ bool VulkanBackend::createInstanceBuffers()
     {
         return false;
     }
-    instanceBuffers_.resize(framesInFlight_);
     constexpr VkDeviceSize minimumCapacity = 1ull * 1024ull * 1024ull;
     constexpr float        identity[16]    = {
         1.0f,
@@ -2163,6 +2174,12 @@ bool VulkanBackend::createInstanceBuffers()
 
     while (true)
     {
+        // The retry loop destroys and clears the vector on failure, so the
+        // slots must be re-established at the top of every iteration: an
+        // empty vector would leave the allocation loop with nothing to
+        // allocate for and report success with zero instance buffers (the
+        // draw paths would then index the empty vector).
+        instanceBuffers_.resize(framesInFlight_);
         bool allocationSucceeded = true;
         for (InstanceBuffer &buffer : instanceBuffers_)
         {
@@ -2542,9 +2559,15 @@ void VulkanBackend::resumeDrawingScope(VkCommandBuffer command)
     vkCmdSetScissor(command, 0, 1, &scissor);
     drawingScopeActive_ = true;
 
+    // The binding caches reset exactly as beginFrame does (the comment above
+    // the resume's own rebinds): the base CCW mesh pipeline is what the
+    // resume rebinds, so the winding cache entry must say so too - a stale
+    // CW entry from before the suspension makes the next CW-winding draw skip
+    // its pipeline bind and render through the CCW variant (culling flips).
     lastBoundPipeline_          = BoundPipeline::Mesh;
     lastMeshDepthWrite_         = true;
     lastMeshTwoSided_           = false;
+    lastMeshCwWinding_          = false;
     lastMeshTransparent_        = false;
     hasLastPushConstants_       = false;
     hasLastFurPushConstants_    = false;
@@ -2719,6 +2742,11 @@ void VulkanBackend::retireOverlayBuffers(std::uint32_t frameIndex)
         device_->destroyBuffer(retired.buffer, retired.allocation);
     }
     buffers.retired.clear();
+    // The slot's previous command buffer completed during the fence wait, so
+    // every draw that read the bump-allocated ranges is done: the next
+    // frame's calls start from offset 0 again.
+    buffers.vertexCursor = 0;
+    buffers.indexCursor  = 0;
 }
 
 // Overlay pass: copies the vertices/indices into this frame slot's scratch
@@ -2741,14 +2769,26 @@ void VulkanBackend::drawOverlay(const OverlayDrawData &data)
     const std::uint32_t frameIndex  = frames_->currentFrame();
     const VkDeviceSize  vertexBytes = static_cast<VkDeviceSize>(data.vertexCount) * sizeof(OverlayVertex);
     const VkDeviceSize  indexBytes  = static_cast<VkDeviceSize>(data.indexCount) * sizeof(std::uint32_t);
-    if (!ensureOverlayBuffers(frameIndex, vertexBytes, indexBytes))
-        return;
     OverlayBuffer &buffers = overlayBuffers_[frameIndex];
-    std::memcpy(buffers.vertexMapping, data.vertices, static_cast<std::size_t>(vertexBytes));
-    std::memcpy(buffers.indexMapping, data.indices, static_cast<std::size_t>(indexBytes));
-    if (!device_->flushAllocation(buffers.vertexAllocation, 0, vertexBytes)
-        || !device_->flushAllocation(buffers.indexAllocation, 0, indexBytes))
+    // Bump-allocate this call's ranges after the previous calls' data (the
+    // cursors reset at the slot's beginFrame, once its fence proved the
+    // previous command buffer complete): a repeated copy at offset 0 would
+    // overwrite the data an earlier call's recorded draws still reference at
+    // submit. The index base stays 4-byte aligned - vkCmdBindIndexBuffer's
+    // offset must be a multiple of the index type's size.
+    const VkDeviceSize vertexBase = buffers.vertexCursor;
+    const VkDeviceSize indexBase  = (buffers.indexCursor + 3u) & ~static_cast<VkDeviceSize>(3u);
+    if (!ensureOverlayBuffers(frameIndex, vertexBase + vertexBytes, indexBase + indexBytes))
         return;
+    std::memcpy(static_cast<std::uint8_t *>(buffers.vertexMapping) + vertexBase, data.vertices,
+        static_cast<std::size_t>(vertexBytes));
+    std::memcpy(static_cast<std::uint8_t *>(buffers.indexMapping) + indexBase, data.indices,
+        static_cast<std::size_t>(indexBytes));
+    if (!device_->flushAllocation(buffers.vertexAllocation, vertexBase, vertexBytes)
+        || !device_->flushAllocation(buffers.indexAllocation, indexBase, indexBytes))
+        return;
+    buffers.vertexCursor = vertexBase + vertexBytes;
+    buffers.indexCursor  = indexBase + indexBytes;
 
     VkCommandBuffer     command = frames_->commandBuffer();
     const VkExtent2D    extent  = swapchain_->extent();
@@ -2773,6 +2813,14 @@ void VulkanBackend::drawOverlay(const OverlayDrawData &data)
     hasLastBoundInstanceBuffer_ = false;
     hasLastPushConstants_       = false;
     hasLastFurPushConstants_    = false;
+    // The overlay layout's set 0 differs from the mesh layout's set 0, so
+    // binding the overlay's texture set disturbs every previously bound set
+    // above it - sets 1 AND 2. The extension-offset cache must reset with
+    // the rest: a later mesh draw whose offset equals the cached one would
+    // otherwise skip the set-2 rebind and draw with no extension block
+    // bound (the offset is a dynamic offset INTO the set, not the set
+    // itself, so a matching offset says nothing about the binding).
+    lastMaterialExtensionOffset_ = 0xFFFFFFFFu;
     const float scale[2]     = {2.0f / data.displaySize[0], 2.0f / data.displaySize[1]};
     const float translate[2] = {-1.0f - data.displayPosition[0] * scale[0], -1.0f - data.displayPosition[1] * scale[1]};
     const float pushConstants[4] = {scale[0], scale[1], translate[0], translate[1]};
@@ -2783,9 +2831,12 @@ void VulkanBackend::drawOverlay(const OverlayDrawData &data)
         sizeof(pushConstants),
         pushConstants);
 
-    const VkDeviceSize bufferOffset = 0;
-    vkCmdBindVertexBuffers(command, 0, 1, &buffers.vertexBuffer, &bufferOffset);
-    vkCmdBindIndexBuffer(command, buffers.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+    // Each call binds its own bump-allocated range as the base: the command
+    // buffer's recorded vertex offsets and index offsets are relative to it.
+    const VkDeviceSize vertexBindOffset = vertexBase;
+    const VkDeviceSize indexBindOffset  = indexBase;
+    vkCmdBindVertexBuffers(command, 0, 1, &buffers.vertexBuffer, &vertexBindOffset);
+    vkCmdBindIndexBuffer(command, buffers.indexBuffer, indexBindOffset, VK_INDEX_TYPE_UINT32);
     const VkViewport viewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
     vkCmdSetViewport(command, 0, 1, &viewport);
 
@@ -2805,8 +2856,8 @@ void VulkanBackend::drawOverlay(const OverlayDrawData &data)
                 0,
                 sizeof(pushConstants),
                 pushConstants);
-            vkCmdBindVertexBuffers(command, 0, 1, &buffers.vertexBuffer, &bufferOffset);
-            vkCmdBindIndexBuffer(command, buffers.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdBindVertexBuffers(command, 0, 1, &buffers.vertexBuffer, &vertexBindOffset);
+            vkCmdBindIndexBuffer(command, buffers.indexBuffer, indexBindOffset, VK_INDEX_TYPE_UINT32);
             vkCmdSetViewport(command, 0, 1, &viewport);
         }
         if (draw.elementCount == 0 || draw.indexOffset > data.indexCount
@@ -3005,7 +3056,20 @@ void VulkanBackend::endFrame()
     }
 
     frames_->endGpuTiming();
-    vkEndCommandBuffer(command);
+    if (vkEndCommandBuffer(command) != VK_SUCCESS)
+    {
+        // The command buffer is in the invalid state: submitting it would be
+        // a spec violation (it must be in the executable state), so abandon
+        // the acquired image exactly like the failed-submit path below (the
+        // slot's fence was reset by beginFrame with no submission to signal
+        // it, and the acquire-side semaphore is left signaled with no
+        // waiter).
+        std::fprintf(stderr, "renderer module: could not end the frame command buffer\n");
+        abandonAcquiredImage(true);
+        frameActive_ = false;
+        swapchain_->markDirty();
+        return;
+    }
 
     const VkPipelineStageFlags waitStage       = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     const VkSemaphore          waitSemaphore   = frames_->imageAvailableSemaphore();
@@ -3138,9 +3202,14 @@ std::uint32_t VulkanBackend::deferredDestroySlot() const
 
 void VulkanBackend::destroyMesh(MeshHandle mesh)
 {
+    // Invalid handles are ignored (the capability contract): falling through
+    // would run the full quiet path (device idle + slot fences + upload
+    // drain) for a no-op.
+    if (mesh == invalidMesh)
+        return;
     // Defer while a frame is recorded so the GPU stops using the buffers
     // first; the else branch waits for the device before immediate teardown.
-    if (mesh != invalidMesh && !deferredDestroys_.empty())
+    if (!deferredDestroys_.empty())
         deferredDestroys_[deferredDestroySlot()].push_back({mesh, invalidTexture});
     else
     {
@@ -3167,7 +3236,11 @@ BlockTextureFormatSupport VulkanBackend::blockFormatSupport() const
 
 void VulkanBackend::destroyTexture(TextureHandle texture)
 {
-    if (texture != invalidTexture && !deferredDestroys_.empty())
+    // Invalid handles are ignored (the capability contract): falling through
+    // would run the full quiet path for a no-op.
+    if (texture == invalidTexture)
+        return;
+    if (!deferredDestroys_.empty())
         deferredDestroys_[deferredDestroySlot()].push_back({invalidMesh, texture});
     else
     {

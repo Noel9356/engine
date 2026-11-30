@@ -1,12 +1,12 @@
 # physics_fluid configuration
 
-All keys live in the `[physics_fluid]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them. `module.toml` mirrors every key under `config_keys` for documentation; the kernel validates known keys for engine sections and plugin manifests only, so unknown `[physics_fluid]` keys are silently accepted.
+All keys live in the `[physics_fluid]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them. `module.toml` mirrors the keys under `config_keys`, and the kernel feeds that list into its unknown-key validation.
 
 Every value is read once in `construct()`; the module does not follow configuration reloads. Keys are listed alphabetically.
 
 | Key | Type | Valid range / values | Default | Effect |
 | --- | --- | --- | --- | --- |
-| `physics_fluid.fixed_rate_hz` | number | [1, 1000] | `60.0` | Fixed step rate (steps per second) used by `simulate`'s accumulator. `step` callers choose their own delta and must keep it constant. |
+| `physics_fluid.fixed_rate_hz` | number | [10, 1000] | `60.0` | Fixed step rate (steps per second) used by `simulate`'s accumulator. `step` callers choose their own delta and must keep it constant. |
 | `physics_fluid.maximum_fluids` | integer | 1 - 4096 | `16` | Maximum concurrently existing fluids. |
 | `physics_fluid.maximum_particles` | integer | 1 - 10000000 | `500000` | Module-wide particle budget shared by all fluids. |
 | `physics_fluid.maximum_particles_per_fluid` | integer | 1 - 1000000 | `50000` | Largest particle count one fluid accepts (checked per `addParticles` call and in total). |
@@ -23,7 +23,7 @@ Every value is read once in `construct()`; the module does not follow configurat
 | `physics_fluid.lod_procedural_threshold` | number | (0, 1] | `0.25` | Boundary between Simplified and Procedural. |
 | `physics_fluid.lod_simplified_threshold` | number | (0, 1] | `0.5` | Boundary between Full and Simplified. |
 | `physics_fluid.maximum_velocity` | number | (0, 10000] | `30.0` | Stability clamp in meters per second: every substep rescales any faster particle's velocity down to this magnitude. |
-| `physics_fluid.maximum_neighbors_per_particle` | integer | 8 - 4096 | `128` | Cap on neighbors one particle's SPH passes read per substep: the shared spatial hash collects at most this many candidates per particle, so a degenerately dense cluster costs a bounded neighbor list (and a bounded force pass) instead of an unbounded one. |
+| `physics_fluid.maximum_neighbors_per_particle` | integer | 8 - 4096 | `128` | Cap on neighbors one particle's SPH passes read per substep: the shared spatial hash distance-filters the cell walk against the interaction radius and collects at most this many in-support neighbors per particle, so a degenerately dense cluster costs a bounded neighbor list (and a bounded force pass) instead of an unbounded one. |
 | `physics_fluid.substeps_per_step` | integer | 1 - 64 | `4` | SPH substeps per fixed step (spatial-hash rebuild, density, forces, integration, and collision run per substep). More substeps shorten the integration interval at proportional cost. |
 
 ## Out-of-range and invalid values

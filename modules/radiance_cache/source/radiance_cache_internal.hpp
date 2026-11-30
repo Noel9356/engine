@@ -151,6 +151,12 @@ struct GiSettings
     // lowers the texel density until the set fits, bounding the per-surface
     // memory a single registered mesh can claim (cards.max_texels_per_surface).
     std::uint64_t maxTexelsPerSurface        = 524288;
+    // Card-texel depth acceptance base of the surface-cache reads (Lumen's
+    // |texelDepth - hit| rule; see cards.texel_depth_tolerance): a stored texel
+    // whose depth disagrees with the query by more than the tolerance plus a
+    // slope term is rejected, so too loose a value leaks radiance through
+    // thin geometry and too tight a value starves grazing hits.
+    float         texelDepthTolerance        = 0.25f;
     std::uint64_t captureTexelsPerFrame      = 262144;
     std::uint64_t directTexelsPerFrame       = 65536;
     std::uint64_t indirectTexelsPerFrame     = 65536;
@@ -214,6 +220,23 @@ struct GiSettings
     float         gatherProbeTemporalBlend   = 0.9f;
     std::uint32_t gatherSpatialFilter        = 3;
     float         gatherPlaneDepthTolerance  = 0.35f;
+    // Contact-occlusion band of the exported gather field (see
+    // gather.contact_radius_m): the radius around a shaded point within
+    // which a surface meeting the probe rays closes the hemisphere (the
+    // tight dark seams at surface meet lines); room-scale geometry beyond
+    // it is the irradiance's job, not the occlusion channel.
+    float         gatherContactRadius        = 0.6f;
+    // Disocclusion gate of the gather's temporal reprojection (see
+    // gather.temporal_depth_tolerance): a reprojected history texel whose
+    // relative depth changed by more than this fraction is rejected as a
+    // different surface. Smaller catches disocclusions faster (more
+    // ghosting suppressed); larger keeps history longer on curved motion.
+    float         gatherTemporalDepthTolerance = 0.2f;
+    // Depth falloff of the bilateral spatial filter (see
+    // gather.bilateral_depth_falloff): the exponential weight's relative
+    // scale and absolute floor per neighbor, so the filter smears within a
+    // surface but stops at depth edges.
+    float         gatherBilateralDepthFalloff = 0.05f;
     // Probe-interpolation footprint radius in probe cells (see
     // gather.interpolation_radius): the pixel loop blends the
     // (2r+1)x(2r+1) neighborhood's SH2 under the depth-plane and
@@ -236,13 +259,19 @@ struct GiSettings
     float         causticsFootprintMinM       = 0.02f;
     float         causticsFootprintMaxM       = 0.75f;
     bool          causticsEmissiveSources     = true;
+    // Frames the caustic decay pass keeps fading the deposited irradiance
+    // after the last photon deposit (see caustics.decay_frames): the
+    // fade-out time of a caustic whose source moved away, and the idle cost
+    // the pass pays while nothing deposits. 0 commits the last deposit
+    // without a fade.
+    std::uint32_t causticsDecayFrames        = 256;
     std::uint32_t debugInternalWidth         = 320;
     std::uint32_t debugInternalHeight        = 180;
     std::uint32_t referenceSamples           = 64;
     std::uint32_t referenceBounces           = 4;
     bool          debugIncludeAmbient        = false;
     bool          continuousGather           = false;
-    std::uint32_t exportGatherFrames         = 16;
+    std::uint32_t exportGatherFrames         = 24;
     // Diagnostic dump of the exported gather field (debug.export_field_prefix):
     // when non-empty, every publish writes <prefix>_irradiance/_occlusion/_validity.ppm
     // (overwritten each publish, so the final files are the last publish).
@@ -802,6 +831,7 @@ struct GiPipelineState
     std::vector<std::uint32_t>  scratchCausticEmissiveCards; // flat card indices with emission
     std::vector<glm::vec3>      scratchCausticFrame;        // per-flat-texel frame energy estimate
     std::vector<std::uint64_t>  scratchCausticTouched;      // flat texel indices deposited this frame
+    std::vector<float>          scratchCausticBeamAreas;    // per-transmitter projected areas (beam assignment)
     // Caustics pass bookkeeping: the emitter-card list and transmitter list
     // rebuild when the registry changes; causticsDecayFrames keeps the
     // decay/commit pass alive this many frames after the last deposit (a
@@ -885,6 +915,70 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler);
 bool sampleSurfaceCausticsIrradiance(
     const GiPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position, const glm::vec3 &normal,
     glm::vec3 &outIrradiance);
+
+// ---- caustics read snapshot ----------------------------------------------------------
+
+// The read side of sampleCausticsIrradiance never waits on a running
+// evaluate (the capability contract), so the sampler cannot walk the live
+// pipeline state: evaluate publishes an immutable caustics snapshot after the
+// photon commit, and the sampler reads it under its own tiny mutex exactly
+// like copyProbes reads the probe snapshot. The snapshot carries, per
+// receiver surface, the transform data and the per-card fields the sampler
+// reads, with only the caustics-relevant texel arrays (depthTexels and
+// causticIrradiance) copied - the lighting arrays stay behind the module
+// mutex with the rest of the state.
+struct GiCausticCardSnapshot
+{
+    glm::vec3     origin{0.0f};
+    glm::vec3     axisW{0.0f, 0.0f, 1.0f};
+    float         width    = 1.0f;
+    float         height   = 1.0f;
+    float         depth    = 1.0f;   // thickness of the bounds along -axisW (local units)
+    float         nearBias = 1.0e-3f;
+    std::uint32_t axisIndex  = 2;   // local axis that axisW lies on (0..2)
+    std::uint32_t texelWidth = 4;
+    std::uint32_t texelHeight = 4;
+    std::uint32_t layers      = 1;
+
+    std::vector<float>     depthTexels;
+    std::vector<glm::vec3> causticIrradiance;
+
+    std::size_t planeTexels() const
+    {
+        return static_cast<std::size_t>(texelWidth) * texelHeight;
+    }
+};
+
+struct GiCausticSurfaceSnapshot
+{
+    glm::mat4 inverseTransform{1.0f};
+    glm::mat3 linear{1.0f};
+    glm::vec3 axisScale{1.0f};
+    glm::vec3 worldMin{0.0f};
+    glm::vec3 worldMax{0.0f};
+    std::vector<GiCausticCardSnapshot> cards;
+};
+
+struct GiCausticsSnapshot
+{
+    std::vector<GiCausticSurfaceSnapshot> receivers;
+    std::uint64_t                         version = 0;
+    // Card-texel depth acceptance the snapshot sampler gates with (copied
+    // from the settings at publish time, so the read side never touches the
+    // settings the module mutex guards).
+    float                                  texelDepthTolerance = 0.25f;
+};
+
+// Copies the caustic-relevant state of every receiver surface (opacity >= 1,
+// causticReceiver flag set) into the snapshot; called with the module mutex
+// held after the frame's photon commit, so the copy sees settled state.
+void buildCausticsSnapshot(const GiPipelineState &state, GiCausticsSnapshot &snapshot);
+
+// The snapshot twin of sampleSurfaceCausticsIrradiance: the same card-texel
+// bilinear, depth-gated read over the published receiver data.
+bool sampleCausticsSurfaceIrradiance(
+    const GiCausticSurfaceSnapshot &surface, float texelDepthTolerance, const glm::vec3 &position,
+    const glm::vec3 &normal, glm::vec3 &outIrradiance);
 
 // ---- pipeline.cpp ------------------------------------------------------------------
 

@@ -134,10 +134,16 @@ void FrameInputs::pushProbeGrid(RenderBackend &backend, const radiance_cache::Ra
                       &probeHeader,
                       &version)
                 : 0;
+            // copyProbes publishes the provider's whole header on every
+            // call, which would restore the unclamped probe count and leave
+            // the borrowed array (maxGiProbes entries) described as larger
+            // than it is; the count goes back to what was actually copied so
+            // the header and the array stay a consistent pair.
+            probeHeader.probeCount = copied;
             GiProbeGrid grid;
             grid.header     = probeHeader;
             grid.probes     = probeScratch.data();
-            grid.probeCount = std::min(copied, probeHeader.probeCount);
+            grid.probeCount = copied;
             backend.setProbeGrid(grid);
             probeGridVersion     = version;
             probeGridInitialized = true;
@@ -157,11 +163,10 @@ void FrameInputs::pushProbeGrid(RenderBackend &backend, const radiance_cache::Ra
         probeGridInitialized  = false;
         probeGridLastEnabled = false;
     }
-    if (!probeGridInitialized)
-    {
-        backend.setProbeGrid(GiProbeGrid{});
-        probeGridInitialized = true;
-    }
+    // A feed that was never live pushes nothing here: the backend's
+    // constructed state is the empty grid already, and a fresh empty push
+    // would immediately re-arm the initialized marker a disable just reset,
+    // defeating the re-enable re-push above.
 }
 
 void FrameInputs::pushReflectionField(
@@ -249,11 +254,10 @@ void FrameInputs::pushReflectionField(
         reflectionFieldInitialized  = false;
         reflectionFieldLastEnabled = false;
     }
-    if (!reflectionFieldInitialized)
-    {
-        backend.setReflectionField(ReflectionField{});
-        reflectionFieldInitialized = true;
-    }
+    // A feed that was never live pushes nothing here: the backend's
+    // constructed state is the empty field already (the no-op re-push would
+    // re-arm the initialized marker a disable just reset, defeating the
+    // re-enable re-push above).
 }
 
 void FrameInputs::pushGatherField(RenderBackend &backend, const radiance_cache::RadianceGatherCapability *gather, bool enabled)
@@ -338,11 +342,10 @@ void FrameInputs::pushGatherField(RenderBackend &backend, const radiance_cache::
         gatherFieldInitialized  = false;
         gatherFieldLastEnabled = false;
     }
-    if (!gatherFieldInitialized)
-    {
-        backend.setGatherField(GatherField{});
-        gatherFieldInitialized = true;
-    }
+    // A feed that was never live pushes nothing here: the backend's
+    // constructed state is the empty field already (the no-op re-push would
+    // re-arm the initialized marker a disable just reset, defeating the
+    // re-enable re-push above).
 }
 
 } // namespace renderer

@@ -1,12 +1,18 @@
 # input_actions lua bridge
 
-The input_actions module installs an `input_actions.*` Lua function namespace into every script runtime the engine hosts. Scripts create prioritized action contexts, define actions and bind them to device controls, feed raw device events, advance the frame, and read action state. The bridge is optional: without `script_runtime` the C++ `input_actions` capability works unchanged and scripts never see the `input_actions` table.
+The input_actions module installs an `input_actions.*` Lua function namespace into every script runtime the engine hosts. Scripts create prioritized action contexts, define actions and bind them to device controls, feed raw device events, advance the frame, and read action state.
+
+The bridge is optional: without `script_runtime` the C++ `input_actions` capability works unchanged and scripts never see the `input_actions` table.
 
 ## Installation
 
-The module declares `optional_capabilities = ["script_runtime"]`. In `construct()` (source/input_actions.cpp) it acquires the capability when present and registers `initializeInputActionsLuaRuntime` (source/lua_bridge.cpp) through `registerRuntimeInitializer`. script_runtime runs the initializer once per runtime - including runtimes created before registration - so every runtime receives the same fourteen `input_actions.*` functions. Unregistering at module shutdown stops future applications.
+This section explains how the bridge attaches to script runtimes.
+
+The module declares `script_runtime` (alongside `window`) in its optional capabilities. In `construct()` (source/input_actions.cpp) it acquires the capability when present and registers `initializeInputActionsLuaRuntime` (source/lua_bridge.cpp) through `registerRuntimeInitializer`. script_runtime runs the initializer once per runtime — including runtimes created before registration — so every runtime receives the same fourteen `input_actions.*` functions. Unregistering at module shutdown stops future applications.
 
 ## Values and errors
+
+These rules define how values cross the script boundary and how failures surface.
 
 - Context and action handles are numbers; `0` (`invalidInputContext` / `invalidInputAction`) means "none" and is never handed out. Creation functions return `nil` instead of a handle when the request is refused (unknown context, capacity caps).
 - Numbers must be finite; integer-typed arguments must be integral. `priority` is a signed integer (higher wins); `device`, `code`, and `component` are non-negative integers.
@@ -21,7 +27,7 @@ For touch bindings, `code` is a contact id or `0xffffffff` for `anyTouchContact`
 
 ## Function reference
 
-Functions are listed alphabetically.
+The table lists every `input_actions.*` function alphabetically.
 
 | Function | Arguments | Returns | Notes |
 | --- | --- | --- | --- |
@@ -42,12 +48,16 @@ Functions are listed alphabetically.
 
 ## Limits
 
-- script_runtime caps apply per runtime: at most `script_runtime.maximum_native_functions` (default 256) registered functions - the bridge registers 14 - at most `maximum_native_arguments` (default 32) per call (the widest is `input_actions.bind_action` with 10) and at most `maximum_native_results` (default 16) per call (the widest is `input_actions.action_state` with 5).
+These caps bound the bridge per runtime, its threading behavior, and its object counts.
+
+- script_runtime caps apply per runtime: at most `script_runtime.maximum_native_functions` (default 256) registered functions — the bridge registers 14 — at most `maximum_native_arguments` (default 32) per call (the widest is `input_actions.bind_action` with 10) and at most `maximum_native_results` (default 16) per call (the widest is `input_actions.binding_at` with 8).
 - The module serializes every capability entry with one mutex, so script calls interleave safely with native calls (window/input producer, frame loop) and see one coherent state.
 - Context, action, binding, device, and per-device control counts are bounded by the `[input_actions]` configuration keys; refused requests return `nil` / `false`.
 - Events fed from a script participate in the same per-frame consumption rules as producer events: feed events before `advance_frame`, and read states after it.
 
 ## Example
+
+This script builds a keyboard-driven movement action and polls it each frame:
 
 ```lua
 local gameplay = input_actions.create_context("gameplay", 10, true, true)

@@ -156,6 +156,14 @@ std::string_view stackError(lua_State *state) noexcept;
 // and other untagged failures.
 ScriptError classifyError(RuntimeRecord &runtime, ScriptError fallback) noexcept;
 
+// Closes one protected execute/call: removes the count hook, and on failure
+// classifies the error (tagged category first, then `fallback`), copies the
+// Lua error message into the caller's buffer, and pops it; on success writes
+// the empty-error-text contract (errorText "" and outRequired 1). Returns the
+// boolean result the capability entry reports.
+bool finishProtectedCall(RuntimeRecord &runtime, int callResult, ScriptError fallback, ScriptError *error,
+    char *errorText, std::uint32_t errorCapacity, std::uint32_t *errorRequired) noexcept;
+
 // Resolve a dotted global path without invoking Lua metamethods. The function
 // leaves the final value on the stack; missing or non-table namespace segments
 // restore the original stack top and return false.

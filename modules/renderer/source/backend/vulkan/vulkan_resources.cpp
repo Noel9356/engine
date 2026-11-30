@@ -43,7 +43,8 @@ namespace renderer
 bool VulkanResources::create(const VulkanDeviceContext &device, std::uint32_t framesInFlight,
     VkDescriptorSetLayout frameSetLayout, VkDescriptorSetLayout materialSetLayout,
     VkDescriptorSetLayout materialExtensionSetLayout, bool mipmapsEnabled,
-    float anisotropyLevel, std::uint32_t maximumTextures, std::uint32_t maximumMaterialSets)
+    float anisotropyLevel, std::uint32_t maximumTextures, std::uint32_t maximumMaterialSets,
+    std::uint32_t materialExtensionBlocks)
 {
     constexpr std::uint32_t maximumDescriptorMaterialSets
         = std::numeric_limits<std::uint32_t>::max() / 6u - 1u;
@@ -116,11 +117,16 @@ bool VulkanResources::create(const VulkanDeviceContext &device, std::uint32_t fr
     materialExtensionMappings_.resize(framesInFlight, nullptr);
     materialExtensionSets_.resize(framesInFlight, VK_NULL_HANDLE);
     materialExtensionTuples_.resize(framesInFlight);
-    materialExtensionCursors_.resize(framesInFlight, 0);
+    // The configured ring capacity (renderer.material_extension_blocks,
+    // clamped at the reader).
+    materialExtensionCapacity_ = materialExtensionBlocks;
+    // The cursor's one-slot offset keeps block zero reserved (the all-off
+    // default extension-less materials bind); beginFrame's reset re-arms it.
+    materialExtensionCursors_.resize(framesInFlight, 1u);
     for (std::uint32_t index = 0; index < framesInFlight; ++index)
     {
-        materialExtensionTuples_[index].resize(kMaterialExtensionCapacity);
-        if (!device.createBuffer(static_cast<VkDeviceSize>(materialExtensionStride_) * kMaterialExtensionCapacity,
+        materialExtensionTuples_[index].resize(materialExtensionCapacity_);
+        if (!device.createBuffer(static_cast<VkDeviceSize>(materialExtensionStride_) * materialExtensionCapacity_,
                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                 BufferMemoryIntent::HostSequentialWrite,
                 &materialExtensionBuffers_[index],
@@ -135,9 +141,17 @@ bool VulkanResources::create(const VulkanDeviceContext &device, std::uint32_t fr
             return false;
         }
         // Block zero is the all-off default every extension-less material
-        // binds (fog off, mottle off, detail off).
+        // binds (fog off, mottle off, detail off). The ring is host-visible
+        // but only PREFERENTIALLY host-coherent, so the write needs the same
+        // explicit flush every other mapped buffer in the backend takes -
+        // non-coherent placements would otherwise leave the block stale.
         MaterialExtensionBlock neutral{};
         std::memcpy(materialExtensionMappings_[index], &neutral, sizeof(neutral));
+        if (!device.flushAllocation(materialExtensionAllocations_[index], 0, materialExtensionStride_))
+        {
+            std::fprintf(stderr, "renderer module: could not flush the material extension buffer\n");
+            return false;
+        }
     }
 
     frameUniformBuffers_.resize(framesInFlight, VK_NULL_HANDLE);
@@ -188,8 +202,17 @@ bool VulkanResources::create(const VulkanDeviceContext &device, std::uint32_t fr
     }
 
     {
-        const VkDescriptorPoolSize poolSizes[3]
-            = {{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 2 * framesInFlight},
+        // One pool backs every set the renderer binds: the frame-uniform
+        // sets (set 0: one uniform buffer + one storage buffer each), the
+        // material-extension sets (set 2: one DYNAMIC uniform buffer each -
+        // pool capacity is tracked per exact VkDescriptorType, so a dynamic
+        // binding consumes DYNAMIC capacity, never plain UNIFORM capacity),
+        // and the material/texture sets (up to six combined image samplers
+        // each, plus one slot of slack per frame in flight).
+        const VkDescriptorPoolSize poolSizes[4]
+            = {{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = framesInFlight},
+                {.type            = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                    .descriptorCount = framesInFlight},
                 {.type            = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     .descriptorCount = framesInFlight},
                 {.type               = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -199,7 +222,7 @@ bool VulkanResources::create(const VulkanDeviceContext &device, std::uint32_t fr
             .pNext         = nullptr,
             .flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
             .maxSets       = 2 * framesInFlight + maximumMaterialSets_ + 1,
-            .poolSizeCount = 3,
+            .poolSizeCount = 4,
             .pPoolSizes    = poolSizes,
         };
         if (vkCreateDescriptorPool(vulkanDevice, &poolInfo, nullptr, &descriptorPool_) != VK_SUCCESS)
@@ -1087,8 +1110,8 @@ bool VulkanResources::createBlockTexture(TextureHandle id, const BlockTextureDes
 {
     if (description.pixels == nullptr || description.levelBytes == nullptr || description.width == 0
         || description.height == 0 || description.levelCount == 0
-        || !blockFormatSupport().bc1 && !blockFormatSupport().bc3 && !blockFormatSupport().bc4
-        && !blockFormatSupport().bc5 && !blockFormatSupport().bc7)
+        || (!blockFormatSupport().bc1 && !blockFormatSupport().bc3 && !blockFormatSupport().bc4
+            && !blockFormatSupport().bc5 && !blockFormatSupport().bc7))
     {
         reportError(error, RenderError::InvalidTexture);
         return false;
@@ -1137,6 +1160,7 @@ bool VulkanResources::createBlockTexture(TextureHandle id, const BlockTextureDes
             &texture.imageAllocation))
     {
         std::fprintf(stderr, "renderer module: could not create the block texture image\n");
+        reportError(error, RenderError::CreationFailed);
         return false;
     }
     const VkImageViewCreateInfo viewInfo{
@@ -1154,6 +1178,7 @@ bool VulkanResources::createBlockTexture(TextureHandle id, const BlockTextureDes
     if (vkCreateImageView(device_->device(), &viewInfo, nullptr, &texture.view) != VK_SUCCESS)
     {
         destroyTextureObject(texture);
+        reportError(error, RenderError::CreationFailed);
         return false;
     }
 
@@ -1193,12 +1218,14 @@ bool VulkanResources::createBlockTexture(TextureHandle id, const BlockTextureDes
     if (vkCreateSampler(device_->device(), &samplerInfo, nullptr, &texture.sampler) != VK_SUCCESS)
     {
         destroyTextureObject(texture);
+        reportError(error, RenderError::CreationFailed);
         return false;
     }
     if (!uploadImageBlocks(texture.image, description, description.pixels))
     {
         std::fprintf(stderr, "renderer module: could not enqueue block texture upload\n");
         destroyTextureObject(texture);
+        reportError(error, RenderError::CreationFailed);
         return false;
     }
 
@@ -1551,7 +1578,11 @@ void VulkanResources::resetMaterialExtensions(std::uint32_t frameIndex)
     {
         return;
     }
-    materialExtensionCursors_[frameIndex] = 0;
+    // Block zero stays reserved for the all-off default every
+    // extension-less material binds (the create-time neutral block), so the
+    // per-frame cursor starts at one and the first extension-carrying
+    // material of the frame never overwrites the neutral payload.
+    materialExtensionCursors_[frameIndex] = 1u;
     for (ExtensionTuple &tuple : materialExtensionTuples_[frameIndex])
     {
         tuple.used = false;
@@ -1605,7 +1636,7 @@ std::uint32_t VulkanResources::acquireMaterialExtension(std::uint32_t frameIndex
         }
     }
     const std::uint32_t cursor = materialExtensionCursors_[frameIndex];
-    if (cursor >= kMaterialExtensionCapacity)
+    if (cursor >= materialExtensionCapacity_)
     {
         // Pathologically many distinct tuples in one frame: the extras fall
         // back to the all-off block (visual degradation, not a crash).
@@ -1613,6 +1644,18 @@ std::uint32_t VulkanResources::acquireMaterialExtension(std::uint32_t frameIndex
     }
     const std::uint32_t offset = cursor * materialExtensionStride_;
     std::memcpy(static_cast<std::uint8_t *>(materialExtensionMappings_[frameIndex]) + offset, &block, sizeof(block));
+    // Same contract as every sibling host-mapped buffer (frame uniform,
+    // probe storage, overlay scratch): the allocation is host-visible but
+    // only PREFERENTIALLY host-coherent, so the freshly written block is
+    // flushed explicitly. flushAllocation rounds the range outward to the
+    // device's non-coherent atom and clamps to the allocation, so the
+    // padded stride stays a spec-valid range on every device. A failed
+    // flush reports the all-off block so the draw shades unextended rather
+    // than through a stale tuple.
+    if (!device_->flushAllocation(materialExtensionAllocations_[frameIndex], offset, materialExtensionStride_))
+    {
+        return 0;
+    }
     tuples[cursor].block  = block;
     tuples[cursor].offset = offset;
     tuples[cursor].used   = true;
@@ -1718,7 +1761,12 @@ void VulkanResources::destroyReflectionFieldObjects()
     reflectionFieldVersions_.clear();
     reflectionFieldWidth_  = 0;
     reflectionFieldHeight_ = 0;
+    // Teardown-only path (the destructor's waitForDeviceQuiet precedes it):
+    // the all-slots neutral rewrite is safe with the device idle, and the
+    // binding serial bump covers any later refresh.
     bindNeutralFieldSampler();
+    ++reflectionFieldBindingSerial_;
+    reflectionFieldBindingSerials_.assign(frameUniformSets_.size(), reflectionFieldBindingSerial_);
 }
 
 void VulkanResources::tickFrame()
@@ -1750,19 +1798,6 @@ bool VulkanResources::ensureReflectionFieldImages(std::uint32_t width, std::uint
         return false;
     }
 
-    // The previous images may still be sampled by in-flight frames of the
-    // other slots: retire them for framesInFlight more beginFrames instead
-    // of destroying them now.
-    if (!reflectionFieldSlots_.empty())
-    {
-        for (ReflectionFieldSlot &slot : reflectionFieldSlots_)
-        {
-            retiredFieldSlots_.push_back(slot);
-        }
-        reflectionFieldSlots_.clear();
-        fieldRetireCountdown_ = slotCount + 1;
-    }
-
     if (reflectionFieldSampler_ == VK_NULL_HANDLE)
     {
         const VkSamplerCreateInfo samplerInfo{
@@ -1783,7 +1818,7 @@ bool VulkanResources::ensureReflectionFieldImages(std::uint32_t width, std::uint
             .minLod                  = 0.0f,
             .maxLod                  = 0.0f,
             .borderColor             = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
-            .unnormalizedCoordinates = VK_FALSE,
+            .unnormalizedCoordinates  = VK_FALSE,
         };
         if (vkCreateSampler(device_->device(), &samplerInfo, nullptr, &reflectionFieldSampler_) != VK_SUCCESS)
         {
@@ -1792,12 +1827,18 @@ bool VulkanResources::ensureReflectionFieldImages(std::uint32_t width, std::uint
         }
     }
 
+    // Build the new slot set locally first: a failure anywhere below destroys
+    // only the freshly created objects and leaves the published state (old
+    // images, dimensions, versions, descriptor bindings) exactly as it was,
+    // so "this frame keeps the previous one" is literally true. The old
+    // images are retired only after the new set exists.
     const VkDeviceSize fieldBytes
         = static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * 4ull * sizeof(float);
-    reflectionFieldSlots_.resize(slotCount);
+    std::vector<ReflectionFieldSlot> freshSlots;
+    freshSlots.resize(slotCount);
     for (std::uint32_t index = 0; index < slotCount; ++index)
     {
-        ReflectionFieldSlot &slot = reflectionFieldSlots_[index];
+        ReflectionFieldSlot &slot = freshSlots[index];
         if (!device_->createImage(width,
                 height,
                 1u,
@@ -1807,7 +1848,10 @@ bool VulkanResources::ensureReflectionFieldImages(std::uint32_t width, std::uint
                 &slot.imageAllocation))
         {
             std::fprintf(stderr, "renderer module: could not create the reflection field image\n");
-            destroyReflectionFieldObjects();
+            for (ReflectionFieldSlot &partial : freshSlots)
+            {
+                destroyReflectionFieldSlot(partial);
+            }
             return false;
         }
         const VkImageViewCreateInfo viewInfo{
@@ -1826,7 +1870,10 @@ bool VulkanResources::ensureReflectionFieldImages(std::uint32_t width, std::uint
         if (vkCreateImageView(device_->device(), &viewInfo, nullptr, &slot.view) != VK_SUCCESS)
         {
             std::fprintf(stderr, "renderer module: could not create the reflection field image view\n");
-            destroyReflectionFieldObjects();
+            for (ReflectionFieldSlot &partial : freshSlots)
+            {
+                destroyReflectionFieldSlot(partial);
+            }
             return false;
         }
         if (!device_->createBuffer(fieldBytes,
@@ -1836,43 +1883,130 @@ bool VulkanResources::ensureReflectionFieldImages(std::uint32_t width, std::uint
                 &slot.stagingAllocation))
         {
             std::fprintf(stderr, "renderer module: could not create the reflection field staging buffer\n");
-            destroyReflectionFieldObjects();
+            for (ReflectionFieldSlot &partial : freshSlots)
+            {
+                destroyReflectionFieldSlot(partial);
+            }
             return false;
         }
         if (!device_->mapAllocation(slot.stagingAllocation, &slot.stagingMapping))
         {
             std::fprintf(stderr, "renderer module: could not map the reflection field staging buffer\n");
-            destroyReflectionFieldObjects();
+            for (ReflectionFieldSlot &partial : freshSlots)
+            {
+                destroyReflectionFieldSlot(partial);
+            }
             return false;
         }
     }
+
+    // The previous images may still be sampled by in-flight frames of the
+    // other slots: retire them for framesInFlight more beginFrames instead
+    // of destroying them now. Every slot's descriptor set rebinds onto the
+    // new image at its OWN beginFrame (refreshReflectionFieldBinding, after
+    // that slot's fence retired its previous submission), so the in-flight
+    // frames keep sampling the old views - which the retirement window keeps
+    // alive - and no descriptor set is updated while it is in use.
+    // The move is failure-atomic: a slot that cannot be appended to the
+    // retire list stays owned by reflectionFieldSlots_ (the append order is
+    // rewound), so a retried resize can never queue one slot for retirement
+    // twice - the tick would otherwise destroy the same view and image two
+    // times.
+    if (!reflectionFieldSlots_.empty())
+    {
+        const std::size_t retireBase = retiredFieldSlots_.size();
+        bool              retiredAll = true;
+        try
+        {
+            for (ReflectionFieldSlot &slot : reflectionFieldSlots_)
+            {
+                retiredFieldSlots_.push_back(slot);
+            }
+        }
+        catch (const std::bad_alloc &)
+        {
+            retiredFieldSlots_.resize(retireBase);
+            retiredAll = false;
+        }
+        if (retiredAll)
+        {
+            reflectionFieldSlots_.clear();
+            fieldRetireCountdown_ = slotCount + 1;
+        }
+        else
+        {
+            std::fprintf(stderr,
+                "renderer module: could not retire the previous reflection field; keeping the current one\n");
+            for (ReflectionFieldSlot &partial : freshSlots)
+            {
+                destroyReflectionFieldSlot(partial);
+            }
+            return false;
+        }
+    }
+    reflectionFieldSlots_ = std::move(freshSlots);
     reflectionFieldWidth_   = width;
     reflectionFieldHeight_ = height;
     reflectionFieldVersions_.assign(slotCount, 0);
-
-    // Rewrite the binding-2 descriptors onto the new views.
-    for (std::uint32_t index = 0; index < slotCount; ++index)
-    {
-        const VkDescriptorImageInfo imageInfo{
-            reflectionFieldSampler_,
-            reflectionFieldSlots_[index].view,
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        const VkWriteDescriptorSet fieldWrite{
-            .sType            = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .pNext            = nullptr,
-            .dstSet           = frameUniformSets_[index],
-            .dstBinding       = 2,
-            .dstArrayElement  = 0,
-            .descriptorCount  = 1,
-            .descriptorType   = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo       = &imageInfo,
-            .pBufferInfo      = nullptr,
-            .pTexelBufferView = nullptr,
-        };
-        vkUpdateDescriptorSets(device_->device(), 1, &fieldWrite, 0, nullptr);
-    }
+    // Bump the binding serial: every frame set's binding 2 is stale now and
+    // refreshes at its own (fence-retired) beginFrame.
+    ++reflectionFieldBindingSerial_;
     return true;
+}
+
+void VulkanResources::refreshReflectionFieldBinding(std::uint32_t frameIndex)
+{
+    if (device_ == nullptr || frameIndex >= frameUniformSets_.size())
+    {
+        return;
+    }
+    if (frameIndex < reflectionFieldBindingSerials_.size()
+        && reflectionFieldBindingSerials_[frameIndex] == reflectionFieldBindingSerial_)
+    {
+        return;
+    }
+    // Runs at this slot's beginFrame, after the slot's fence retired the
+    // slot's previous submission, so updating this frame set is legal
+    // (descriptor sets must not be updated while in use).
+    VkImageView view = VK_NULL_HANDLE;
+    VkSampler   sampler = VK_NULL_HANDLE;
+    if (frameIndex < reflectionFieldSlots_.size() && reflectionFieldSlots_[frameIndex].view != VK_NULL_HANDLE)
+    {
+        view    = reflectionFieldSlots_[frameIndex].view;
+        sampler = reflectionFieldSampler_;
+    }
+    else
+    {
+        view    = whiteTexture_.view;
+        sampler = whiteTexture_.sampler;
+    }
+    if (view == VK_NULL_HANDLE || sampler == VK_NULL_HANDLE)
+    {
+        return;
+    }
+    const VkDescriptorImageInfo imageInfo{
+        sampler,
+        view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    const VkWriteDescriptorSet fieldWrite{
+        .sType            = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .pNext            = nullptr,
+        .dstSet           = frameUniformSets_[frameIndex],
+        .dstBinding       = 2,
+        .dstArrayElement  = 0,
+        .descriptorCount  = 1,
+        .descriptorType   = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo       = &imageInfo,
+        .pBufferInfo      = nullptr,
+        .pTexelBufferView = nullptr,
+    };
+    vkUpdateDescriptorSets(device_->device(), 1, &fieldWrite, 0, nullptr);
+    if (frameIndex >= reflectionFieldBindingSerials_.size())
+    {
+        reflectionFieldBindingSerials_.resize(frameIndex + 1, 0);
+    }
+    reflectionFieldBindingSerials_[frameIndex] = reflectionFieldBindingSerial_;
 }
 
 bool VulkanResources::stageReflectionField(

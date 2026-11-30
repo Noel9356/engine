@@ -37,6 +37,7 @@
 #include "ktx_texture_loader.hpp"
 #include "render_shared.hpp"
 #include "renderer_settings.hpp"
+#include "texture_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -52,11 +53,6 @@
 #include <vector>
 #include "vulkan_backend.hpp"
 #include "vulkan_gpu_probe.hpp"
-
-// Pulls in stb_image once for createTextureFromFile; no other file in the
-// module decodes images.
-#define STB_IMAGE_IMPLEMENTATION
-#include <stb_image.h>
 
 namespace engine
 {
@@ -261,6 +257,19 @@ private:
             return invalidRenderer;
         }
 
+        // Reject unknown window handles up front. getWindowAttributes returns
+        // false only for handles with no live record, and every other window
+        // entry point already treats those as no-ops; without this check a
+        // renderer could be created against a nonexistent surface and then
+        // silently render nothing (its frames are sized 0x0 and every draw
+        // lands in a no-op), reporting success the whole time.
+        window::WindowAttributes surfaceAttributes{};
+        if (!window_->getWindowAttributes(window_->self, surface, &surfaceAttributes))
+        {
+            reportError(error, RenderError::InvalidHandle);
+            return invalidRenderer;
+        }
+
         const window::SurfaceApi surfaceApi = window_->surfaceApi(window_->self, surface);
         bool                     wantVulkan = false;
         switch (settings_.backend)
@@ -309,6 +318,11 @@ private:
                     settings_.maxTexturesPerRenderer,
                     settings_.maxMaterialSetsPerRenderer,
                     settings_.maxPipelineCacheBytes,
+                    settings_.stagingBlockMegabytes,
+                    settings_.stagingPoolMegabytes,
+                    settings_.swapchainExtraImages,
+                    settings_.materialExtensionBlocks,
+                    settings_.acquireTimeoutMilliseconds,
                     vulkanSurface_,
                     error,
                     settings_.presentMode),
@@ -345,6 +359,7 @@ private:
             headlessOptions.taskScheduler
                 = context_ != nullptr ? &context_->taskScheduler() : nullptr;
             headlessOptions.msaaSamples                       = settings_.msaaSamples;
+            headlessOptions.maximumTextures                   = settings_.maxTexturesPerRenderer;
             headlessOptions.parallelTriangleThreshold         = settings_.headlessParallelTriangleThreshold;
             headlessOptions.pixelsPerLockGroup                = settings_.headlessPixelsPerLockGroup;
             headlessOptions.lodMinTriangles                   = settings_.lodMinTriangles;
@@ -353,6 +368,9 @@ private:
             headlessOptions.parallelTransformVertexThreshold  = settings_.headlessParallelTransformVertexThreshold;
             headlessOptions.tilePixels                        = settings_.headlessTilePixels;
             headlessOptions.maxBatchTileRecords               = settings_.headlessMaxBatchTileRecords;
+            headlessOptions.maxTileRecords                    = settings_.headlessMaxTileRecords;
+            headlessOptions.giTilePlaneTolerance              = settings_.headlessGiPlaneTolerance;
+            headlessOptions.giTileNormalTolerance             = settings_.headlessGiNormalTolerance;
             headlessOptions.lodThresholds                     = settings_.lodThresholds;
             headlessOptions.lodStrides                        = settings_.lodStrides;
             headlessOptions.bloomEnabled                      = settings_.bloomEnabled;
@@ -742,8 +760,9 @@ private:
         }
     }
 
-    // Decodes with stb_image (forced to RGBA8), uploads, and always frees
-    // the decoded pixels; the texture keeps its own copy.
+    // Decodes with the shared file decoder (forced to RGBA8; see
+    // texture_file.cpp) and uploads; the texture keeps its own copy of the
+    // pixels. KTX containers route through the container loader instead.
     TextureHandle createTextureFromFileImpl(RendererHandle renderer, const char *filePath, RenderError *error)
     {
         RendererRecord *record = recordFor(renderer);
@@ -761,44 +780,20 @@ private:
         {
             return createKtxTextureFromFile(renderer, filePath, error);
         }
-        int width          = 0;
-        int height         = 0;
-        int channelsInFile = 0;
-
-        stbi_uc *pixels = stbi_load(filePath, &width, &height, &channelsInFile, 4);
-        if (pixels == nullptr)
-        {
-            std::fprintf(stderr, "renderer module: could not decode texture '%s': %s\n", filePath, stbi_failure_reason());
-            reportError(error, RenderError::InvalidTexture);
+        std::vector<std::uint8_t> pixels;
+        std::uint32_t             width         = 0;
+        std::uint32_t             height        = 0;
+        std::string               failureReason;
+        if (!decodeUncompressedTextureFile(filePath, pixels, width, height, error, failureReason))
             return invalidTexture;
-        }
-        // Dimension cap: stb_image allocates w*h*4 bytes from the file's
-        // own headers, so a crafted image declaring huge extents is a
-        // decompression-bomb vector; the KTX path caps its loads the same
-        // way (maximumKtxTextureSize).
-        if (width <= 0 || height <= 0 || static_cast<std::uint32_t>(width) > maximumKtxTextureSize
-            || static_cast<std::uint32_t>(height) > maximumKtxTextureSize)
-        {
-            std::fprintf(stderr,
-                "renderer module: texture '%s' is %dx%d; dimensions above %u are rejected\n",
-                filePath,
-                width,
-                height,
-                (unsigned)maximumKtxTextureSize);
-            stbi_image_free(pixels);
-            reportError(error, RenderError::InvalidTexture);
-            return invalidTexture;
-        }
         const TextureDescription description{
-            .width   = static_cast<std::uint32_t>(width),
-            .height  = static_cast<std::uint32_t>(height),
-            .pixels  = pixels,
+            .width   = width,
+            .height  = height,
+            .pixels  = pixels.data(),
             .filter  = TextureFilter::Linear,
             .address = TextureAddress::Repeat,
         };
-        const TextureHandle textureId = createTextureImpl(renderer, &description, error);
-        stbi_image_free(pixels);
-        return textureId;
+        return createTextureImpl(renderer, &description, error);
     }
 
     // KTX branch of createTextureFromFile: loads the container (libktx),
@@ -823,18 +818,30 @@ private:
 
         KtxLoadedTexture loaded;
         std::string      failureReason;
-        if (!loadKtxTexture(filePath,
-                record->backendInstance->blockFormatSupport(),
-                TextureFilter::Linear,
-                TextureAddress::Repeat,
-                loaded,
-                error,
-                failureReason))
+        // The loader allocates from the file's declared dimensions (transcode
+        // targets, gathered levels, the level-0 mean decode); a rejected
+        // allocation reports through the error out-parameter like every other
+        // creation failure instead of crossing the capability boundary.
+        try
         {
-            std::fprintf(stderr,
-                "renderer module: could not load KTX texture '%s': %s\n",
-                filePath,
-                failureReason.empty() ? "unsupported file" : failureReason.c_str());
+            if (!loadKtxTexture(filePath,
+                    record->backendInstance->blockFormatSupport(),
+                    TextureFilter::Linear,
+                    TextureAddress::Repeat,
+                    loaded,
+                    error,
+                    failureReason))
+            {
+                std::fprintf(stderr,
+                    "renderer module: could not load KTX texture '%s': %s\n",
+                    filePath,
+                    failureReason.empty() ? "unsupported file" : failureReason.c_str());
+                return invalidTexture;
+            }
+        }
+        catch (const std::bad_alloc &)
+        {
+            reportError(error, RenderError::CreationFailed);
             return invalidTexture;
         }
 

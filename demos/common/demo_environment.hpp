@@ -1,9 +1,10 @@
 // Environment-variable controls shared by the demos.
 //
-// The demos take no command-line arguments: an interactive launch is always
-// just the executable, and the headless/capture hooks (frame counts, timing
-// CSVs, screenshot exports, automated camera paths, self-tests) ride
-// DEMO_* environment variables instead. One shared parser keeps the
+// The demos stage configuration through DEMO_* environment variables (the
+// engine's shared --profile/--set flags compose on top of them): the
+// headless/capture hooks (frame counts, timing CSVs, screenshot exports,
+// automated camera paths, self-tests) ride DEMO_* names instead. One shared
+// parser keeps the
 // conventions identical across demos: every helper names the offending
 // variable in its error, unset variables keep the defaults, and values are
 // range-checked exactly like the flags they replace were.
@@ -31,6 +32,12 @@ bool readUint64(const char *name, std::uint64_t &outValue, std::uint64_t minimum
 // Finite double in [minimum, maximum]; outValue carries the default in and
 // is only overwritten when the variable is set and valid (see readUint64).
 bool readDouble(const char *name, double &outValue, double minimum, double maximum, std::string &outError);
+
+// The same validation against a caller-owned value text instead of the
+// environment (composite variables like DEMO_ORIGIN carry several numbers
+// in one string); empty text reports invalid rather than unset.
+bool readDoubleValue(const char *name, const char *valueText, double &outValue, double minimum, double maximum,
+    std::string &outError);
 
 // DEMO_SET: semicolon-separated "key=value" kernel configuration overrides
 // (the same assignments the configuration layer merges after profiles, so a

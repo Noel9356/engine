@@ -110,7 +110,8 @@ struct JointConstraint
     double     twistAngle       = 0.0; // radians, relative to the assembly frame
     double     swingAngle       = 0.0;
     math::Vec3 swingAxisWorld; // unit axis of the current swing tilt
-    double     limitMass = 0.0;
+    double     limitMass = 0.0; // twist-limit row mass about the hinge/twist axis
+    double     swingLimitMass = 0.0; // cone-limit row mass about the swing axis
     double     motorMass = 0.0;
 
     // Prismatic: translation rows act on the two axes perpendicular to the
@@ -162,5 +163,11 @@ void solveJointVelocityIteration(
 // without injecting the bounce energy a Baumgarte bias would.
 void solveContactPositionIteration(
     World &world, std::vector<ContactConstraint> &constraints, const StepContext &context, std::uint32_t iteration);
+
+// Zeroes every warm-start accumulator a joint record carries (the fresh-solve
+// initial guess). The step rollback applies it after restoring the body
+// state, so the next solve never re-applies impulses that were accumulated
+// against the diverged state.
+void resetJointWarmStart(Joint &joint);
 
 } // namespace engine::physics_rigid

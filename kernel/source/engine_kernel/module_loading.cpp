@@ -88,7 +88,25 @@ const EngineModuleEntryTable *loadAndQueryModuleEntryTable(
                 + "' exports no engineQueryModuleEntryTable entry point; not a module.\n";
         return nullptr;
     }
-    const EngineModuleEntryTable *moduleEntryTable = query();
+    // The entry query is module code running inside the dlopened image (the
+    // same rule the native plugin path applies): a throwing query must become
+    // a failed library with a diagnostic instead of an exception escaping the
+    // kernel's construct()/scan paths.
+    const EngineModuleEntryTable *moduleEntryTable = nullptr;
+    try
+    {
+        moduleEntryTable = query();
+    }
+    catch (const std::exception &error)
+    {
+        report += "- '" + libraryPath.string() + "' threw from engineQueryModuleEntryTable: " + error.what() + "\n";
+        return nullptr;
+    }
+    catch (...)
+    {
+        report += "- '" + libraryPath.string() + "' threw from engineQueryModuleEntryTable\n";
+        return nullptr;
+    }
     if (moduleEntryTable == nullptr || moduleEntryTable->abiVersion != engineModuleAbiVersion)
     {
         report += "- '" + libraryPath.string()
@@ -283,6 +301,23 @@ void EngineKernel::loadModuleLibraries(std::string &report)
             record.descriptor    = remembered->descriptor;
             record.contentSha256 = remembered->contentSha256;
             record.libraryPath   = libraryPath;
+            // The sidecar stays the configuration-key source even when the
+            // descriptor itself came from the cache: a present sidecar that
+            // describes this library contributes its keys.
+            {
+                const DirectorySidecar &sidecar = sidecarFor(libraryDirectory);
+                if (sidecar.present)
+                {
+                    const bool namesThisLibrary = !sidecar.manifest.library.empty()
+                        && sidecar.manifest.library == libraryPath.filename().string();
+                    const bool coversDirectory = sidecar.manifest.library.empty()
+                        && librariesPerDirectory[libraryDirectory.string()] == 1;
+                    if (namesThisLibrary || coversDirectory)
+                    {
+                        record.configKeys = sidecar.manifest.configKeys;
+                    }
+                }
+            }
 
             // Two libraries claiming one module name would alias; the later (sorted) path is ignored.
             if (std::find_if(moduleLibraries_.begin(),
@@ -336,6 +371,7 @@ void EngineKernel::loadModuleLibraries(std::string &report)
             record.descriptor    = sidecar.manifest.descriptor;
             record.contentSha256 = contentSha256;
             record.libraryPath   = libraryPath;
+            record.configKeys    = sidecar.manifest.configKeys;
 
             descriptorCache.record(libraryPath,
                 ModuleDescriptorCacheEntry{
@@ -545,6 +581,19 @@ bool EngineKernel::loadModuleLibrary(ModuleLibraryRecord &module, std::string &r
     return true;
 }
 
+// Removes a dropped package's scene claim: a plugin that stops participating
+// (its library failed to load or its compiled manifest disagreed with
+// plugin.toml) must not contribute a world. Scene adoption runs after the
+// gather completes, so pruning here keeps the claim list consistent with the
+// records the run actually kept.
+void EngineKernel::dropPluginSceneClaim(const std::string &ownerId)
+{
+    pluginSceneClaims.erase(std::remove_if(pluginSceneClaims.begin(),
+                                 pluginSceneClaims.end(),
+                                 [&ownerId](const PluginSceneClaim &claim) { return claim.ownerId == ownerId; }),
+        pluginSceneClaims.end());
+}
+
 // Runs the factory of every active module and cross-checks its runtime manifest
 // against the descriptor (name, version, capabilities, environment permissions)
 // so the trust gate's pre-instantiation view cannot be evaded.
@@ -604,7 +653,29 @@ bool EngineKernel::instantiateActiveModules(std::string &report)
             successful = false;
             continue;
         }
-        record.manifest = record.moduleInstance->manifest();
+        // The runtime manifest is module code (the plugin twin of this call is
+        // wrapped in loadNativePluginEntry): a throwing manifest must become a
+        // failed participant with a diagnostic instead of an exception escaping
+        // the kernel's construct().
+        try
+        {
+            record.manifest = record.moduleInstance->manifest();
+        }
+        catch (const std::exception &error)
+        {
+            report += "- module '" + module.descriptor.name
+                    + "' threw while reporting its manifest: " + error.what() + "\n";
+            abandonModule();
+            successful = false;
+            continue;
+        }
+        catch (...)
+        {
+            report += "- module '" + module.descriptor.name + "' threw while reporting its manifest\n";
+            abandonModule();
+            successful = false;
+            continue;
+        }
 
         if (record.manifest.name != module.descriptor.name)
         {
@@ -679,6 +750,11 @@ bool EngineKernel::instantiateActiveModules(std::string &report)
             successful = false;
             continue;
         }
+        // The runtime manifest replaces the placeholder wholesale, so the
+        // sidecar's configuration keys ride on last: the manifest()'s own
+        // struct carries no key list, and the declaration-only path below
+        // fills the same field from the same sidecar.
+        record.manifest.knownConfigKeys = module.configKeys;
         records_.push_back(std::move(record));
     }
 
@@ -711,7 +787,8 @@ void EngineKernel::appendDeclaredModuleRecords()
                 .providedCapabilities = module.descriptor.providedCapabilities,
                 .requiredCapabilities = module.descriptor.requiredCapabilities,
                 .optionalCapabilities = module.descriptor.optionalCapabilities,
-                .requiredPermissions  = module.descriptor.declaredPermissions}};
+                .requiredPermissions  = module.descriptor.declaredPermissions,
+                .knownConfigKeys      = module.configKeys}};
         records_.push_back(std::move(record));
     }
 }
@@ -743,6 +820,7 @@ void EngineKernel::loadNativePluginLibraries(std::string &report)
             {
                 records_.erase(recordIt);
             }
+            dropPluginSceneClaim(pluginManifest.id);
             continue;
         }
         auto recordIt = std::find_if(records_.begin(),
@@ -757,6 +835,7 @@ void EngineKernel::loadNativePluginLibraries(std::string &report)
             report
                 += "- native plugin '" + pluginManifest.id + "' lost its participant record; the package is dropped.\n";
             load.entryTable->destroyPlugin(load.pluginInstance);
+            dropPluginSceneClaim(pluginManifest.id);
             continue;
         }
         ParticipantRecord        &record           = *recordIt;
@@ -770,6 +849,7 @@ void EngineKernel::loadNativePluginLibraries(std::string &report)
                       "and the validate dry run see them.\n";
             load.entryTable->destroyPlugin(load.pluginInstance);
             records_.erase(recordIt);
+            dropPluginSceneClaim(pluginManifest.id);
             continue;
         }
         if (compiledManifest.providedCapabilities.empty() && !pluginManifest.providedCapabilities.empty())
@@ -778,6 +858,7 @@ void EngineKernel::loadNativePluginLibraries(std::string &report)
                     + "manifest provides nothing; rebuild the plugin against this engine.\n";
             load.entryTable->destroyPlugin(load.pluginInstance);
             records_.erase(recordIt);
+            dropPluginSceneClaim(pluginManifest.id);
             continue;
         }
         record.library           = std::move(load.library);

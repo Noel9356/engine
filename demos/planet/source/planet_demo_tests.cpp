@@ -36,11 +36,19 @@ std::string walkerSelfTestReport()
     planet::PlanetGenerationParams params;
     params.seed         = 909090ull;
     params.radiusMeters = 3000.0;
+    // The tiny audit planet keeps its sea at the datum: the default offset
+    // (scaled for the showcase radius, where it floods the coastal plains)
+    // would drown this 3 km sphere's whole relief band and the walk audit
+    // would have no dry land to stand on.
+    params.seaLevelOffsetMeters = 0.0;
     std::string         error;
     std::string         report;
     if (!params.validate(error))
     {
-        return "self-test: walker params rejected: " + error + "\n";
+        // A rejected-parameter audit would go unaudited if the rejection
+        // only appended an informational line: the caller flips the result
+        // on the FAILED marker, so a rejection IS a failure.
+        return "self-test: walker audit FAILED - walker params rejected: " + error + "\n";
     }
 
     planet::DensityField  field(params);
@@ -216,7 +224,7 @@ SelfTestResult runSelfTest(planet::PlanetCapability &capability, void *capabilit
         }
     }
     // Thin to a deterministic subset (full 512 chunks at depth 3 is slow;
-    // 24 spread chunks cover many terrain cases).
+    // the stride walk yields 25 spread chunks, enough terrain cases).
     std::vector<planet::ChunkCoord> subset;
     for (std::size_t index = 0; index < coords.size(); index += coords.size() / 24)
     {

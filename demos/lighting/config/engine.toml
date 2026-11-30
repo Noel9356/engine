@@ -38,12 +38,20 @@ height = 720
 # long object shadows and the specular glints all read in one frame. The ambient stays modest - the
 # indirect terms own the shadowed half. Exposure sits below 1.0: the gather
 # field adds the bounce of a bright field, and the default would clip it.
+# The sky color is the analytic clear-sky model's anchor (the shared
+# radiance the dome shows and every reflection traces): a deep blue
+# hemisphere with a strong red deficit is what a golden-hour sky's zenith
+# and its shadowed faces actually carry - the shadows read blue in
+# photographs of the hour, and the warm sector comes from the sun's own
+# color through the model's extinction reddening, not from the pair.
 sun_enabled       = true
 sun_direction     = [-0.84, 0.17, -0.51]
 sun_color         = [1.0, 0.93, 0.82]
 sun_intensity     = 3.2
-ambient_intensity = 0.40
+ambient_intensity = 0.45
 ambient_mode      = "hemisphere"
+ambient_sky_color   = [0.15, 0.35, 1.20]
+ambient_ground_color = [0.35, 0.30, 0.25]
 exposure          = 0.72
 tone_mapping      = "aces"
 
@@ -54,7 +62,7 @@ maximum_registered_lights = 64
 # The per-draw light count: the showcase's pool lamp rides on top of the
 # configured orbiting ring, so the budget opens past it (the registry still
 # resolves the nearest set per draw).
-base = 16
+base_lights = 16
 
 [radiance_cache]
 # The showcase registers one GI surface per instance plus four ground
@@ -71,7 +79,13 @@ base = 16
 max_surfaces = 8192
 
 [radiance_cache.cards]
-texels_per_meter = 8.0
+# 16 texels per meter resolves the caustic web's filament spacing (the
+# capillary trains focus over 0.2-0.4 m cells): at 8 the net samples the
+# filaments coarser than they bend and the bilinear gather smears them
+# into the smooth glow the showcase carried before. The storage stays
+# pool-scale (a 14x9 m basin at 16/m is a 230x146 single-face card, well
+# under a megabyte).
+texels_per_meter = 16.0
 depth_layers     = 1
 
 [radiance_cache.caustics]
@@ -79,13 +93,21 @@ depth_layers     = 1
 # budget runs above the module default so the caustic net resolves sharp,
 # low-noise lines at pool scale (the pass shares the frame's ray budgets and
 # stays a flat per-frame cost however it is tuned).
-photons_per_frame = 8192
+photons_per_frame = 16384
+# Sharp net: the footprint clamps keep the photon splats inside the
+# capillary-scale cells (a 0.75 m ceiling blurs the web's filaments into
+# the soft blob a single-lens sheet photographs; 0.22 m keeps the focused
+# lines resolved while divergent chains still land as bounded discs), and
+# the 0.01 floor lets a tight focus peak at the texel scale the cards
+# carry (16 texels per meter below).
+footprint_min_m = 0.045
+footprint_max_m = 0.22
 # The pool water is ANIMATED: its focusing normals move every frame, so the
 # deposits must follow the wave phase. The module's 0.9 running mean freezes
-# the net into a stale smear under the moving waves; 0.72 keeps roughly a
-# three-frame mean - enough to average the photon noise, fresh enough that
-# the net rides the swells.
-temporal_blend = 0.72
+# the net into a stale smear under the moving waves; 0.62 keeps roughly a
+# two-and-a-half-frame mean - enough to average the photon noise, fresh
+# enough that the capillary-scale web rides the ripples it focuses.
+temporal_blend = 0.66
 
 [radiance_cache.gather]
 # The exported gather field runs at the viewport's own resolution (field_scale
@@ -140,9 +162,14 @@ shadow_map_resolution       = 2048
 # penumbras reach the softness an extended sun disc photographs while the
 # contact band stays grounded.
 shadow_filter_radius        = 6.5
+# The gather field's contact occlusion runs a little hot: the tight dark
+# band under every sphere and box base is the grounding cue the eye reads
+# first (the sun's own contact shadow softened by the low-angle penumbra,
+# the ambient's contact band carries the grounding alone).
+gather_occlusion_strength   = 1.25
 bloom                       = true
-bloom_strength              = 0.28
-bloom_threshold             = 0.8
+bloom_strength              = 0.42
+bloom_threshold             = 0.78
 
 [reflection_field]
 # One reflection surface per instance plus the ground tiles, mirroring the
@@ -161,13 +188,25 @@ screen_scale = 1
 # dynamic surfaces - the animated water - trace every frame and carry a short
 # temporal mean, so the extra tap is what buys them smoothness).
 mirror_band_taps = 3
+[reflection_field.temporal]
 # The per-frame wall-clock budget for the whole reflection evaluate: the
 # adaptive stride governor interleaves the traced texels (the skipped ones
 # carry their reprojected temporal history; the phase rotation gives every
 # texel a fresh trace within 8 frames) so the trace rate fits THIS machine
-# inside 4.5 ms. The 0.99 temporal accumulation makes the interleave
+# inside 6 ms. The 0.99 temporal accumulation makes the interleave
 # visually free on the smooth surfaces that carry the traced response.
 update_budget_milliseconds = 6.0
+
+[reflection_field.trace]
+# Clear-water refraction: the module's 0.03 transmitted-lobe floor frosts
+# every refracted image (the water reads as milky glass - the floor pattern
+# and the caustic net behind a 0.03-alpha lobe blur to a haze at pool
+# scale). 0.006 keeps the transmitted lobe near the water's own 0.04
+# roughness so the floor's panel seams and the caustic web carry through
+# the sheet sharp; the mirror band's 0.99 temporal accumulation averages
+# whatever per-frame grain the sharp lobe leaves.
+transmission_lobe_alpha_floor = 0.006
+
 [reflection_field.scene]
 max_surfaces = 8192
 

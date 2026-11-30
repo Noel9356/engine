@@ -140,10 +140,15 @@ ENGINE_RASTERIZER_INLINE __m512 decodeBytesWide(const float *decodeTable, __m512
 // ---------------------------------------------------------------------------
 // Camera response core: decode through the inverse table, apply the pivot
 // contrast (reduced to slope/intercept per lane by the caller), multiply
-// the vignette+grain gain, add the dither, clamp, encode back. The grain
+// the vignette+grain gain, clamp, encode back, and add the dither to the
+// ENCODED value (the scalar pass's order: the dither's half-quantum
+// amplitude is an encoded-space offset, so adding it to the linear value
+// would scale it by the encode curve's slope - a multi-quantum Bayer grid
+// on near-black pixels and a wide/scalar seam inside one row). The grain
 // hash and the Bayer dither are precomputed per lane by the caller (they
 // need the x/y positions, which the caller owns), so this kernel is pure
-// math with the scalar pass's operand order.
+// math with the scalar pass's operand order. The caller quantizes the
+// returned encoded float through toByte exactly like the scalar tail.
 // ---------------------------------------------------------------------------
 
 ENGINE_RASTERIZER_INLINE __m512 cameraResponseWide(const float *decodeTable, const float *encodeTable,
@@ -162,7 +167,7 @@ ENGINE_RASTERIZER_INLINE __m512 cameraResponseWide(const float *decodeTable, con
     const __m512 gained = _mm512_mul_ps(contrastClamped, gain);
     const __m512 clamped = _mm512_min_ps(_mm512_max_ps(gained, _mm512_setzero_ps()),
         _mm512_set1_ps(1.0f));
-    return encodeLinearWide(encodeTable, _mm512_add_ps(clamped, dither));
+    return _mm512_add_ps(encodeLinearWide(encodeTable, clamped), dither);
 }
 
 } // namespace widepresentation

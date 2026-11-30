@@ -24,8 +24,8 @@ float clampToFloat(double value) noexcept
 }
 } // namespace
 
-bool feedWindowEvent(
-    DeviceStateRegistry &devices, window::WindowHandle windowHandle, const window::WindowEvent &event)
+bool feedWindowEvent(DeviceStateRegistry &devices, window::WindowHandle windowHandle, const window::WindowEvent &event,
+    const WindowExtent &extent)
 {
     if (windowHandle == window::invalidWindow)
         return false;
@@ -39,7 +39,13 @@ bool feedWindowEvent(
         input.kind = InputEventKind::Key;
         input.code = static_cast<std::uint32_t>(event.key);
         input.down = event.kind == window::WindowEventKind::KeyPressed;
-        return input.code != static_cast<std::uint32_t>(window::Key::Unknown) && devices.feedEvent(input);
+        // The window module maps every key it does not track (F1-F11,
+        // punctuation, layout-specific keys) to Key::Unknown. Such events are
+        // ordinary input, not malformed input: ignore them and keep reporting
+        // success so a queue-draining loop does not abort on them.
+        if (input.code == static_cast<std::uint32_t>(window::Key::Unknown))
+            return true;
+        return devices.feedEvent(input);
     case window::WindowEventKind::MouseButtonPressed:
     case window::WindowEventKind::MouseButtonReleased:
         input.kind = InputEventKind::MouseButton;
@@ -55,8 +61,20 @@ bool feedWindowEvent(
         if (!devices.feedEvent(input))
             return false;
         input.kind            = InputEventKind::MousePosition;
-        input.value           = clampToFloat(event.cursorX);
-        input.secondaryValue  = clampToFloat(event.cursorY);
+        // Absolute cursor position normalized to the client area [0, 1]
+        // (the documented feedWindowEvent contract). Coordinates outside the
+        // window map outside [0, 1]; without a known extent the raw
+        // coordinates pass through unchanged.
+        if (extent.width != 0 && extent.height != 0)
+        {
+            input.value          = clampToFloat(event.cursorX / static_cast<double>(extent.width));
+            input.secondaryValue = clampToFloat(event.cursorY / static_cast<double>(extent.height));
+        }
+        else
+        {
+            input.value          = clampToFloat(event.cursorX);
+            input.secondaryValue = clampToFloat(event.cursorY);
+        }
         return devices.feedEvent(input);
     }
     case window::WindowEventKind::MouseScrolled:
@@ -83,13 +101,13 @@ bool feedWindowEvent(
         input.kind   = InputEventKind::GamepadButton;
         input.code   = event.gamepadControl;
         input.down   = event.kind == window::WindowEventKind::GamepadButtonPressed;
-        return input.code < 15u && devices.feedEvent(input);
+        return input.code < gamepadButtonCount && devices.feedEvent(input);
     case window::WindowEventKind::GamepadAxisMoved:
         input.device = gamepadDeviceIdBase | (event.gamepadId & 0x3fffffffu);
         input.kind   = InputEventKind::GamepadAxis;
         input.code   = event.gamepadControl;
         input.value  = event.gamepadValue;
-        return input.code < 6u && devices.feedEvent(input);
+        return input.code < gamepadAxisCount && devices.feedEvent(input);
     case window::WindowEventKind::TouchBegan:
     case window::WindowEventKind::TouchMoved:
     case window::WindowEventKind::TouchEnded:

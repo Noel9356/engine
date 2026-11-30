@@ -20,41 +20,30 @@ namespace window
 namespace
 {
 
-// Reads one bounded dimension (size limit): 0 - INT_MAX, 0 meaning "no
-// limit"; out-of-range values warn and leave the destination untouched.
-void readDimension(const ParticipantContext &context, const char *key, std::uint32_t &destination)
+// Reads one bounded integer key: the value applies when present and inside
+// [minimum, maximum]; out-of-range values warn and leave the destination
+// untouched. One reader serves every integer [window] key so the warning
+// format and range handling cannot drift apart.
+template <typename Destination>
+void readBoundedInteger(const ParticipantContext &context, const char *key,
+    std::int64_t minimum, std::int64_t maximum, Destination &destination)
 {
     const std::optional<std::int64_t> value = context.configurationIntegerInSection("window", key);
     if (!value.has_value())
     {
         return;
     }
-    if (*value < 0 || *value > std::numeric_limits<int>::max())
+    if (*value < minimum || *value > maximum)
     {
         std::fprintf(stderr,
-            "window module: ignoring [window] %s; expected 0..%d\n",
+            "window module: ignoring [window] %s %lld; expected %lld..%lld\n",
             key,
-            std::numeric_limits<int>::max());
+            (long long)*value,
+            (long long)minimum,
+            (long long)maximum);
         return;
     }
-    destination = static_cast<std::uint32_t>(*value);
-}
-
-// Reads a bounded window size (>= 1); out-of-range values warn and keep the
-// current default.
-void readSize(const ParticipantContext &context, const char *key, std::uint32_t &destination)
-{
-    const std::optional<std::int64_t> value = context.configurationIntegerInSection("window", key);
-    if (!value.has_value())
-    {
-        return;
-    }
-    if (*value > 0 && *value <= std::numeric_limits<std::uint32_t>::max())
-    {
-        destination = static_cast<std::uint32_t>(*value);
-        return;
-    }
-    std::fprintf(stderr, "window module: ignoring [window] %s %lld; not a positive size\n", key, (long long)*value);
+    destination = static_cast<Destination>(*value);
 }
 
 } // namespace
@@ -79,8 +68,8 @@ WindowModuleConfiguration readWindowModuleConfiguration(const ParticipantContext
         }
     }
 
-    readSize(context, "width", configuration.width);
-    readSize(context, "height", configuration.height);
+    readBoundedInteger(context, "width", 1, std::numeric_limits<std::uint32_t>::max(), configuration.width);
+    readBoundedInteger(context, "height", 1, std::numeric_limits<std::uint32_t>::max(), configuration.height);
 
     const std::optional<std::string> title = context.configurationStringInSection("window", "title");
     if (title.has_value() && !title->empty())
@@ -92,24 +81,14 @@ WindowModuleConfiguration readWindowModuleConfiguration(const ParticipantContext
     configuration.decorated = context.configurationBooleanInSection("window", "decorated");
     configuration.floating  = context.configurationBooleanInSection("window", "floating");
 
-    readDimension(context, "minimum_width", configuration.minimumWidth);
-    readDimension(context, "minimum_height", configuration.minimumHeight);
-    readDimension(context, "maximum_width", configuration.maximumWidth);
-    readDimension(context, "maximum_height", configuration.maximumHeight);
+    // Size limits are window dimensions: 0 - INT_MAX, 0 meaning "no limit".
+    readBoundedInteger(context, "minimum_width", 0, std::numeric_limits<int>::max(), configuration.minimumWidth);
+    readBoundedInteger(context, "minimum_height", 0, std::numeric_limits<int>::max(), configuration.minimumHeight);
+    readBoundedInteger(context, "maximum_width", 0, std::numeric_limits<int>::max(), configuration.maximumWidth);
+    readBoundedInteger(context, "maximum_height", 0, std::numeric_limits<int>::max(), configuration.maximumHeight);
 
-    const std::optional<std::int64_t> queueCapacity
-        = context.configurationIntegerInSection("window", "event_queue_capacity");
-    if (queueCapacity.has_value() && *queueCapacity >= 0
-        && static_cast<std::uint64_t>(*queueCapacity) <= std::numeric_limits<std::uint32_t>::max())
-    {
-        configuration.eventQueueCapacity = static_cast<std::uint32_t>(*queueCapacity);
-    }
-    else if (queueCapacity.has_value())
-    {
-        std::fprintf(stderr,
-            "window module: ignoring [window] event_queue_capacity; expected 0..%u\n",
-            std::numeric_limits<std::uint32_t>::max());
-    }
+    readBoundedInteger(context, "event_queue_capacity", 0, std::numeric_limits<std::uint32_t>::max(),
+        configuration.eventQueueCapacity);
 
     // A position is only used when both coordinates are valid int32s.
     const std::optional<std::int64_t> positionX = context.configurationIntegerInSection("window", "position_x");
@@ -174,6 +153,19 @@ WindowModuleConfiguration readWindowModuleConfiguration(const ParticipantContext
             std::fprintf(stderr, "window module: ignoring [window] gamepad_axis_threshold; expected 0.0..1.0\n");
         }
     }
+
+    // Resource limits: byte sizes span 1 KiB..1 GiB (except the surface
+    // budget, which reaches 8 GiB for very large headless framebuffers) and
+    // counts stay comfortably above any real need while rejecting nonsense.
+    readBoundedInteger(context, "clipboard_limit_bytes", 1024, 1024ull * 1024ull * 1024ull,
+        configuration.limits.clipboardBytes);
+    readBoundedInteger(context, "drop_path_limit_bytes", 256, 1024ull * 1024ull, configuration.limits.dropPathBytes);
+    readBoundedInteger(context, "drop_batch_limit_bytes", 4096, 1024ull * 1024ull * 1024ull,
+        configuration.limits.dropBatchBytes);
+    readBoundedInteger(context, "drop_file_limit", 1, 65536, configuration.limits.dropFiles);
+    readBoundedInteger(context, "drop_batch_limit", 1, 4096, configuration.limits.dropBatches);
+    readBoundedInteger(context, "headless_surface_budget_bytes", 1024ull * 1024ull,
+        8ull * 1024ull * 1024ull * 1024ull, configuration.limits.surfaceBudgetBytes);
 
     return configuration;
 }

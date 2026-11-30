@@ -106,19 +106,6 @@ struct ConformMask
         }
         return false;
     }
-
-    std::uint64_t hash64() const
-    {
-        std::uint64_t value = 0xCBF29CE484222325ull;
-        for (std::uint32_t index = 0; index < kFaceCount; ++index)
-        {
-            for (std::uint32_t slot = 0; slot < 9; ++slot)
-            {
-                value = (value ^ static_cast<std::uint64_t>(face[index][slot])) * 0x100000001B3ull;
-            }
-        }
-        return value;
-    }
 };
 
 // Bit helpers shared by the octree (writes) and the mesher (reads).

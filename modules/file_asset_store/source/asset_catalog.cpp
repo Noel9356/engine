@@ -41,9 +41,9 @@ namespace
 constexpr std::array<char, 8> catalogMagic = {'E', 'N', 'G', 'I', 'N', 'E', 'A', 'C'};
 // Bump when the on-disk layout changes; readers reject other versions.
 constexpr std::uint32_t catalogVersion = 1;
-// Size caps protecting readers/writers from absurd allocations.
-constexpr std::uint64_t maximumCatalogBytes = 256ull * 1024ull * 1024ull;
-constexpr std::uint32_t maximumEntries      = 4'000'000;
+// Size caps protecting readers/writers from absurd allocations. The
+// per-entry cap lives in AssetCatalogLimits (catalog.hpp) so the module can
+// configure it; the path cap is a property of the on-disk format.
 constexpr std::uint32_t maximumPathBytes    = 64'000;
 // Process-wide sequence that keeps temporary names unique across threads.
 std::atomic<std::uint64_t> temporaryFileCounter{0};
@@ -57,6 +57,11 @@ std::filesystem::path makeTemporaryPath(const std::filesystem::path &path)
     return path.string() + ".tmp." + std::to_string(timestamp) + "." + std::to_string(threadId) + "."
          + std::to_string(sequence);
 }
+
+// Installs a fully written temporary file under its final path atomically
+// (defined below; both catalog writers and the object installer call it).
+bool atomicInstallFile(const std::filesystem::path &temporaryPath, const std::filesystem::path &destinationPath,
+    const char *what, std::string &error);
 
 // Little-endian append/read helpers. Templatized so u32 and u64 share one
 // implementation; sizeof(T) decides the shift count and the bounds check.
@@ -76,21 +81,6 @@ bool readLE(const std::vector<std::uint8_t> &bytes, std::size_t &offset, T &out)
     for (unsigned shift = 0; shift < sizeof(T) * 8u; shift += 8)
         out |= static_cast<T>(bytes[offset++]) << shift;
     return true;
-}
-
-// Renders 32 raw digest bytes as lowercase hex.
-std::string digestToHex(const std::uint8_t *digestBytes, std::size_t count)
-{
-    static constexpr char hex[] = "0123456789abcdef";
-    std::string result;
-    result.reserve(count * 2u);
-    for (std::size_t index = 0; index < count; ++index)
-    {
-        const std::uint8_t byte = digestBytes[index];
-        result.push_back(hex[byte >> 4u]);
-        result.push_back(hex[byte & 0x0fu]);
-    }
-    return result;
 }
 
 // Packs a hex digest string back into raw bytes. Returns false on malformed
@@ -198,10 +188,21 @@ bool ensureObject(const std::filesystem::path &source, const std::filesystem::pa
         return false;
     }
 
+    if (!atomicInstallFile(temporaryPath, objectPath, "asset object", error))
+        return false;
+    created = true;
+    return true;
+}
+
+// Installs a fully written temporary file under its final path atomically:
+// the temp data is flushed to disk first (Linux), the rename follows, and a
+// failed rename removes the destination and tries once more before giving
+// up and cleaning the temporary file away.
+bool atomicInstallFile(
+    const std::filesystem::path &temporaryPath, const std::filesystem::path &destinationPath, const char *what,
+    std::string &error)
+{
 #if defined(__linux__)
-    // Durability: flush the temp file's data to disk before the rename so
-    // a crash does not install a partially written object. The directory
-    // entry update (rename) is journaled on modern Linux filesystems.
     {
         const int fd = ::open(temporaryPath.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd >= 0)
@@ -211,23 +212,22 @@ bool ensureObject(const std::filesystem::path &source, const std::filesystem::pa
         }
     }
 #endif
-
+    std::error_code filesystemError;
     filesystemError.clear();
-    std::filesystem::rename(temporaryPath, objectPath, filesystemError);
+    std::filesystem::rename(temporaryPath, destinationPath, filesystemError);
     if (filesystemError)
     {
         std::error_code removeError;
-        std::filesystem::remove(objectPath, removeError);
+        std::filesystem::remove(destinationPath, removeError);
         filesystemError.clear();
-        std::filesystem::rename(temporaryPath, objectPath, filesystemError);
+        std::filesystem::rename(temporaryPath, destinationPath, filesystemError);
     }
     if (filesystemError)
     {
-        error = "cannot install asset object: " + filesystemError.message();
+        error = std::string("cannot install ") + what + ": " + filesystemError.message();
         std::filesystem::remove(temporaryPath, filesystemError);
         return false;
     }
-    created = true;
     return true;
 }
 
@@ -283,16 +283,22 @@ std::filesystem::path assetObjectPath(const std::filesystem::path &objectDirecto
     return objectDirectory / digest.substr(0, 2) / digest;
 }
 
-bool readAssetCatalog(const std::filesystem::path &path, std::vector<AssetCatalogEntry> &outEntries, std::string &error)
+bool readAssetCatalog(const std::filesystem::path &path, std::vector<AssetCatalogEntry> &outEntries,
+    std::string &error, const AssetCatalogLimits &limits)
 {
     // On-disk layout: 8-byte magic, u32 version, u32 entry count, then per
     // entry: u32 pathSize, u64 sizeBytes, 32 raw SHA-256 bytes, pathSize key
     // bytes. Keys must already be canonical and unique; trailing data fails.
+    // An entry therefore occupies at least 4+8+32+1 = 45 bytes, so a declared
+    // count larger than the file can physically carry is rejected before any
+    // per-entry allocation is sized from it.
+    constexpr std::uint64_t minimumEntryBytes = 4u + 8u + engine::Sha256::digestSize + 1u;
+    const std::uint64_t     headerBytes = catalogMagic.size() + 8u;
     error.clear();
     outEntries.clear();
     std::error_code      filesystemError;
     const std::uintmax_t fileSize = std::filesystem::file_size(path, filesystemError);
-    if (filesystemError || fileSize < catalogMagic.size() + 8u || fileSize > maximumCatalogBytes)
+    if (filesystemError || fileSize < headerBytes || fileSize > limits.maximumCatalogBytes)
     {
         error = filesystemError ? "cannot stat asset catalog: " + filesystemError.message()
                                 : "asset catalog has an invalid size";
@@ -320,7 +326,9 @@ bool readAssetCatalog(const std::filesystem::path &path, std::vector<AssetCatalo
     std::uint32_t version = 0;
     std::uint32_t count   = 0;
     if (!readLE(bytes, offset, version) || !readLE(bytes, offset, count) || version != catalogVersion
-        || count > maximumEntries)
+        || count > limits.maximumEntries
+        || static_cast<std::uint64_t>(count) * minimumEntryBytes
+            > static_cast<std::uint64_t>(fileSize) - headerBytes)
     {
         error = "asset catalog version or entry count is invalid";
         return false;
@@ -345,7 +353,8 @@ bool readAssetCatalog(const std::filesystem::path &path, std::vector<AssetCatalo
             }
             const std::uint8_t *digestBytes = bytes.data() + offset;
             offset += engine::Sha256::digestSize;
-            const std::string digest = digestToHex(digestBytes, engine::Sha256::digestSize);
+            const std::string digest = engine::Sha256::toHex(
+                *reinterpret_cast<const std::uint8_t (*)[engine::Sha256::digestSize]>(digestBytes));
             std::string key(reinterpret_cast<const char *>(bytes.data() + offset), pathSize);
             offset += pathSize;
             std::string normalized;
@@ -373,11 +382,11 @@ bool readAssetCatalog(const std::filesystem::path &path, std::vector<AssetCatalo
     }
 }
 
-bool writeAssetCatalog(
-    const std::filesystem::path &path, const std::vector<AssetCatalogEntry> &entries, std::string &error)
+bool writeAssetCatalog(const std::filesystem::path &path, const std::vector<AssetCatalogEntry> &entries,
+    std::string &error, const AssetCatalogLimits &limits)
 {
     error.clear();
-    if (entries.size() > maximumEntries)
+    if (entries.size() > limits.maximumEntries)
     {
         error = "asset catalog contains too many entries";
         return false;
@@ -420,7 +429,7 @@ bool writeAssetCatalog(
             bytes.insert(bytes.end(), digest.begin(), digest.end());
             bytes.insert(bytes.end(), entry.logicalPath.begin(), entry.logicalPath.end());
         }
-        if (bytes.size() > maximumCatalogBytes)
+        if (bytes.size() > limits.maximumCatalogBytes)
         {
             error = "asset catalog exceeds the runtime catalog size limit";
             return false;
@@ -454,34 +463,7 @@ bool writeAssetCatalog(
             }
             stream.close();
         }
-#if defined(__linux__)
-        // Durability: flush the temp catalog file to disk before the
-        // rename so a crash does not install a truncated catalog.
-        {
-            const int fd = ::open(temporaryPath.c_str(), O_RDONLY | O_CLOEXEC);
-            if (fd >= 0)
-            {
-                fsyncFd(fd);
-                ::close(fd);
-            }
-        }
-#endif
-        filesystemError.clear();
-        std::filesystem::rename(temporaryPath, path, filesystemError);
-        if (filesystemError)
-        {
-            std::error_code removeError;
-            std::filesystem::remove(path, removeError);
-            filesystemError.clear();
-            std::filesystem::rename(temporaryPath, path, filesystemError);
-        }
-        if (filesystemError)
-        {
-            error = "cannot install asset catalog: " + filesystemError.message();
-            std::filesystem::remove(temporaryPath, filesystemError);
-            return false;
-        }
-        return true;
+        return atomicInstallFile(temporaryPath, path, "asset catalog", error);
     }
     catch (const std::bad_alloc &)
     {

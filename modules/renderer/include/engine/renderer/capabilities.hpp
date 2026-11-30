@@ -233,6 +233,10 @@ struct FrameParameters
 struct FrameStatistics
 {
     std::uint64_t framesRendered      = 0;
+    // trianglesRasterized counts coverage-passing triangles on the headless
+    // backend (what actually rasterized into pixels) but mirrors
+    // trianglesSubmitted on Vulkan (the driver reports no per-triangle
+    // rasterization feedback, so every drawn triangle counts as rasterized).
     std::uint64_t trianglesSubmitted  = 0;
     std::uint64_t trianglesRasterized = 0;
 
@@ -352,8 +356,11 @@ struct RenderCapability
     // ---- ABI 14 additions -------------------------------------------------------
 
     // Dynamic-geometry update: replaces the whole vertex stream of a mesh
-    // with `vertices` (a packed vertex array laid out exactly like the
-    // creation description - same attribute table, stride, and format).
+    // with `vertices` (a packed array in the module's canonical interleaved
+    // vertex layout - position, normal, color, uv, 11 floats per vertex, the
+    // same layout createMesh consumes from its packed path; the description's
+    // strided attribute table is a creation-time alternative that only the
+    // first upload accepts).
     // vertexCount must equal the creation count and the index buffer is
     // untouched, so simulated surfaces (cloth sheets, ribbons) refresh their
     // positions and normals every frame with one call and one draw. The
@@ -411,7 +418,9 @@ struct VulkanRenderCapability
     bool (*exportFramePng)(void *self, RendererHandle renderer, const char *filePath, RenderError *error);
 };
 
-// CPU rasterizer counters (no GPU timing on the headless backend).
+// CPU rasterizer counters (no GPU timing on the headless backend). The
+// trianglesRasterized field counts triangles that passed the coverage tests
+// (the headless backend's exact per-triangle accounting).
 struct HeadlessRenderStatistics
 {
     std::uint64_t framesRendered      = 0;

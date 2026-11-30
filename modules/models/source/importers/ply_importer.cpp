@@ -28,13 +28,9 @@ namespace engine::models::detail
 bool importPlyFile(const std::filesystem::path &path, ModelRecord &record, const ModelLoadOptions &options,
     const ModelTransform &transform, ModelLoadError *error)
 {
-    std::error_code     fileError;
-    const std::uint64_t fileSize = std::filesystem::file_size(path, fileError);
-    if (fileError)
-    {
-        reportError(error, ModelLoadError::ParseFailed);
+    std::uint64_t       fileSize = 0;
+    if (!statSourceFile(path, fileSize, error))
         return false;
-    }
     // One header property: PLY value type plus, for lists, the count type.
     struct PlyProperty
     {
@@ -64,8 +60,27 @@ bool importPlyFile(const std::filesystem::path &path, ModelRecord &record, const
         reportError(error, ModelLoadError::ParseFailed);
         return false;
     }
+    // Windows-authored PLY files end every header line with "\r\n"; the
+    // magic-line comparison and any other token handling must strip the
+    // carriage return or such files are rejected outright. The strip only
+    // touches the header line strings - binary body reads start at the
+    // stream position after "end_header"'s newline either way, and ASCII
+    // value parsing already treats '\r' as whitespace.
+    auto stripCarriageReturn = [](std::string &line)
+    {
+        if (!line.empty() && line.back() == '\r')
+        {
+            line.pop_back();
+        }
+    };
     std::string line;
-    if (!std::getline(input, line) || line != "ply")
+    if (!std::getline(input, line))
+    {
+        reportError(error, ModelLoadError::ParseFailed);
+        return false;
+    }
+    stripCarriageReturn(line);
+    if (line != "ply")
     {
         reportError(error, ModelLoadError::ParseFailed);
         return false;
@@ -86,6 +101,7 @@ bool importPlyFile(const std::filesystem::path &path, ModelRecord &record, const
     // obj_info lines are skipped and the walk stops at end_header.
     while (std::getline(input, line))
     {
+        stripCarriageReturn(line);
         std::istringstream fields(line);
         std::string        token;
         if (!(fields >> token) || token == "comment" || token == "obj_info")
@@ -420,7 +436,7 @@ bool importPlyFile(const std::filesystem::path &path, ModelRecord &record, const
     std::vector<std::array<float, 11>> sourceVertices(static_cast<std::size_t>(vertexCount));
     for (auto &vertex : sourceVertices)
     {
-        vertex = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+        std::copy(defaultVertexRow.begin(), defaultVertexRow.end(), vertex.begin());
     }
     std::vector<std::uint32_t> sourceIndices;
     if (faceCount <= std::numeric_limits<std::size_t>::max() / 3)
@@ -599,8 +615,15 @@ bool importPlyFile(const std::filesystem::path &path, ModelRecord &record, const
             }
         }
     }
-    if (sourceIndices.empty() || sourceIndices.size() % 3 != 0
-        || sourceIndices.size() > std::numeric_limits<std::uint32_t>::max())
+    // Index-count overflow reports FileTooLarge (the capability's taxonomy for
+    // an index stream wider than the uint32 index type); a genuinely empty
+    // triangle set reports NoGeometry.
+    if (sourceIndices.size() > std::numeric_limits<std::uint32_t>::max())
+    {
+        reportError(error, ModelLoadError::FileTooLarge);
+        return false;
+    }
+    if (sourceIndices.empty() || sourceIndices.size() % 3 != 0)
     {
         reportError(error, ModelLoadError::NoGeometry);
         return false;
@@ -652,9 +675,10 @@ bool importPlyFile(const std::filesystem::path &path, ModelRecord &record, const
             destination[5] = 0.0f;
         }
         std::copy_n(source.data() + 6, 3, destination + 6);
-        const float v = options.flipTextureV ? 1.0f - source[10] : source[10];
-        destination[9] = source[9] * options.uvScale[0] + options.uvOffset[0];
-        destination[10] = v * options.uvScale[1] + options.uvOffset[1];
+        float uv[2];
+        transformUv(options, source[9], source[10], uv);
+        destination[9]  = uv[0];
+        destination[10] = uv[1];
     }
     part.indices = std::move(sourceIndices);
     if (transform.reverseWinding)
@@ -671,24 +695,14 @@ bool importPlyFile(const std::filesystem::path &path, ModelRecord &record, const
     }
     else if (generateSmooth)
     {
-        std::vector<float> smoothNormals;
-        if (!accumulateIndexedSmoothNormals(positions, part.indices, smoothNormals, 3, 0))
+        if (!applySmoothNormals(part.vertices, part.indices))
         {
             reportError(error, ModelLoadError::ParseFailed);
             return false;
         }
-        for (std::size_t index = 0; index < outputCount; ++index)
-        {
-            std::copy_n(smoothNormals.data() + index * 3,
-                3,
-                part.vertices.data() + index * renderer::meshVertexFloatCount + 3);
-        }
     }
     // PLY has no materials; every triangle records invalidMaterial when enabled.
-    if (options.importMaterials)
-    {
-        part.triangleMaterials.assign(part.indices.size() / 3, invalidMaterial);
-    }
+    fillInvalidTriangleMaterials(part, options.importMaterials);
     accumulateBounds(part, record);
     record.parts.push_back(std::move(part));
     reportError(error, ModelLoadError::None);

@@ -6,6 +6,11 @@
 [renderer]
 anisotropy_level                        = 1.0
 auto_config                             = false
+# Bounded vkAcquireNextImageKHR wait before a frame is skipped (Vulkan
+# backend): a minimized or fully occluded window's presentation engine
+# holds no free image, and the skip keeps the window loop responsive
+# instead of blocking on the acquire.
+acquire_timeout_milliseconds            = 250
 back_face_culling                       = true
 backend                                 = "auto"
 # Presentation bloom (the headless backend bright-passes the tone-mapped
@@ -53,6 +58,13 @@ gi_indirect_lighting                    = true
 # (see contrast).
 grain                                   = 0.01
 gpu_timestamps_enabled                  = false
+# Two-tier GI shading-cache gates (headless backend, GiTileCache): the
+# same-plane and same-normal tolerances a reused probe-grid ambient sample
+# must pass. Wider tolerances amortize the probe walk over more pixels
+# (faster, smooth curvature only); narrower ones re-walk closer to
+# per-pixel.
+headless_gi_plane_tolerance             = 0.05
+headless_gi_normal_tolerance            = 0.995
 headless_band_split_min_screen_fraction = 0.125
 headless_band_split_triangles           = 4096
 # Record cap of the batched tile path (one record per rasterisable fan
@@ -63,6 +75,10 @@ headless_batched_tile_rasterization     = true
 headless_parallel_transform_vertices    = 8192
 headless_parallel_triangle_threshold    = 4096
 headless_pixels_per_lock_group          = 16
+# Record cap of the per-draw tile path (the headless_tile_parallel path):
+# draws whose fan records would exceed it take the band/triangle-range
+# paths with identical output.
+headless_tile_records                    = 1048576
 # Supersample resolve filter: the sample-block average runs through the
 # bilinear tent kernel [1 2 1; 2 4 2; 1 2 1] / 16 over the 3x3 block
 # neighborhood instead of the plain box average - a box resolve reproduces
@@ -96,6 +112,10 @@ max_frames_in_flight                    = 3
 max_material_sets_per_renderer          = 256
 max_pending_uploads                     = 64
 max_textures_per_renderer               = 256
+# Material extension blocks per frame slot (Vulkan set-2 dynamic-offset
+# ring): distinct fog/mottle/detail tuples in one frame beyond this count
+# fall back to the all-off block.
+material_extension_blocks                = 256
 # Anti-aliasing sample count: 4 = 2x2 (Vulkan multisample resolve, headless
 # supersampling); 2 = the cheap tier (headless 2x1), 1 = off.
 msaa_samples                            = 4
@@ -114,6 +134,15 @@ shadow_map_resolution                   = 1024
 # frame's hemispheric ambient shades through (what blocks the open sky above
 # a point darkens its sky fill). Static scenes skip the rebuild.
 sky_shadows                             = true
+# Staging memory of the Vulkan upload pool (fence-recycled): one block's
+# byte ceiling and the total pooled-byte ceiling. Requests above the block
+# size take the one-off buffer path; blocks are dropped rather than grown
+# past the pool total.
+staging_block_mb                        = 16
+staging_pool_mb                         = 64
+# Swapchain images requested beyond the surface's minimum (Vulkan backend;
+# the surface's maxImageCount clamps the result).
+swapchain_extra_images                  = 1
 # sRGB output target (Vulkan surface pick + shader specialization); the
 # headless target always writes UNORM with its fixed encode.
 srgb_output                             = false

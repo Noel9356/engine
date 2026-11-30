@@ -1,6 +1,8 @@
 # pbr configuration
 
-All keys live in the `[pbr]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them. The `config_keys` list in `module.toml` documents the section's keys, but the current kernel does not validate module sections against it: known-key validation (unknown-key warnings) covers the engine's built-in sections and the `config_keys` of plugin manifests only, so unknown `[pbr]` keys are silently accepted.
+All keys live in the `[pbr]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them.
+
+The `config_keys` list in `module.toml` documents the section's keys. The kernel feeds them into its unknown-key validation, so keys the module recognizes are not reported as unknown.
 
 Every value is read in `construct()` and re-read on `ConfigurationReloadedEvent` whenever a changed key starts with `pbr.`. A value outside its documented range is ignored and the built-in default stays active (ranges below are exactly what `readConfiguration()` in `source/pbr.cpp` accepts; `FLT_MAX` is `std::numeric_limits<float>::max()`). Keys are listed alphabetically.
 
@@ -28,8 +30,18 @@ Every value is read in `construct()` and re-read on `ConfigurationReloadedEvent`
 
 ## Out-of-range and invalid values
 
-Handling is per key: an absent, mistyped, or out-of-range value is skipped and that key's built-in default stays active - the other keys still apply. For arrays, a vector shorter than 3 (or with a non-finite component, in the `sun_color`/ambient-color cases) keeps the default for the affected components. After all keys are read, the composed `PbrEnvironment` is validated as a whole; if that fails, the entire environment (not just one key) falls back to the built-in `PbrEnvironment{}` defaults. Conversion options are validated again by `validConversionOptions` at conversion time; options assembled from valid keys always pass.
+This section explains how invalid input is handled, per key and as a whole.
+
+Handling is per key: an absent, mistyped, or out-of-range value is skipped and that key's built-in default stays active - the other keys still apply.
+
+For arrays, a vector shorter than 3 (or with a non-finite component, in the `sun_color`/ambient-color cases) keeps the default for the affected components.
+
+After all keys are read, the composed `PbrEnvironment` is validated as a whole; if that fails, the entire environment (not just one key) falls back to the built-in `PbrEnvironment{}` defaults. Conversion options are validated again by `validConversionOptions` at conversion time; options assembled from valid keys always pass.
 
 ## Layering with other configuration
 
-The `config.toml` in the module directory supplies the module defaults; `config/engine.toml` additionally overlays a `[pbr] sun_direction` for the shipped demo scene, and profiles may override any key the same way. Reloads recompute the whole environment, so a partially invalid reload keeps the last valid composed environment for the keys that failed. See [overview.md](overview.md) for how renderers consume the environment and the model conversion options.
+This section explains where defaults come from and what overlays them.
+
+The `config.toml` in the module directory supplies the module defaults; `config/engine.toml` additionally overlays a `[pbr] sun_direction` for the shipped demo scene, and profiles may override any key the same way.
+
+Reloads recompute the whole environment, so a partially invalid reload keeps the last valid composed environment for the keys that failed. See [overview.md](overview.md) for how renderers consume the environment and the model conversion options.

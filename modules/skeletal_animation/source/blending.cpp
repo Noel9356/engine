@@ -18,25 +18,12 @@ namespace
 {
 
 // Builds the global bind pose matrices of `skeleton` in column-major 4x4 form
-// into `globalMatrices`. `globalMatrices` must hold `jointCount * 16` floats.
+// into `globalMatrices`: the global transform walk evaluated over the bind
+// pose itself. `globalMatrices` must hold `jointCount * 16` floats.
 void buildGlobalBindMatrices(const SkeletonRecord &skeleton, float *globalMatrices) noexcept
 {
-    for (const std::uint32_t joint : skeleton.topologicalOrder)
-    {
-        float localMatrix[16];
-        makeTransformMatrix(skeleton.bindPose[joint], localMatrix);
-        const std::int32_t parent = skeleton.bindPose[joint].parentIndex;
-        float *destination = globalMatrices + static_cast<std::size_t>(joint) * 16;
-        if (parent < 0)
-            std::copy(localMatrix, localMatrix + 16, destination);
-        else
-        {
-            float globalMatrix[16];
-            multiplyColumnMajorMatrices(globalMatrices + static_cast<std::size_t>(parent) * 16,
-                localMatrix, globalMatrix);
-            std::copy(globalMatrix, globalMatrix + 16, destination);
-        }
-    }
+    const std::uint32_t jointCount = static_cast<std::uint32_t>(skeleton.bindPose.size());
+    buildGlobalTransformsInternal(skeleton, skeleton.bindPose.data(), globalMatrices, jointCount, nullptr);
 }
 
 } // namespace
@@ -48,9 +35,17 @@ bool blendPosesInternal(const JointDescription *const *poses, const float *weigh
 {
     if (error != nullptr)
         *error = AnimationError::None;
+    // Buffer capacity is the only BufferTooSmall condition; null pointers,
+    // zero counts, and over-limit inputs are InvalidDescription (the error
+    // taxonomy callers branch on).
     if (poses == nullptr || weights == nullptr || poseCount == 0 || jointCount == 0
-        || jointCount > maximumJoints || poseCount > maximumBlendPoses || output == nullptr
-        || capacity < jointCount)
+        || jointCount > maximumJoints || poseCount > maximumBlendPoses || output == nullptr)
+    {
+        if (error != nullptr)
+            *error = AnimationError::InvalidDescription;
+        return false;
+    }
+    if (capacity < jointCount)
     {
         if (error != nullptr)
             *error = AnimationError::BufferTooSmall;
@@ -155,10 +150,16 @@ bool applyAdditivePoseInternal(const JointDescription *basePose, const JointDesc
     if (error != nullptr)
         *error = AnimationError::None;
     if (basePose == nullptr || additivePose == nullptr || referencePose == nullptr || output == nullptr
-        || jointCount == 0 || jointCount > maximumJoints || capacity < jointCount || !std::isfinite(weight))
+        || jointCount == 0 || jointCount > maximumJoints || !std::isfinite(weight))
     {
         if (error != nullptr)
             *error = AnimationError::InvalidDescription;
+        return false;
+    }
+    if (capacity < jointCount)
+    {
+        if (error != nullptr)
+            *error = AnimationError::BufferTooSmall;
         return false;
     }
 
@@ -205,8 +206,8 @@ bool applyAdditivePoseInternal(const JointDescription *basePose, const JointDesc
         normalizeQuaternion(referenceRotation);
         normalizeQuaternion(additiveRotation);
 
-        const float inverseReference[4] = {
-            -referenceRotation[0], -referenceRotation[1], -referenceRotation[2], referenceRotation[3]};
+        float inverseReference[4];
+        conjugateQuaternion(referenceRotation, inverseReference);
         float rotationDelta[4];
         multiplyQuaternion(inverseReference, additiveRotation, rotationDelta);
         normalizeQuaternion(rotationDelta);
@@ -299,8 +300,20 @@ bool buildInverseBindPoseInternal(const SkeletonRecord &skeleton, float *outputM
 
     // No cached inverse bind pose: build the global bind pose on a scratch
     // buffer and invert each joint in place. The scratch avoids re-walking
-    // the parent chain for every inversion.
-    std::vector<float> globalMatrices(static_cast<std::size_t>(jointCount) * 16);
+    // the parent chain for every inversion. The allocation is guarded so
+    // this noexcept operation reports CapacityExceeded instead of letting
+    // bad_alloc terminate the process (the module's standing pattern).
+    std::vector<float> globalMatrices;
+    try
+    {
+        globalMatrices.assign(static_cast<std::size_t>(jointCount) * 16, 0.0f);
+    }
+    catch (const std::bad_alloc &)
+    {
+        if (error != nullptr)
+            *error = AnimationError::CapacityExceeded;
+        return false;
+    }
     buildGlobalBindMatrices(skeleton, globalMatrices.data());
     for (std::uint32_t joint = 0; joint < jointCount; ++joint)
     {
@@ -343,7 +356,20 @@ bool computeSkinningMatricesInternal(const SkeletonRecord &skeleton, const Joint
     if (!buildGlobalTransformsInternal(skeleton, localPose, outputMatrices, jointCount, error))
         return false;
 
-    std::vector<float> inverseBind(static_cast<std::size_t>(jointCount) * 16);
+    // Scratch for the inverse bind pose (the cache-miss companion of the
+    // cached copy above): guarded like every other allocation on a
+    // noexcept capability path.
+    std::vector<float> inverseBind;
+    try
+    {
+        inverseBind.assign(static_cast<std::size_t>(jointCount) * 16, 0.0f);
+    }
+    catch (const std::bad_alloc &)
+    {
+        if (error != nullptr)
+            *error = AnimationError::CapacityExceeded;
+        return false;
+    }
     if (!buildInverseBindPoseInternal(skeleton, inverseBind.data(), jointCount, error))
         return false;
 

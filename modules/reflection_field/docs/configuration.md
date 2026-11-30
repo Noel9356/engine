@@ -1,8 +1,12 @@
 # reflection_field configuration
 
-Every key of the `[reflection_field]` configuration section, in TOML path form. All keys are optional; missing, out-of-range, or non-finite values fall back to the defaults below. Keys reload live through `ConfigurationReloadedEvent`: budget and quality keys apply on the next `evaluate()`, while capacity keys rebuild the affected structures (a resolution change resets the temporal history). Defaults follow Lumen's published reflection settings scaled for CPU evaluation.
+Every key of the `[reflection_field]` configuration section, in TOML path form. All keys are optional; missing, out-of-range, or non-finite values fall back to the defaults below.
+
+Keys reload live through `ConfigurationReloadedEvent`: budget and quality keys apply on the next `evaluate()`, while capacity keys rebuild the affected structures (a resolution change resets the temporal history). Defaults follow Lumen's published reflection settings scaled for CPU evaluation.
 
 ## Core
+
+This section holds the master switch, the static-frame skip, and the quality preset.
 
 | Key | Range | Default | Meaning |
 | --- | --- | --- | --- |
@@ -12,12 +16,16 @@ Every key of the `[reflection_field]` configuration section, in TOML path form. 
 
 ## Scene
 
+This section caps the geometry registry.
+
 | Key | Range | Default | Meaning |
 | --- | --- | --- | --- |
 | `reflection_field.scene.max_surfaces` | 1..65536 | `256` | Registry capacity; creating beyond it fails with `CapacityReached`. |
 | `reflection_field.scene.max_triangles_per_surface` | 3..100000000 | `200000` | Per-surface triangle cap; larger descriptions fail with `InvalidDescription`. |
 
 ## Field resolution and rays
+
+This section sets the field's resolution, the ray count, and the screen-trace reach.
 
 | Key | Range | Default | Meaning |
 | --- | --- | --- | --- |
@@ -28,14 +36,18 @@ Every key of the `[reflection_field]` configuration section, in TOML path form. 
 
 ## Screen traces
 
+This section tunes the GBuffer march tier.
+
 | Key | Range | Default | Meaning |
 | --- | --- | --- | --- |
 | `reflection_field.screen_trace.enabled` | bool | `true` | Screen-trace tier toggle (Lumen's Screen Traces switch): `false` sends every dedicated ray straight to the scene trace, skipping the GBuffer march. |
 | `reflection_field.screen_trace.max_steps` | 4..256 | `48` | Marching step budget of one screen trace; longer on-screen extents trade resolution for distance coverage. |
-| `reflection_field.screen_trace.grazing_limit` | 0..1 | `0.25` | March geometry acceptance floor: screen traces stop marching a ray whose direction grazes the view axis below this cosine, where the GBuffer's parallax no longer represents the ray's actual path and a hit would be a false occlusion. |
+| `reflection_field.screen_trace.grazing_limit` | 0..1 | `0.25` | Hit acceptance floor: a candidate screen-trace hit whose stored normal meets the ray at a shallower angle than this cosine is refused and the march continues - depth comparisons alone accept near-parallel marching-band hits instead of the real reflector, and the refused chain falls through to the scene trace, which resolves the true reflection. 0 accepts every depth hit. |
 | `reflection_field.screen_trace.thickness_m` | 0.01..8 | `0.25` | Thin-occluder thickness: a ray accepts the texel it passes behind when it exceeds the stored camera distance by at most this many meters. |
 
 ## Roughness bands
+
+This section splits roughness into the dedicated-ray band and the cache-resampled band.
 
 | Key | Range | Default | Meaning |
 | --- | --- | --- | --- |
@@ -44,39 +56,53 @@ Every key of the `[reflection_field]` configuration section, in TOML path form. 
 
 ## Trace
 
+This section bounds scene traces, surface offsets, lobe width, and transmission crossings.
+
 | Key | Range | Default | Meaning |
 | --- | --- | --- | --- |
 | `reflection_field.trace.max_distance_m` | 1..2000 | `50.0` | Scene-trace length for reflection rays (the same ceiling as radiance_cache's trace budget). |
-| `reflection_field.trace.bias_m` | 0.001..0.5 | `0.02` | Surface offset for reflection rays and their shadow rays; one bias behind every trace site, the same acne/leak knob as radiance_cache's `trace.bias_m`. |
+| `reflection_field.trace.bias_m` | 0.001..0.5 | `0.02` | Surface offset for reflection rays; one bias behind every trace site, the same acne/leak knob as radiance_cache's `trace.bias_m`. |
 | `reflection_field.trace.lobe_alpha_floor` | 0..0.25 | `0.02` | Reflected-lobe antialiasing floor (a GGX alpha): every traced reflection lobe integrates at least this wide, so a near-mirror texel's near-deterministic direction cannot alias the high-contrast scene it reflects into single-texel outliers at field resolution. 0 keeps only the material's own roughness (sharpest, most grain); larger values pre-blur the lobe and trade sharpness for stability. |
 | `reflection_field.trace.transmission_lobe_alpha_floor` | 0..0.25 | `0.03` | Transmitted-lobe antialiasing floor: refraction magnifies the texel footprint, so refracted lobes integrate at least this wide. Lower toward `lobe_alpha_floor` for a sharper clear-glass image whose per-frame grain the temporal accumulation averages out; raise for immediate smoothness. |
-| `reflection_field.trace.max_transmission_segments` | 0..16 | `3` | How many interfaces a ray chain may cross through transparent or translucent surfaces (screen pass-throughs and refracted hops both count). A chain that exhausts the budget is absorbed; a glass pane costs two segments (entering and exiting the medium). |
-| `reflection_field.sky.sun_disc_angular_radius_deg` | 0.05..15 | `2.3` | Angular radius of the sun disc the module's sky answer carries: reflection rays that miss every surface resolve the analytic sky, and the sun's contribution integrates over this disc (a smaller disc is a sharper, more intense mirror sun; a larger one spreads the same energy). Roughly matches the visible sun's ~0.27 degrees half-angle at the tuned default for a pleasing mirror highlight. |
+| `reflection_field.trace.max_transmission_segments` | 0..4 | `3` | How many interfaces a ray chain may cross through transparent or translucent surfaces (screen pass-throughs and refracted hops both count). A chain that exhausts the budget stops tracing and the world radiance cache answers its remaining transmittance share along the would-be continuation (the skylight when no probe covers the position), so deep glass chains fade toward the room instead of absorbing to black; a glass pane costs two segments (entering and exiting the medium). The bound is the deferred screen-hit array's leaf capacity (2^4 slots): each budgeted interface at most doubles the leaves a chain resolves, so budgets above 4 cannot be carried without silently dropping contributions. |
 
 ## Temporal filter
+
+This section controls history length, the stride governor, and the clamps that keep history honest.
 
 | Key | Range | Default | Meaning |
 | --- | --- | --- | --- |
 | `reflection_field.temporal.strength` | 0..1 | `0.99` | Cap on the temporal history weight: the blend follows the running-mean ramp N/(N+1) over the texel's accumulated history length and never exceeds this value, so a static stochastic field converges like an accumulated average (1.0 runs the unbounded running mean; the neighborhood clamp and the change detection below keep a long history honest). The history restarts on disocclusion and when a whole-neighborhood move marks the texel changed, so relit content re-converges instead of ghosting. Texels on DYNAMIC surfaces (registered with the dynamic flag, e.g. animated water) are exempt from the long mean: their content changes with the surface itself, not the camera, so they cap at a short 0.55 history weight - a two-frame mean that averages the lobe jitter while following the surface's motion (the stride governor's interleave skips them too; see `temporal.update_budget_milliseconds`). The static-frame skip's convergence threshold derives from this value: the ramp reaches the cap at `ceil(strength / (1 - strength))` clean frames (a 1.0 running mean needs about a hundred, where its per-frame share 1/(N+1) crosses 1%), so a frozen field is always a converged one. |
 | `reflection_field.temporal.update_budget_milliseconds` | 0..1000 | `0.0` | Wall-clock budget for the whole evaluate. 0 traces every field texel every frame; a positive value engages the adaptive stride governor: the measured evaluate cost retunes a trace interleave of 1..8, where the skipped texels carry their reprojected temporal history and the per-frame phase rotation gives every texel a fresh trace within the stride's frame count, so the field refreshes at whatever rate the host can afford inside the budget (texels on dynamic surfaces trace every frame regardless of the stride - their reprojected history would be a stale average of past surface phases). The temporal accumulation makes the interleave visually free on smooth reflectors. |
 | `reflection_field.temporal.neighborhood_clamp_sigma` | 0..16 | `1.0` | Neighborhood clamp width: the history is clamped to mean +/- sigma * value of the current 3x3 neighborhood before blending, so a changed scene cannot ghost through the accumulation. |
+| `reflection_field.temporal.reprojection_depth_tolerance` | 0.01..0.5 | `0.1` | Disocclusion gate of the temporal reprojection: a history texel whose depth differs from the current texel by more than this fraction of the larger depth is a different surface and its history is rejected. Smaller values catch disocclusions faster (more ghosting suppressed); larger values keep history longer on curved motion. |
+| `reflection_field.temporal.change_sigma` | 0.5..8 | `2.5` | History-restart bound of the temporal accumulation: a whole-neighborhood mean that moved more than this many standard errors of the mean (with a small absolute floor for near-uniform neighborhoods) marks the texel relit and restarts its accumulation, trading relight responsiveness against surviving single-draw fireflies. |
+| `reflection_field.temporal.dynamic_strength_cap` | 0..1 | `0.55` | History weight cap for texels on dynamic surfaces: dynamic content cannot reproject, so its history caps near a two-frame mean - fresh enough to follow motion, long enough to average the lobe jitter. |
 
 ## Spatial reuse and bilateral filter
+
+This section controls the two spatial denoise passes and their similarity gates.
 
 | Key | Range | Default | Meaning |
 | --- | --- | --- | --- |
 | `reflection_field.filter.spatial_reuse_radius` | 0..9 | `1` | BRDF-weighted spatial reuse radius in field texels (radius 1 = 3x3). Neighbors are gated by depth-plane, normal, and roughness similarity. 0 disables the pass. |
+| `reflection_field.filter.plane_tolerance_m` | 0.01..2 | `0.1` | Same-surface plane distance gate (meters) of the spatial reuse and the mirror-band footprint walks: a neighbor whose position deviates from the texel's plane by more than this tolerance times the neighbor distance belongs to a different surface and does not join the average. The radiance_cache gather's `plane_depth_tolerance` is the same rule for the indirect field. |
+| `reflection_field.filter.normal_similarity` | 0.25..1 | `0.75` | Normal-similarity dot gate of the spatial reuse: neighbors facing away from the texel's normal by more than this cosine are curved-away geometry whose reflection answer differs, and are excluded. |
 | `reflection_field.filter.variance_threshold` | 0..4 | `0.02` | Luminance variance threshold above which the bilateral filter smooths a texel; the spatial reuse pass estimates the true variance of the texel and its accepted neighbors. |
 | `reflection_field.filter.bilateral` | bool | `true` | Variance-driven bilateral filter (Lumen's last-ditch pass): runs only where the spatial reuse left high variance, at double radius on freshly revealed texels, with tone-mapped weights that bound a firefly's share of the average. |
 | `reflection_field.filter.bilateral_radius` | 1..9 | `2` | Bilateral filter radius in field texels. |
 
 ## Debug
 
+This section controls the Reference validation view.
+
 | Key | Range | Default | Meaning |
 | --- | --- | --- | --- |
 | `reflection_field.debug.reference_samples` | 1..4096 | `16` | Brute-force rays per texel for the Reference debug view. All views render at field resolution (the module's working resolution - exactly what the renderer composites, so an A/B comparison against the reference involves no resampling). |
 
 ## Fallback environment
+
+This section lists the built-in environment the module shades with when the optional pbr capability is absent.
 
 | Key | Range | Default | Meaning |
 | --- | --- | --- | --- |

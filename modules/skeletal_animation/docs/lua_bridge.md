@@ -1,17 +1,25 @@
 # skeletal_animation lua bridge
 
-The skeletal_animation module installs a `skeletal_animation.*` Lua function namespace into every script runtime the engine hosts. Scripts build skeletons and animation clips through builder objects, create playback players, step them per frame, and sample joint poses or global joint transforms. The bridge is optional: without `script_runtime` the C++ `skeletal_animation` capability works unchanged and scripts never see the `skeletal_animation` table.
+The skeletal_animation module installs a `skeletal_animation.*` Lua function namespace into every script runtime the engine hosts. Scripts build skeletons and animation clips through builder objects, create playback players, step them per frame, and sample joint poses or global joint transforms.
+
+The bridge is optional: without `script_runtime` the C++ `skeletal_animation` capability works unchanged and scripts never see the `skeletal_animation` table.
 
 ## Installation
 
-The module declares `optional_capabilities = ["script_runtime"]`. In `construct()` (source/skeletal_animation.cpp) it acquires the capability when present, fills the bridge context with the module's configured budgets (`maximum_joints`, `maximum_skeletons`, `maximum_clips`, `maximum_tracks_per_clip`, `maximum_keyframes_per_track`, `maximum_total_joints`, `maximum_total_keyframes`, `maximum_event_markers_per_clip`, `maximum_total_event_markers`), and registers `initializeSkeletalAnimationLuaRuntime` (source/lua_bridge.cpp) through `registerRuntimeInitializer`. script_runtime runs the initializer once per runtime - including runtimes created before registration. `stop()` also calls `shutdownSkeletalAnimationLuaBridge`, which drops all pending builders and resets the budget counters.
+This section explains how the bridge attaches to script runtimes and what its shutdown clears.
+
+The module declares `optional_capabilities = ["script_runtime"]`. In `construct()` (source/skeletal_animation.cpp) it acquires the capability when present, fills the bridge context with the module's configured budgets (`maximum_joints`, `maximum_skeletons`, `maximum_clips`, `maximum_tracks_per_clip`, `maximum_keyframes_per_track`, `maximum_total_joints`, `maximum_total_keyframes`, `maximum_event_markers_per_clip`, `maximum_total_event_markers`), and registers `initializeSkeletalAnimationLuaRuntime` (source/lua_bridge.cpp) through `registerRuntimeInitializer`. script_runtime runs the initializer once per runtime — including runtimes created before registration.
+
+`stop()` also calls `shutdownSkeletalAnimationLuaBridge`, which drops all pending builders and resets the budget counters.
 
 ## Values and errors
+
+These rules define how values cross the script boundary and how failures surface.
 
 - Handles are numbers; `0` means "none". Builder handles (skeleton/clip under construction) come from a separate counter and are only valid inside the bridge; skeleton/clip/player handles are the capability's handles. Creation functions return `nil` in the handle slot on refusal.
 - Numbers must be finite; handle/index arguments must be integral and non-negative (joint `parent` may be `-1` for roots). Quaternions are `x, y, z, w` (4 floats); translations and scales are 3 floats each. A joint pose in a result is therefore 10 numbers in the order translation, rotation, scale.
 - Interpolation selectors are strings: `""`/`"default"` (use `skeletal_animation.default_interpolation`), `"slerp"`, `"nlerp"`, `"step"`. Unknown strings reject the call.
-- Failure reporting mirrors the capability: creation functions return `(handle_or_nil, error_code)` where `error_code` is the numeric `AnimationError` value - 0 `None`, 1 `InvalidHandle`, 2 `InvalidDescription`, 3 `CapacityExceeded`, 4 `IncompatibleSkeleton`, 5 `BufferTooSmall`. Most remaining functions return booleans or `nil` for unknown handles. `extract_root_motion` returns seven transform values plus an `AnimationError` code.
+- Failure reporting mirrors the capability: creation functions return `(handle_or_nil, error_code)` where `error_code` is the numeric `AnimationError` value — 0 `None`, 1 `InvalidHandle`, 2 `InvalidDescription`, 3 `CapacityExceeded`, 4 `IncompatibleSkeleton`, 5 `BufferTooSmall`. Most remaining functions return booleans or `nil` for unknown handles. `extract_root_motion` returns seven transform values plus an `AnimationError` code.
 - A malformed call (wrong argument count, wrong types, non-finite floats) is rejected without touching bridge or module state.
 
 ## Builder budgets
@@ -26,7 +34,7 @@ Script-side building is bounded by the same budgets the native module enforces, 
 
 ## Function reference
 
-Functions are listed alphabetically. `t(3)`/`r(4)`/`s(3)` mark 3 translation floats, 4 rotation quaternion floats, 3 scale floats in that order.
+The table lists every `skeletal_animation.*` function alphabetically. `t(3)`/`r(4)`/`s(3)` mark 3 translation floats, 4 rotation quaternion floats, 3 scale floats in that order.
 
 | Function | Arguments | Returns | Notes |
 | --- | --- | --- | --- |
@@ -64,11 +72,15 @@ Functions are listed alphabetically. `t(3)`/`r(4)`/`s(3)` mark 3 translation flo
 
 ## Limits
 
-- script_runtime caps apply per runtime: at most `script_runtime.maximum_native_functions` (default 256) registered functions - the bridge registers 31 - at most `maximum_native_arguments` (default 32) per call (the widest calls take 13) and at most `maximum_native_results` (default 16) per call (the widest is `skeletal_animation.global_transform`, `skeletal_animation.inverse_bind_pose`, and `skeletal_animation.skinning_matrix` with 16).
-- Bridge builder tables serialize on their own mutex; capability calls serialize on the module's API mutex, so script and native callers never race.
-- Sampling and evaluation allocate pose scratch per call; `sampling_cache_enabled` only benefits players driven by the native `evaluatePlayer` path, while `sample_joint` is stateless binary search by design.
+These caps bound the bridge per runtime, its threading behavior, and its sampling cost.
+
+- script_runtime caps apply per runtime: at most `script_runtime.maximum_native_functions` (default 256) registered functions — the bridge registers 31 — at most `maximum_native_arguments` (default 32) per call (the widest calls take 13) and at most `maximum_native_results` (default 16) per call (the widest is `skeletal_animation.global_transform`, `skeletal_animation.inverse_bind_pose`, and `skeletal_animation.skinning_matrix` with 16).
+- Bridge builder tables serialize on their own mutex; capability calls issued through the bridge serialize on the bridge's API mutex, so concurrent scripts never race each other. Native callers that use the capability directly are not covered by that mutex: they must serialize against scripts the way the module overview documents (all capability calls from one owner thread at a time).
+- Sampling and evaluation reuse per-thread scratch buffers that grow to the largest joint count seen and are then reused for every call; `sampling_cache_enabled` only benefits players driven by the native `evaluatePlayer` path, while `sample_joint` is stateless binary search by design.
 
 ## Example
+
+This script builds a two-joint skeleton, a swinging clip, and a looping player:
 
 ```lua
 -- A two-joint skeleton: root plus a child offset along Y.

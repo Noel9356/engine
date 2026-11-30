@@ -1,6 +1,8 @@
 # input_actions configuration
 
-All keys live in the `[input_actions]` section. The module's `config.toml` supplies the defaults below; the application config or a runtime profile may override them. `module.toml` mirrors every key under `config_keys` for documentation; the kernel validates known keys for engine sections and plugin manifests only, so unknown `[input_actions]` keys are silently accepted.
+All keys live in the `[input_actions]` section. The module's `config.toml` supplies the defaults below; the application config or a runtime profile may override them.
+
+`module.toml` mirrors the keys under `config_keys`, and the kernel feeds that list into its unknown-key validation.
 
 Every value is read once in `construct()`; the module does not follow configuration reloads, so restarts are required for changes. Keys are listed alphabetically.
 
@@ -17,7 +19,11 @@ Every value is read once in `construct()`; the module does not follow configurat
 
 ## Out-of-range and invalid values
 
-`construct()` reads each key through `ParticipantContext::configurationIntegerInSection` or `configurationFloatingInSection` and applies it only when the value is present, has the expected TOML type (integer keys require integers; float keys accept a TOML float or integer), passes `std::isfinite`, and falls inside the range above. Otherwise the assignment is skipped, the built-in default (identical to the `config.toml` value) remains in effect, and nothing is reported to the caller. There are no other failure paths: the module starts normally with any subset of valid keys.
+Invalid input never stops the module; this section explains the quiet fallback.
+
+`construct()` reads each key through `ParticipantContext::configurationIntegerInSection` or `configurationFloatingInSection` and applies it only when the value is present, has the expected TOML type (integer keys require integers; float keys accept a TOML float or integer), passes `std::isfinite`, and falls inside the range above.
+
+Otherwise the assignment is skipped, the built-in default (identical to the `config.toml` value) remains in effect, and nothing is reported to the caller. There are no other failure paths: the module starts normally with any subset of valid keys.
 
 ## How the caps shape behavior
 

@@ -41,6 +41,32 @@ struct DeviceState
     // Most recently reported absolute cursor position, [0, 1] when produced by
     // feedWindowEvent; raw feedEvent callers choose their own normalization.
     float mousePosition[2] = {0.0f, 0.0f};
+
+    // Drops every control and accumulated value; used by FocusLost handling.
+    void reset()
+    {
+        controlCount = 0;
+        keys.clear();
+        mouseButtons.clear();
+        gamepadButtons.clear();
+        gamepadAxes.clear();
+        touches.clear();
+        mouseDelta[0]    = mouseDelta[1] = 0.0f;
+        mouseWheel[0]    = mouseWheel[1] = 0.0f;
+        mousePosition[0] = mousePosition[1] = 0.0f;
+    }
+
+    // Next contact ordering stamp; never zero, so the wildcard lookup can
+    // treat 0 as "unset".
+    std::uint64_t nextTouchSequence()
+    {
+        std::uint64_t sequence = ++touchSequence;
+        if (sequence == 0)
+        {
+            sequence = ++touchSequence;
+        }
+        return sequence;
+    }
 };
 
 class DeviceStateRegistry

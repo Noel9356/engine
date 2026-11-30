@@ -252,12 +252,6 @@ void EngineKernel::gatherPluginPackages(std::string &report)
     {
         const PluginManifest &pluginManifest = package.manifest;
 
-        if (!package.sceneFile.empty())
-        {
-            pluginSceneClaims.push_back(
-                PluginSceneClaim{.sceneFile = package.sceneFile, .ownerId = pluginManifest.id});
-        }
-
         // Plugin-shipped defaults merge right here (PluginDefaults layer, fill-only).
         if (!package.defaultsFile.empty())
         {
@@ -272,6 +266,16 @@ void EngineKernel::gatherPluginPackages(std::string &report)
             }
 
             pluginDefaultsFiles.emplace_back(package.defaultsFile, pluginManifest.directory.filename().string());
+        }
+
+        // Scene claims belong to participating packages only, so the claim is
+        // registered after the defaults merge: a package whose shipped
+        // defaults were refused is dropped from the run and must not
+        // contribute a world.
+        if (!package.sceneFile.empty())
+        {
+            pluginSceneClaims.push_back(
+                PluginSceneClaim{.sceneFile = package.sceneFile, .ownerId = pluginManifest.id});
         }
 
         if (pluginManifest.isNative())
