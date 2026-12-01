@@ -126,6 +126,12 @@ change_sigma                 = 2.5
 # reproject, so its history caps near a two-frame mean - fresh enough to
 # follow motion, long enough to average the lobe jitter.
 dynamic_strength_cap         = 0.55
+# Trace-interleave bounds of the stride governor above: the stride never
+# exceeds max_update_stride (a texel always traces within stride frames), and
+# the governor moves at most one step per update_stride_hold_frames frames so
+# the interleave does not oscillate frame to frame.
+max_update_stride            = 8
+update_stride_hold_frames    = 8
 
 [reflection_field.filter]
 # Physically based spatial reuse radius in pixels (BRDF-weighted averaging

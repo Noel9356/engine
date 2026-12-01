@@ -15,16 +15,14 @@ add_library(
     engine_module_input_actions
     MODULE
     source/input_actions.cpp
+    source/configuration.cpp
     source/device_state.cpp
     source/context_registry.cpp
     source/window_adapter.cpp
     source/frame_evaluator.cpp
     source/lua_bridge.cpp
 )
-target_compile_definitions(
-    engine_module_input_actions
-    PRIVATE ENGINE_INPUT_ACTIONS_MODULE_VERSION="0.1.0"
-)
+
 target_include_directories(
     engine_module_input_actions
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../script_runtime/include"
@@ -35,6 +33,7 @@ target_link_libraries(
     PRIVATE engine_kernel
             engine_input_actions_capabilities
             engine_window_capabilities
+            engine_util_types
 )
 
 set_target_properties(

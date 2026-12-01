@@ -25,6 +25,11 @@ namespace backend
 
 #if defined(ENGINE_UI_BACKEND_IMGUI)
 
+// ImGui printf-style display formats the numeric widgets resolve a null
+// caller format to; named so the defaults live in exactly one place.
+constexpr const char *defaultFloatFormat   = "%.3f";
+constexpr const char *defaultIntegerFormat = "%d";
+
 // --- Windows ---------------------------------------------------------------
 
 bool beginWindow(UiModuleState &state, UiContextHandle handle, const char *name, bool *open, UiWindowFlags flags)
@@ -196,7 +201,7 @@ bool sliderFloat(UiModuleState &state, UiContextHandle handle, const char *label
         || minimum < -std::numeric_limits<float>::max() / 2.0f
         || maximum > std::numeric_limits<float>::max() / 2.0f)
         return false;
-    return ImGui::SliderFloat(label, value, minimum, maximum, format != nullptr ? format : "%.3f");
+    return ImGui::SliderFloat(label, value, minimum, maximum, format != nullptr ? format : defaultFloatFormat);
 }
 
 bool inputText(UiModuleState &state, UiContextHandle handle, const char *label, char *buffer,
@@ -225,7 +230,7 @@ bool inputFloat(UiModuleState &state, UiContextHandle handle, const char *label,
     UiContextRecord *record = frameContext(state, handle);
     if (record == nullptr || label == nullptr || value == nullptr || !std::isfinite(*value))
         return false;
-    return ImGui::InputFloat(label, value, 0.0f, 0.0f, format != nullptr ? format : "%.3f");
+    return ImGui::InputFloat(label, value, 0.0f, 0.0f, format != nullptr ? format : defaultFloatFormat);
 }
 
 bool sliderInt(UiModuleState &state, UiContextHandle handle, const char *label, std::int32_t *value,
@@ -240,7 +245,7 @@ bool sliderInt(UiModuleState &state, UiContextHandle handle, const char *label, 
         return false;
     int nativeValue = static_cast<int>(*value);
     const bool changed = ImGui::SliderInt(label, &nativeValue, static_cast<int>(minimum),
-        static_cast<int>(maximum), format != nullptr ? format : "%d");
+        static_cast<int>(maximum), format != nullptr ? format : defaultIntegerFormat);
     *value = static_cast<std::int32_t>(nativeValue);
     return changed;
 }
@@ -253,7 +258,7 @@ bool dragFloat(UiModuleState &state, UiContextHandle handle, const char *label, 
         || !std::isfinite(speed) || speed < 0.0f || !std::isfinite(minimum)
         || !std::isfinite(maximum) || minimum >= maximum)
         return false;
-    return ImGui::DragFloat(label, value, speed, minimum, maximum, format != nullptr ? format : "%.3f");
+    return ImGui::DragFloat(label, value, speed, minimum, maximum, format != nullptr ? format : defaultFloatFormat);
 }
 
 bool combo(UiModuleState &state, UiContextHandle handle, const char *label, std::int32_t *currentItem,
@@ -291,7 +296,7 @@ bool sliderFloatN(UiModuleState &state, UiContextHandle handle, const char *labe
         if (!std::isfinite(values[index]))
             return false;
     }
-    const char *resolvedFormat = format != nullptr ? format : "%.3f";
+    const char *resolvedFormat = format != nullptr ? format : defaultFloatFormat;
     switch (components)
     {
     case 2:
@@ -314,7 +319,7 @@ bool sliderIntN(UiModuleState &state, UiContextHandle handle, const char *label,
         || minimum < std::numeric_limits<std::int32_t>::min() / 2
         || maximum > std::numeric_limits<std::int32_t>::max() / 2)
         return false;
-    const char *resolvedFormat = format != nullptr ? format : "%d";
+    const char *resolvedFormat = format != nullptr ? format : defaultIntegerFormat;
     int nativeValues[4] = {0, 0, 0, 0};
     for (int i = 0; i < components; ++i)
         nativeValues[i] = static_cast<int>(values[i]);
@@ -346,7 +351,7 @@ bool dragFloatN(UiModuleState &state, UiContextHandle handle, const char *label,
     if (record == nullptr || label == nullptr || values == nullptr || !std::isfinite(speed) || speed < 0.0f
         || !std::isfinite(minimum) || !std::isfinite(maximum) || minimum >= maximum)
         return false;
-    const char *resolvedFormat = format != nullptr ? format : "%.3f";
+    const char *resolvedFormat = format != nullptr ? format : defaultFloatFormat;
     switch (components)
     {
     case 2:
@@ -365,7 +370,7 @@ bool dragIntN(UiModuleState &state, UiContextHandle handle, const char *label, s
     if (record == nullptr || label == nullptr || values == nullptr || !std::isfinite(speed) || speed < 0.0f
         || minimum >= maximum || (components < 2 || components > 3))
         return false;
-    const char *resolvedFormat = format != nullptr ? format : "%d";
+    const char *resolvedFormat = format != nullptr ? format : defaultIntegerFormat;
     int nativeValues[3] = {0, 0, 0};
     for (int i = 0; i < components; ++i)
         nativeValues[i] = static_cast<int>(values[i]);

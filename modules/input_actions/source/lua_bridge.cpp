@@ -29,6 +29,36 @@ using script_runtime::native::stringValue;
 using script_runtime::native::uint32Value;
 using Bridge = InputActionsLuaBridgeContext;
 
+// Guards one bridge call against module shutdown: stop() nulls the context's
+// capability pointer under the same mutex before clearing state, so a script
+// call racing the stop either observes a live capability or fails cleanly
+// instead of dereferencing a module that is going away. Constructing the
+// scope takes the context mutex for the duration of the call.
+class InputActionsApiScope
+{
+public:
+    explicit InputActionsApiScope(void *userData)
+        : context_(userData != nullptr ? static_cast<Bridge *>(userData) : nullptr)
+        , lock_(context_ != nullptr ? std::unique_lock<std::mutex>(context_->apiMutex)
+                                    : std::unique_lock<std::mutex>())
+    {
+    }
+
+    [[nodiscard]] InputActionsCapability *operator->() const noexcept
+    {
+        return context_ != nullptr ? context_->inputActions : nullptr;
+    }
+
+    [[nodiscard]] bool valid() const noexcept
+    {
+        return operator->() != nullptr;
+    }
+
+private:
+    Bridge *context_;
+    std::unique_lock<std::mutex> lock_;
+};
+
 // One (Lua name, enum value) row. The parse helpers and the binding
 // serializer share the control table, so the Lua-facing names cannot drift
 // apart between "bind_action" and "binding_at".
@@ -137,9 +167,8 @@ std::string_view controlName(InputControlKind control)
 bool createContext(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
     std::uint32_t capacity, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::string_view name;
     std::int32_t priority = 0;
@@ -156,7 +185,7 @@ bool createContext(void *userData, const ScriptValue *args, std::uint32_t count,
     description.enabled = enabled;
     description.consumeWhenActive = consume;
     const InputContextHandle handle
-        = bridge.inputActions->createContext(bridge.inputActions->self, &description);
+        = api->createContext(api->self, &description);
     if (handle == invalidInputContext) resultNil(results, 0);
     else resultNumber(results, 0, handle);
     *outCount = 1;
@@ -166,14 +195,13 @@ bool createContext(void *userData, const ScriptValue *args, std::uint32_t count,
 bool destroyContext(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *,
     std::uint32_t, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::uint32_t handle = 0;
     if (count != 1 || !uint32Value(args, count, 0, handle))
         return false;
-    bridge.inputActions->destroyContext(bridge.inputActions->self, handle);
+    api->destroyContext(api->self, handle);
     *outCount = 0;
     return true;
 }
@@ -181,16 +209,15 @@ bool destroyContext(void *userData, const ScriptValue *args, std::uint32_t count
 bool setContextEnabled(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
     std::uint32_t capacity, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::uint32_t handle = 0;
     bool enabled = false;
     if (count != 2 || capacity < 1 || !uint32Value(args, count, 0, handle)
         || !boolean(args, count, 1, enabled))
         return false;
-    resultBoolean(results, 0, bridge.inputActions->setContextEnabled(bridge.inputActions->self, handle, enabled));
+    resultBoolean(results, 0, api->setContextEnabled(api->self, handle, enabled));
     *outCount = 1;
     return true;
 }
@@ -198,9 +225,8 @@ bool setContextEnabled(void *userData, const ScriptValue *args, std::uint32_t co
 bool createAction(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
     std::uint32_t capacity, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::uint32_t context = 0;
     std::string_view name;
@@ -221,7 +247,7 @@ bool createAction(void *userData, const ScriptValue *args, std::uint32_t count, 
     description.activationThreshold = threshold;
     description.smoothingSeconds = smoothing;
     const InputActionHandle handle
-        = bridge.inputActions->createAction(bridge.inputActions->self, context, &description);
+        = api->createAction(api->self, context, &description);
     if (handle == invalidInputAction) resultNil(results, 0);
     else resultNumber(results, 0, handle);
     *outCount = 1;
@@ -231,16 +257,15 @@ bool createAction(void *userData, const ScriptValue *args, std::uint32_t count, 
 bool removeAction(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
     std::uint32_t capacity, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::uint32_t context = 0;
     std::uint32_t action = 0;
     if (count != 2 || capacity < 1 || !uint32Value(args, count, 0, context)
         || !uint32Value(args, count, 1, action))
         return false;
-    resultBoolean(results, 0, bridge.inputActions->removeAction(bridge.inputActions->self, context, action));
+    resultBoolean(results, 0, api->removeAction(api->self, context, action));
     *outCount = 1;
     return true;
 }
@@ -248,9 +273,8 @@ bool removeAction(void *userData, const ScriptValue *args, std::uint32_t count, 
 bool bindAction(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
     std::uint32_t capacity, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::uint32_t context = 0;
     std::uint32_t action = 0;
@@ -263,7 +287,7 @@ bool bindAction(void *userData, const ScriptValue *args, std::uint32_t count, Sc
         || !floatValue(args, count, 7, binding.deadzone) || !floatValue(args, count, 8, binding.responseExponent)
         || !boolean(args, count, 9, binding.invert) || !parseControl(control, binding.control))
         return false;
-    resultBoolean(results, 0, bridge.inputActions->bindAction(bridge.inputActions->self, context, action, &binding));
+    resultBoolean(results, 0, api->bindAction(api->self, context, action, &binding));
     *outCount = 1;
     return true;
 }
@@ -271,16 +295,15 @@ bool bindAction(void *userData, const ScriptValue *args, std::uint32_t count, Sc
 bool clearBindings(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
     std::uint32_t capacity, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::uint32_t context = 0;
     std::uint32_t action = 0;
     if (count != 2 || capacity < 1 || !uint32Value(args, count, 0, context)
         || !uint32Value(args, count, 1, action))
         return false;
-    resultBoolean(results, 0, bridge.inputActions->clearBindings(bridge.inputActions->self, context, action));
+    resultBoolean(results, 0, api->clearBindings(api->self, context, action));
     *outCount = 1;
     return true;
 }
@@ -288,9 +311,8 @@ bool clearBindings(void *userData, const ScriptValue *args, std::uint32_t count,
 bool removeBinding(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
     std::uint32_t capacity, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::uint32_t context = 0;
     std::uint32_t action = 0;
@@ -299,7 +321,7 @@ bool removeBinding(void *userData, const ScriptValue *args, std::uint32_t count,
         || !uint32Value(args, count, 1, action) || !uint32Value(args, count, 2, index))
         return false;
     resultBoolean(results, 0,
-        bridge.inputActions->removeBinding(bridge.inputActions->self, context, action, index));
+        api->removeBinding(api->self, context, action, index));
     *outCount = 1;
     return true;
 }
@@ -307,9 +329,8 @@ bool removeBinding(void *userData, const ScriptValue *args, std::uint32_t count,
 bool bindingCount(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
     std::uint32_t capacity, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::uint32_t context = 0;
     std::uint32_t action = 0;
@@ -317,7 +338,7 @@ bool bindingCount(void *userData, const ScriptValue *args, std::uint32_t count, 
         || !uint32Value(args, count, 1, action))
         return false;
     resultNumber(results, 0,
-        bridge.inputActions->bindingCount(bridge.inputActions->self, context, action));
+        api->bindingCount(api->self, context, action));
     *outCount = 1;
     return true;
 }
@@ -325,9 +346,8 @@ bool bindingCount(void *userData, const ScriptValue *args, std::uint32_t count, 
 bool bindingAt(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
     std::uint32_t capacity, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::uint32_t context = 0;
     std::uint32_t action = 0;
@@ -336,7 +356,7 @@ bool bindingAt(void *userData, const ScriptValue *args, std::uint32_t count, Scr
         || !uint32Value(args, count, 1, action) || !uint32Value(args, count, 2, index))
         return false;
     const std::uint32_t bindingCount
-        = bridge.inputActions->bindingCount(bridge.inputActions->self, context, action);
+        = api->bindingCount(api->self, context, action);
     if (index >= bindingCount)
     {
         resultNil(results, 0);
@@ -345,8 +365,8 @@ bool bindingAt(void *userData, const ScriptValue *args, std::uint32_t count, Scr
     }
     std::vector<InputBinding> bindings(bindingCount);
     std::uint32_t required = 0;
-    if (!bridge.inputActions->copyBindings(
-            bridge.inputActions->self, context, action, bindings.data(), bindingCount, &required)
+    if (!api->copyBindings(
+            api->self, context, action, bindings.data(), bindingCount, &required)
         || index >= required)
         return false;
     const std::string_view control = controlName(bindings[index].control);
@@ -370,9 +390,8 @@ bool bindingAt(void *userData, const ScriptValue *args, std::uint32_t count, Scr
 bool feedEvent(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
     std::uint32_t capacity, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::string_view kindName;
     InputEvent event{};
@@ -382,7 +401,7 @@ bool feedEvent(void *userData, const ScriptValue *args, std::uint32_t count, Scr
         || !boolean(args, count, 5, event.down) || (count == 7 && !floatValue(args, count, 6, event.tertiaryValue))
         || !parseEventKind(kindName, event.kind))
         return false;
-    resultBoolean(results, 0, bridge.inputActions->feedEvent(bridge.inputActions->self, &event));
+    resultBoolean(results, 0, api->feedEvent(api->self, &event));
     *outCount = 1;
     return true;
 }
@@ -390,14 +409,13 @@ bool feedEvent(void *userData, const ScriptValue *args, std::uint32_t count, Scr
 bool advanceFrame(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *,
     std::uint32_t, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     float deltaSeconds = 0.0f;
     if (count != 1 || !floatValue(args, count, 0, deltaSeconds))
         return false;
-    bridge.inputActions->advanceFrame(bridge.inputActions->self, deltaSeconds);
+    api->advanceFrame(api->self, deltaSeconds);
     *outCount = 0;
     return true;
 }
@@ -405,9 +423,8 @@ bool advanceFrame(void *userData, const ScriptValue *args, std::uint32_t count, 
 bool actionState(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *results,
     std::uint32_t capacity, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::uint32_t context = 0;
     std::uint32_t action = 0;
@@ -415,7 +432,7 @@ bool actionState(void *userData, const ScriptValue *args, std::uint32_t count, S
         || !uint32Value(args, count, 1, action))
         return false;
     InputActionState state{};
-    if (!bridge.inputActions->actionState(bridge.inputActions->self, context, action, &state))
+    if (!api->actionState(api->self, context, action, &state))
     {
         resultNil(results, 0);
         *outCount = 1;
@@ -433,14 +450,13 @@ bool actionState(void *userData, const ScriptValue *args, std::uint32_t count, S
 bool resetDevice(void *userData, const ScriptValue *args, std::uint32_t count, ScriptValue *,
     std::uint32_t, std::uint32_t *outCount)
 {
-    auto &bridge = *static_cast<Bridge *>(userData);
-    std::lock_guard lock(bridge.apiMutex);
-    if (bridge.inputActions == nullptr)
+    InputActionsApiScope api(userData);
+    if (!api.valid())
         return false;
     std::uint32_t device = 0;
     if (count != 1 || !uint32Value(args, count, 0, device))
         return false;
-    bridge.inputActions->resetDeviceState(bridge.inputActions->self, device);
+    api->resetDeviceState(api->self, device);
     *outCount = 0;
     return true;
 }

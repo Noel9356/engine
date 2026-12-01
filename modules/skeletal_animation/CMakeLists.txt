@@ -16,10 +16,6 @@ add_library(
     source/blending.cpp
     source/lua_bridge.cpp
 )
-target_compile_definitions(
-    engine_module_skeletal_animation
-    PRIVATE ENGINE_SKELETAL_ANIMATION_MODULE_VERSION="0.1.0"
-)
 target_include_directories(
     engine_module_skeletal_animation
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../script_runtime/include"

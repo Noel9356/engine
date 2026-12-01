@@ -122,7 +122,8 @@ bool isPermissionFailure() noexcept
 
 std::pair<std::uint64_t, AssetError> AssetLoader::stat(const std::filesystem::path &path) const noexcept
 {
-    const std::uint64_t maxFileBytes = config_ != nullptr ? config_->maximumFileBytes : 512ull * 1024ull * 1024ull;
+    const std::uint64_t maxFileBytes
+        = config_ != nullptr ? config_->maximumFileBytes : defaultMaximumFileBytes;
     std::error_code      filesystemError;
     const std::uintmax_t fileSize = std::filesystem::file_size(path, filesystemError);
     if (filesystemError)

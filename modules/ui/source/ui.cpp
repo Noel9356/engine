@@ -16,9 +16,9 @@
 #include <engine/kernel/participant_interface.hpp>
 #include <engine/kernel/participant_manifest.hpp>
 #include <engine/ui/capabilities.hpp>
+#include <engine/util/capability_stub.hpp>
 
 #include <cstdint>
-#include <type_traits>
 
 namespace engine
 {
@@ -36,27 +36,8 @@ constexpr bool imguiBackendEnabled =
     false;
 #endif
 
-// Deduces the return type of one UiCapability field so the no-backend stub
-// path can match each entry's real signature without restating it.
-template <typename Field>
-struct CapabilityReturn;
-template <typename Return, typename... Arguments>
-struct CapabilityReturn<Return (*)(Arguments...)>
-{
-    using Type = Return;
-};
-
-// Value a capability entry returns when no backend is compiled in. Void
-// entries return nothing; every other signature returns a value-initialized
-// result (nullptr, false, 0, or None).
-template <typename Return>
-Return backendUnavailableResult()
-{
-    if constexpr (!std::is_void_v<Return>)
-    {
-        return Return{};
-    }
-}
+using util::backendUnavailableResult;
+using util::CapabilityReturn;
 
 class UiModule final : public ModuleInterface
 {
@@ -321,7 +302,7 @@ private:
         return backend::createContext(state_, description, error);
 #else
         (void)description;
-        backend::setError(error, UiError::BackendUnavailable);
+        backend::setModuleError(error, UiError::BackendUnavailable);
         return invalidUiContext;
 #endif
     }
@@ -333,7 +314,7 @@ private:
 #else
         (void)handle;
         (void)description;
-        backend::setError(error, UiError::BackendUnavailable);
+        backend::setModuleError(error, UiError::BackendUnavailable);
         return false;
 #endif
     }
@@ -344,7 +325,7 @@ private:
         return backend::endFrame(state_, handle, error);
 #else
         (void)handle;
-        backend::setError(error, UiError::BackendUnavailable);
+        backend::setModuleError(error, UiError::BackendUnavailable);
         return false;
 #endif
     }

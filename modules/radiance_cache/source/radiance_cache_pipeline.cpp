@@ -28,17 +28,15 @@ namespace
 
 constexpr std::uint32_t captureUnitTexels  = 1024;
 constexpr std::uint32_t lightingUnitTexels = 2048;
-// Indirect refreshes needed for the cache to settle (history ramp + bounces).
-constexpr std::uint32_t indirectSettlePasses = 12;
 
 // Emits work units covering `budget` texels of the cards in priority order,
 // continuing each card at its rotating cursor (wrapping), so a card larger
 // than the per-frame budget still gets every texel refreshed in turn.
-void planCursorWork(GiPipelineState &state, std::vector<GiCardOrderKey> &keys, std::uint64_t budget,
-    std::uint32_t GiCard::*cursorMember, std::vector<GiTexelWork> &out)
+void planCursorWork(RcPipelineState &state, std::vector<RcCardOrderKey> &keys, std::uint64_t budget,
+    std::uint32_t RcCard::*cursorMember, std::vector<RcTexelWork> &out)
 {
     std::sort(keys.begin(), keys.end(),
-        [](const GiCardOrderKey &left, const GiCardOrderKey &right)
+        [](const RcCardOrderKey &left, const RcCardOrderKey &right)
         {
             if (left.ageFrames != right.ageFrames)
             {
@@ -46,13 +44,13 @@ void planCursorWork(GiPipelineState &state, std::vector<GiCardOrderKey> &keys, s
             }
             return left.cameraDistance < right.cameraDistance;
         });
-    for (const GiCardOrderKey &key : keys)
+    for (const RcCardOrderKey &key : keys)
     {
         if (budget == 0)
         {
             break;
         }
-        GiCard &            card  = state.card(key.index);
+        RcCard &            card  = state.card(key.index);
         const std::uint32_t total = static_cast<std::uint32_t>(card.totalTexels());
         const std::uint32_t take  = static_cast<std::uint32_t>(std::min<std::uint64_t>(total, budget));
         std::uint32_t       begin = card.*cursorMember % total;
@@ -62,7 +60,7 @@ void planCursorWork(GiPipelineState &state, std::vector<GiCardOrderKey> &keys, s
             const std::uint32_t run = std::min(left, total - begin);
             for (std::uint32_t unitBegin = begin; unitBegin < begin + run; unitBegin += lightingUnitTexels)
             {
-                out.push_back(GiTexelWork{key.index, unitBegin, std::min(unitBegin + lightingUnitTexels, begin + run)});
+                out.push_back(RcTexelWork{key.index, unitBegin, std::min(unitBegin + lightingUnitTexels, begin + run)});
             }
             left -= run;
             begin = (begin + run) % total;
@@ -74,7 +72,7 @@ void planCursorWork(GiPipelineState &state, std::vector<GiCardOrderKey> &keys, s
 
 } // namespace
 
-bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
+bool runRadianceFrame(RcPipelineState &state, TaskScheduler *scheduler)
 {
     try
     {
@@ -86,13 +84,13 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
         {
             rebuildCausticsTransmitters(state);
         }
-        const GiSettings &settings = state.settings;
+        const RcSettings &settings = state.settings;
 
         // Camera distance priorities (per surface center).
-        for (GiSurface &surface : state.surfaces)
+        for (RcSurface &surface : state.registry.surfaces)
         {
             const float distance = glm::distance(0.5f * (surface.worldMin + surface.worldMax), state.cameraPosition);
-            for (GiCard &card : surface.cards)
+            for (RcCard &card : surface.cards)
             {
                 card.cameraDistance = distance;
             }
@@ -105,7 +103,7 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
         std::uint64_t              pendingTexels = 0;
         for (std::uint32_t index = 0; index < state.cardRefs.size(); ++index)
         {
-            const GiCard &card = state.card(index);
+            const RcCard &card = state.card(index);
             if (!card.captureComplete)
             {
                 pendingCards.push_back(index);
@@ -115,7 +113,7 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
         std::sort(pendingCards.begin(), pendingCards.end(),
             [&](std::uint32_t left, std::uint32_t right)
             { return state.card(left).cameraDistance < state.card(right).cameraDistance; });
-        std::vector<GiTexelWork>   &captureWork = state.scratchCaptureWork;
+        std::vector<RcTexelWork>   &captureWork = state.scratchCaptureWork;
         std::vector<std::uint32_t> &finishing    = state.scratchFinishingCards;
         captureWork.clear();
         finishing.clear();
@@ -126,13 +124,13 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
             {
                 break;
             }
-            GiCard &            card  = state.card(index);
+            RcCard &            card  = state.card(index);
             const std::uint32_t plane = static_cast<std::uint32_t>(card.planeTexels());
             const std::uint32_t take  = static_cast<std::uint32_t>(
                 std::min<std::uint64_t>(plane - card.captureCursor, captureBudget));
             for (std::uint32_t begin = card.captureCursor; begin < card.captureCursor + take; begin += captureUnitTexels)
             {
-                captureWork.push_back(GiTexelWork{index, begin, std::min(begin + captureUnitTexels, card.captureCursor + take)});
+                captureWork.push_back(RcTexelWork{index, begin, std::min(begin + captureUnitTexels, card.captureCursor + take)});
             }
             card.captureCursor += take;
             captureBudget -= take;
@@ -147,7 +145,7 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
             {
                 for (std::size_t item = begin; item < end; ++item)
                 {
-                    const GiTexelWork &unit = captureWork[item];
+                    const RcTexelWork &unit = captureWork[item];
                     captureCardTexels(state.cardSurface(unit.cardIndex), state.card(unit.cardIndex), unit.texelBegin,
                         unit.texelEnd);
                     state.captureTexelsThisFrame.fetch_add(unit.texelEnd - unit.texelBegin, std::memory_order_relaxed);
@@ -155,7 +153,7 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
             });
         for (const std::uint32_t index : finishing)
         {
-            GiCard &card = state.card(index);
+            RcCard &card = state.card(index);
             std::uint32_t valid = 0;
             for (const float depth : card.depthTexels)
             {
@@ -171,14 +169,14 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
         }
 
         // ---- plan lighting + probes --------------------------------------
-        std::vector<GiCardOrderKey> &directKeys   = state.scratchDirectKeys;
-        std::vector<GiCardOrderKey> &indirectKeys = state.scratchIndirectKeys;
+        std::vector<RcCardOrderKey> &directKeys   = state.scratchDirectKeys;
+        std::vector<RcCardOrderKey> &indirectKeys = state.scratchIndirectKeys;
         directKeys.clear();
         indirectKeys.clear();
         std::uint64_t             eligibleTexels = 0;
         for (std::uint32_t index = 0; index < state.cardRefs.size(); ++index)
         {
-            const GiCard &card = state.card(index);
+            const RcCard &card = state.card(index);
             if (!card.captureComplete || card.validTexels == 0)
             {
                 continue;
@@ -191,16 +189,16 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
                 = state.frameIndex >= card.lastDirectFrame ? state.frameIndex - card.lastDirectFrame : 0u;
             const std::uint64_t indirectAge
                 = state.frameIndex >= card.lastIndirectFrame ? state.frameIndex - card.lastIndirectFrame : 0u;
-            directKeys.push_back(GiCardOrderKey{directAge, card.cameraDistance, index});
-            indirectKeys.push_back(GiCardOrderKey{indirectAge, card.cameraDistance, index});
+            directKeys.push_back(RcCardOrderKey{directAge, card.cameraDistance, index});
+            indirectKeys.push_back(RcCardOrderKey{indirectAge, card.cameraDistance, index});
         }
-        std::vector<GiTexelWork> &directWork   = state.scratchDirectWork;
-        std::vector<GiTexelWork> &indirectWork = state.scratchIndirectWork;
+        std::vector<RcTexelWork> &directWork   = state.scratchDirectWork;
+        std::vector<RcTexelWork> &indirectWork = state.scratchIndirectWork;
         directWork.clear();
         indirectWork.clear();
-        planCursorWork(state, directKeys, settings.directTexelsPerFrame, &GiCard::directCursor, directWork);
-        planCursorWork(state, indirectKeys, settings.indirectTexelsPerFrame, &GiCard::indirectCursor, indirectWork);
-        for (const GiTexelWork &unit : directWork)
+        planCursorWork(state, directKeys, settings.directTexelsPerFrame, &RcCard::directCursor, directWork);
+        planCursorWork(state, indirectKeys, settings.indirectTexelsPerFrame, &RcCard::indirectCursor, indirectWork);
+        for (const RcTexelWork &unit : directWork)
         {
             state.card(unit.cardIndex).lastDirectFrame = state.frameIndex;
         }
@@ -218,13 +216,13 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
         state.scratchRadiance.resize(scratchTotal);
         glm::vec3 *const scratch = state.scratchRadiance.data();
 
-        std::vector<GiProbeItem> &probeItems = state.scratchProbeItems;
+        std::vector<RcProbeItem> &probeItems = state.scratchProbeItems;
         probeItems.clear();
         const std::uint32_t    probeBudget = std::max(settings.probeUpdatesPerFrame, 1u);
         std::uint32_t          largestLevel = 0;
         for (std::uint32_t levelIndex = 0; levelIndex < 2; ++levelIndex)
         {
-            GiProbeLevel       &level = levelIndex == 0 ? state.level0 : state.level1;
+            RcProbeLevel       &level = levelIndex == 0 ? state.level0 : state.level1;
             const std::uint32_t total = static_cast<std::uint32_t>(level.probes.size());
             largestLevel              = std::max(largestLevel, total);
             if (total == 0)
@@ -240,7 +238,7 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
                 if (level.probes[slot].fresh)
                 {
                     taken[slot] = 1u;
-                    probeItems.push_back(GiProbeItem{levelIndex, slot});
+                    probeItems.push_back(RcProbeItem{levelIndex, slot});
                     ++count;
                 }
             }
@@ -257,7 +255,7 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
                 if (taken[slot] == 0u)
                 {
                     taken[slot] = 1u;
-                    probeItems.push_back(GiProbeItem{levelIndex, slot});
+                    probeItems.push_back(RcProbeItem{levelIndex, slot});
                     ++count;
                     lastVisited = slot;
                 }
@@ -293,7 +291,7 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
             {
                 for (std::size_t item = begin; item < end; ++item)
                 {
-                    const GiProbeItem &probe = probeItems[item];
+                    const RcProbeItem &probe = probeItems[item];
                     updateProbe(state, probe.level, probe.slot);
                 }
             });
@@ -309,7 +307,9 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
         const std::uint64_t stride     = (state.probeDirections.size() + raysBudget - 1) / raysBudget;
         std::uint64_t needed = (cycles(largestLevel, probeBudget) + 1) * (stride + 1);
         needed = std::max(needed, cycles(eligibleTexels, settings.directTexelsPerFrame) + 1);
-        needed = std::max(needed, cycles(eligibleTexels, settings.indirectTexelsPerFrame) * indirectSettlePasses);
+        // The indirect-settle window is the configured lighting.indirect_settle_passes
+        // (history ramp + the feedback loop's bounce depth).
+        needed = std::max(needed, cycles(eligibleTexels, settings.indirectTexelsPerFrame) * settings.indirectSettlePasses);
         needed = std::max(needed, cycles(pendingTexels, settings.captureTexelsPerFrame) + 1);
         // Caustics settle at the temporal blend's convergence rate (the
         // (1 - blend)^N < 1% rule) when the pass has anything to converge.
@@ -321,7 +321,7 @@ bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler)
                 : 2;
             needed = std::max(needed, causticSettle);
         }
-        state.convergenceFrames = static_cast<std::uint32_t>(std::min<std::uint64_t>(needed + 2, 100000000ull));
+        state.staticFrames.convergenceFrames = static_cast<std::uint32_t>(std::min<std::uint64_t>(needed + 2, 100000000ull));
 
         state.totalRaysTraced.fetch_add(
             static_cast<std::uint64_t>(state.probeTracesThisFrame.load(std::memory_order_relaxed))

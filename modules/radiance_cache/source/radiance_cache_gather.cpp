@@ -42,220 +42,52 @@ namespace radiance_cache
 namespace
 {
 
-constexpr float backgroundDepth = std::numeric_limits<float>::max();
-
-bool isBackground(float depth)
-{
-    return depth >= backgroundDepth * 0.5f;
-}
-
 // ---- GBuffer raster -------------------------------------------------------------
 
-using ClipVertex = GatherClipVertex;
-using ScreenVertex = GatherScreenVertex;
-using ScreenTriangle = GatherScreenTriangle;
+// The three-phase view raster (per-surface projected-triangle caches, row
+// banding, parallel per-band coverage with perspective-correct weights) is
+// the shared view raster (engine/renderer/lighting_view_raster.hpp). The
+// gather runs it with the opaque-surface filter below and the attribute
+// writer that fills the module's GBuffer arrays.
 
-// Clip distance and band granularity come from the shared GBuffer raster
-// core (engine/renderer/gbuffer_raster.hpp, shared with reflection_field).
-constexpr std::uint32_t bandRows = engine::renderer::gbufferRasterBandRows;
-
-// Exact FNV-1a over the transform's sixteen float bits: the per-surface
-// cache key for the gather raster caches (a transform the renderer would
-// see as a different matrix retires the surface's projections).
-std::uint64_t gatherTransformBitsOf(const glm::mat4 &transform)
+// Transmissive surfaces stay out of the view GBuffer alongside the excluded
+// ones: the field describes the displayed opaque surface's indirect light,
+// and at a transmissive surface's pixels that is the receiver behind it (the
+// water's pixel shows the pool floor the refraction path bends toward, so
+// the floor's gather - caustics included - is what the field must carry
+// there). The transmissive surface's own diffuse share rides its material
+// opacity, and its specular arrives through the reflection field's refracted
+// chains, not this field.
+bool gatherSurfaceRasterFilter(const RcSurface &surface)
 {
-    std::uint64_t hash = 14695981039346656037ull;
-    for (std::size_t column = 0; column < 4; ++column)
-    {
-        for (std::size_t row = 0; row < 4; ++row)
-        {
-            std::uint32_t bits = 0;
-            std::memcpy(&bits, &transform[column][row], sizeof(bits));
-            hash ^= bits;
-            hash *= 1099511628211ull;
-        }
-    }
-    return hash;
+    return !surface.excluded && surface.opacity >= 1.0f;
 }
 
-void setupSurfaceTriangles(GiPipelineState &state, std::uint32_t surfaceIndex, std::uint32_t width,
-    std::uint32_t height, std::vector<ScreenTriangle> &out)
+// Resolution of the gather's view raster: the pushed gather viewport divided
+// by gather.field_scale when a consumer set one (the exported field and the
+// debug views share the buffers, so one rasterization serves both), and the
+// fixed debug internal size otherwise.
+glm::uvec2 gatherViewResolution(const RcPipelineState &state)
 {
-    GiSurface &surface = state.surfaces[surfaceIndex];
-    // Exact transform-bit compare plus the gather raster serial (view /
-    // registry / field-size changes bump it in rasterizeViewGBuffer and the
-    // registry mutators): an unchanged surface keeps its projections.
-    const std::uint64_t transformBits = gatherTransformBitsOf(surface.transform);
-    const bool          worldDirty    = surface.gatherTransformBits != transformBits;
-    const bool          viewDirty     = surface.gatherRasterSerial != state.gatherRasterSerial;
-    if (!worldDirty && !viewDirty)
+    if (state.gatherViewportWidth != 0 && state.gatherViewportHeight != 0)
     {
-        return; // the projected triangles are still current
+        const std::uint32_t scale = std::max(state.settings.gatherFieldScale, 1u);
+        return glm::uvec2(std::max(state.gatherViewportWidth / scale, 16u),
+            std::max(state.gatherViewportHeight / scale, 16u));
     }
-    out.clear();
-    surface.gatherTransformBits = transformBits;
-    surface.gatherRasterSerial  = state.gatherRasterSerial;
-    // Transmissive surfaces stay out of the view GBuffer alongside the
-    // excluded ones: the field describes the displayed opaque surface's
-    // indirect light, and at a transmissive surface's pixels that is the
-    // receiver behind it (the water's pixel shows the pool floor the
-    // refraction path bends toward, so the floor's gather - caustics
-    // included - is what the field must carry there). The transmissive
-    // surface's own diffuse share rides its material opacity, and its
-    // specular arrives through the reflection field's refracted chains,
-    // not this field.
-    if (surface.excluded || surface.opacity < 1.0f
-        || engine::renderer::gbufferSurfaceOutsideFrustum(state.viewProjection, surface))
-    {
-        return;
-    }
-    const GiSurfaceGeometry &geometry = surface.geometry;
-    // Transform every vertex once (not once per triangle corner); the world
-    // positions follow the surface's transform alone, the clip positions the
-    // transform and the view (the reflection field's split caches).
-    std::vector<glm::vec3> &world = surface.gatherWorldPositions;
-    std::vector<glm::vec4> &clip  = surface.gatherClipPositions;
-    world.resize(geometry.positions.size());
-    clip.resize(geometry.positions.size());
-    if (worldDirty)
-    {
-        for (std::size_t vertex = 0; vertex < geometry.positions.size(); ++vertex)
-        {
-            world[vertex] = glm::vec3(surface.transform * glm::vec4(geometry.positions[vertex], 1.0f));
-        }
-    }
-    {
-        for (std::size_t vertex = 0; vertex < geometry.positions.size(); ++vertex)
-        {
-            clip[vertex] = state.viewProjection * glm::vec4(world[vertex], 1.0f);
-        }
-    }
-    const std::uint32_t triangleCount = static_cast<std::uint32_t>(geometry.indices.size() / 3);
-    for (std::uint32_t triangle = 0; triangle < triangleCount; ++triangle)
-    {
-        ClipVertex polygon[4];
-        ClipVertex input[3];
-        for (std::uint32_t corner = 0; corner < 3; ++corner)
-        {
-            const std::uint32_t index = geometry.indices[triangle * 3 + corner];
-            input[corner].clip  = clip[index];
-            input[corner].world = world[index];
-            input[corner].bary  = glm::vec3(corner == 0 ? 1.0f : 0.0f, corner == 1 ? 1.0f : 0.0f, corner == 2 ? 1.0f : 0.0f);
-        }
-        // Sutherland-Hodgman against the shared near plane: triangles that
-        // cross it are clipped instead of discarded.
-        const std::uint32_t count = engine::renderer::gbufferClipTriangleNearPlane(input, polygon);
-        if (count < 3)
-        {
-            continue;
-        }
-        ScreenVertex projected[4];
-        for (std::uint32_t corner = 0; corner < count; ++corner)
-        {
-            engine::renderer::gbufferProjectVertex(polygon[corner], projected[corner], width, height);
-        }
-        for (std::uint32_t fan = 1; fan + 1 < count; ++fan)
-        {
-            ScreenTriangle screen;
-            screen.vertex[0] = projected[0];
-            screen.vertex[1] = projected[fan];
-            screen.vertex[2] = projected[fan + 1];
-            screen.surface   = surfaceIndex;
-            screen.triangle  = triangle;
-            out.push_back(screen);
-        }
-    }
+    return glm::uvec2(std::max(state.settings.debugInternalWidth, 16u),
+        std::max(state.settings.debugInternalHeight, 16u));
 }
 
-void rasterizeBand(GiPipelineState &state, const std::vector<ScreenTriangle> &triangles,
-    const std::vector<std::uint32_t> &binned, std::uint32_t rowBegin, std::uint32_t rowEnd)
+void rasterizeViewGBuffer(RcPipelineState &state, TaskScheduler *scheduler)
 {
-    const std::uint32_t width = state.viewWidth;
-    for (const std::uint32_t triangleIndex : binned)
-    {
-        const ScreenTriangle &screen = triangles[triangleIndex];
-        const glm::vec2 a = screen.vertex[0].pixel;
-        const glm::vec2 b = screen.vertex[1].pixel;
-        const glm::vec2 c = screen.vertex[2].pixel;
-        const glm::vec2 boundsMin = glm::min(a, glm::min(b, c));
-        const glm::vec2 boundsMax = glm::max(a, glm::max(b, c));
-        const std::int32_t xBegin = std::max(static_cast<std::int32_t>(std::floor(boundsMin.x)), 0);
-        const std::int32_t xEnd   = std::min(static_cast<std::int32_t>(std::ceil(boundsMax.x)) + 1,
-            static_cast<std::int32_t>(width));
-        const std::int32_t yBegin = std::max(static_cast<std::int32_t>(std::floor(boundsMin.y)), static_cast<std::int32_t>(rowBegin));
-        const std::int32_t yEnd   = std::min(static_cast<std::int32_t>(std::ceil(boundsMax.y)) + 1,
-            static_cast<std::int32_t>(rowEnd));
-        if (xBegin >= xEnd || yBegin >= yEnd)
-        {
-            continue;
-        }
-        const glm::vec2 edge1 = b - a;
-        const glm::vec2 edge2 = c - a;
-        const float     denominator = edge1.x * edge2.y - edge2.x * edge1.y;
-        if (std::fabs(denominator) < 1.0e-12f)
-        {
-            continue;
-        }
-        const GiSurface         &surface  = state.surfaces[screen.surface];
-        const GiSurfaceGeometry &geometry = surface.geometry;
-        const std::uint32_t      i0 = geometry.indices[screen.triangle * 3 + 0];
-        const std::uint32_t      i1 = geometry.indices[screen.triangle * 3 + 1];
-        const std::uint32_t      i2 = geometry.indices[screen.triangle * 3 + 2];
-        for (std::int32_t y = yBegin; y < yEnd; ++y)
-        {
-            for (std::int32_t x = xBegin; x < xEnd; ++x)
-            {
-                // Coverage and perspective-correct weights from the shared
-                // GBuffer raster core (identical in reflection_field).
-                engine::renderer::GbufferSampleWeights weights;
-                if (!engine::renderer::gbufferTriangleSample(screen,
-                        1.0f / denominator,
-                        glm::vec2(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f),
-                        weights))
-                {
-                    continue;
-                }
-                const glm::vec3 &worldPosition = weights.worldPosition;
-                const float      distance     = glm::length(worldPosition - state.cameraPosition);
-                const std::size_t pixelIndex  = static_cast<std::size_t>(y) * width + static_cast<std::size_t>(x);
-                if (distance >= state.viewDepth[pixelIndex])
-                {
-                    continue;
-                }
-                const glm::vec3 &bary = weights.bary;
-                glm::vec3 localNormal = geometry.normals[i0] * bary.x + geometry.normals[i1] * bary.y
-                                      + geometry.normals[i2] * bary.z;
-                const float normalLength = glm::length(localNormal);
-                localNormal = normalLength > 1.0e-8f ? localNormal / normalLength : glm::vec3(0.0f, 1.0f, 0.0f);
-                state.viewDepth[pixelIndex]         = distance;
-                state.viewWorldPosition[pixelIndex] = worldPosition;
-                state.viewSurfaceIndex[pixelIndex]  = screen.surface;
-                state.viewNormal[pixelIndex]        = glm::normalize(surface.normalMatrix * localNormal);
-                state.viewAlbedo[pixelIndex] = surface.albedo
-                    * (geometry.colors[i0] * bary.x + geometry.colors[i1] * bary.y + geometry.colors[i2] * bary.z);
-                state.viewEmissive[pixelIndex] = surface.emissive;
-                state.viewFlags[pixelIndex]    = static_cast<std::uint8_t>(surface.unlit ? 1u : 0u);
-            }
-        }
-    }
-}
-
-void rasterizeViewGBuffer(GiPipelineState &state, TaskScheduler *scheduler)
-{
-    // The resolution follows the pushed gather viewport when a consumer set
-    // one (divided by gather.field_scale; the exported field and the debug
-    // views share the buffers, so one rasterization serves both), and the
-    // fixed debug internal size otherwise.
-    const std::uint32_t width  = state.gatherViewportWidth != 0
-        ? std::max(state.gatherViewportWidth / std::max(state.settings.gatherFieldScale, 1u), 16u)
-        : std::max(state.settings.debugInternalWidth, 16u);
-    const std::uint32_t height = state.gatherViewportHeight != 0
-        ? std::max(state.gatherViewportHeight / std::max(state.settings.gatherFieldScale, 1u), 16u)
-        : std::max(state.settings.debugInternalHeight, 16u);
+    const glm::uvec2    resolution = gatherViewResolution(state);
+    const std::uint32_t width      = resolution.x;
+    const std::uint32_t height     = resolution.y;
     state.viewWidth  = width;
     state.viewHeight = height;
     const std::size_t pixelCount = static_cast<std::size_t>(width) * height;
-    state.viewDepth.assign(pixelCount, backgroundDepth);
+    state.viewDepth.assign(pixelCount, viewRasterBackgroundDepth);
     state.viewNormal.assign(pixelCount, glm::vec3(0.0f));
     state.viewWorldPosition.assign(pixelCount, glm::vec3(0.0f));
     state.viewAlbedo.assign(pixelCount, glm::vec3(0.0f));
@@ -263,88 +95,32 @@ void rasterizeViewGBuffer(GiPipelineState &state, TaskScheduler *scheduler)
     state.viewFlags.assign(pixelCount, 0u);
     state.viewSurfaceIndex.assign(pixelCount, noSurface);
 
-    // A field-size or view change retires every projected-triangle cache
-    // (the pixel coordinates depend on the resolution, the clip positions on
-    // the view); a registry change does the same through the mutators.
-    if (state.gatherRasterWidth != width || state.gatherRasterHeight != height)
-    {
-        state.gatherRasterWidth  = width;
-        state.gatherRasterHeight = height;
-        ++state.gatherRasterSerial;
-    }
-    if (!state.gatherRasterViewValid || !(state.gatherRasterViewProjection == state.viewProjection))
-    {
-        state.gatherRasterViewProjection = state.viewProjection;
-        state.gatherRasterViewValid      = true;
-        ++state.gatherRasterSerial;
-    }
-    // The per-surface lists follow the registry exactly (both directions):
-    // a destroyed surface's list would otherwise keep referencing its
-    // now-stale surface index, and the concat walk below would hand those
-    // triangles to the rasterizer against a surfaces vector that no longer
-    // holds that index.
-    if (state.gatherRasterTriangles.size() != state.surfaces.size())
-    {
-        state.gatherRasterTriangles.resize(state.surfaces.size());
-        ++state.gatherRasterSerial;
-    }
-    // Phase 1: per-surface triangle setup (parallel over surfaces, into the
-    // persistent per-surface lists).
-    parallelRange(scheduler, state.surfaces.size(), 1,
-        [&](std::size_t begin, std::size_t end)
+    lighting::rasterizeViewGBuffer(state, state.registry.surfaces, scheduler, width, height,
+        [](const RcSurface &surface) { return gatherSurfaceRasterFilter(surface); },
+        [](RcPipelineState &state, const ViewScreenTriangle &screen,
+            const engine::renderer::GbufferSampleWeights &weights, const SceneSurfaceGeometry &geometry,
+            std::uint32_t i0, std::uint32_t i1, std::uint32_t i2, std::size_t pixelIndex)
         {
-            for (std::size_t surface = begin; surface < end; ++surface)
+            const glm::vec3 &worldPosition = weights.worldPosition;
+            const float      distance      = glm::length(worldPosition - state.cameraPosition);
+            if (distance >= state.viewDepth[pixelIndex])
             {
-                setupSurfaceTriangles(state, static_cast<std::uint32_t>(surface), width, height,
-                    state.gatherRasterTriangles[surface]);
+                return;
             }
-        });
-    state.gatherRasterConcat.clear();
-    for (const std::vector<ScreenTriangle> &list : state.gatherRasterTriangles)
-    {
-        state.gatherRasterConcat.insert(state.gatherRasterConcat.end(), list.begin(), list.end());
-    }
-    const std::vector<ScreenTriangle> &triangles = state.gatherRasterConcat;
-    // Phase 2: bin triangles into row bands (kept in submission order).
-    const std::uint32_t bandCount = (height + bandRows - 1) / bandRows;
-    if (state.gatherRasterBins.size() != bandCount)
-    {
-        state.gatherRasterBins.assign(bandCount, std::vector<std::uint32_t>());
-    }
-    else
-    {
-        for (std::vector<std::uint32_t> &bin : state.gatherRasterBins)
-        {
-            bin.clear();
-        }
-    }
-    std::vector<std::vector<std::uint32_t>> &bins = state.gatherRasterBins;
-    for (std::uint32_t index = 0; index < triangles.size(); ++index)
-    {
-        const ScreenTriangle &screen = triangles[index];
-        const float yMin = std::min({screen.vertex[0].pixel.y, screen.vertex[1].pixel.y, screen.vertex[2].pixel.y});
-        const float yMax = std::max({screen.vertex[0].pixel.y, screen.vertex[1].pixel.y, screen.vertex[2].pixel.y});
-        if (yMax < 0.0f || yMin > static_cast<float>(height))
-        {
-            continue;
-        }
-        const std::int32_t firstBand = std::max(static_cast<std::int32_t>(std::floor(yMin)) / static_cast<std::int32_t>(bandRows), 0);
-        const std::int32_t lastBand  = std::min(static_cast<std::int32_t>(std::ceil(yMax)) / static_cast<std::int32_t>(bandRows),
-            static_cast<std::int32_t>(bandCount) - 1);
-        for (std::int32_t band = firstBand; band <= lastBand; ++band)
-        {
-            bins[band].push_back(index);
-        }
-    }
-    // Phase 3: bands are disjoint rows, so they rasterize in parallel.
-    parallelRange(scheduler, bandCount, 1,
-        [&](std::size_t begin, std::size_t end)
-        {
-            for (std::size_t band = begin; band < end; ++band)
-            {
-                const std::uint32_t rowBegin = static_cast<std::uint32_t>(band) * bandRows;
-                rasterizeBand(state, triangles, bins[band], rowBegin, std::min(rowBegin + bandRows, height));
-            }
+            const RcSurface &surface = state.registry.surfaces[screen.surface];
+            const glm::vec3 &bary    = weights.bary;
+            glm::vec3 localNormal = geometry.normals[i0] * bary.x + geometry.normals[i1] * bary.y
+                                  + geometry.normals[i2] * bary.z;
+            const float normalLength = glm::length(localNormal);
+            localNormal = normalLength > 1.0e-8f ? localNormal / normalLength : glm::vec3(0.0f, 1.0f, 0.0f);
+            state.viewDepth[pixelIndex]         = distance;
+            state.viewWorldPosition[pixelIndex] = worldPosition;
+            state.viewSurfaceIndex[pixelIndex]  = screen.surface;
+            state.viewNormal[pixelIndex]        = glm::normalize(surface.normalMatrix * localNormal);
+            state.viewAlbedo[pixelIndex] = surface.albedo
+                * (geometry.colors[i0] * bary.x + geometry.colors[i1] * bary.y + geometry.colors[i2] * bary.z);
+            state.viewEmissive[pixelIndex] = surface.emissive;
+            state.viewFlags[pixelIndex]    = static_cast<std::uint8_t>(surface.unlit ? 1u : 0u);
         });
 }
 
@@ -352,11 +128,11 @@ void rasterizeViewGBuffer(GiPipelineState &state, TaskScheduler *scheduler)
 
 // Resolves one gather ray: short surface-cache trace first, then the world
 // cache (level 0, then the coarser level 1), then the skylight.
-glm::vec3 gatherRayRadiance(const GiPipelineState &state, const glm::vec3 &position, const glm::vec3 &direction,
+glm::vec3 gatherRayRadiance(const RcPipelineState &state, const glm::vec3 &position, const glm::vec3 &direction,
     float *outHitDistance = nullptr)
 {
     const float shortDistance = std::max(state.settings.screenRayDistance, 0.05f);
-    const GiShadingHit hit = traceSceneShading(state, GiRay{position, direction, shortDistance});
+    const RcShadingHit hit = traceSceneShading(state, SceneRay{position, direction, shortDistance});
     if (outHitDistance != nullptr)
     {
         *outHitDistance = hit.hit ? hit.t : -1.0f;
@@ -372,8 +148,8 @@ glm::vec3 gatherRayRadiance(const GiPipelineState &state, const glm::vec3 &posit
         // No usable cache here (outside both levels, or every surrounding
         // probe invalid): continue the ray through the scene instead of
         // dropping its energy, then fall back to the skylight.
-        const GiShadingHit far = traceSceneShading(
-            state, GiRay{position + direction * shortDistance, direction, std::max(state.settings.maxTraceDistance - shortDistance, 0.0f)});
+        const RcShadingHit far = traceSceneShading(
+            state, SceneRay{position + direction * shortDistance, direction, std::max(state.settings.maxTraceDistance - shortDistance, 0.0f)});
         if (!far.hit)
         {
             return state.environment.skyRadiance(direction);
@@ -387,7 +163,7 @@ glm::vec3 gatherRayRadiance(const GiPipelineState &state, const glm::vec3 &posit
     return value;
 }
 
-void traceScreenProbes(GiPipelineState &state, TaskScheduler *scheduler)
+void traceScreenProbes(RcPipelineState &state, TaskScheduler *scheduler)
 {
     const std::uint32_t width  = state.viewWidth;
     const std::uint32_t height = state.viewHeight;
@@ -395,6 +171,10 @@ void traceScreenProbes(GiPipelineState &state, TaskScheduler *scheduler)
     const std::uint32_t probeWidth  = std::max((width + scale - 1u) / scale, 1u);
     const std::uint32_t probeHeight = std::max((height + scale - 1u) / scale, 1u);
     const std::size_t   directionCount = state.screenProbeDirections.size();
+    // Edge of the screen probes' octahedral direction map (the configured
+    // gather.screen_probe_resolution; the direction table was built for it).
+    const std::uint32_t screenProbeMapEdge
+        = static_cast<std::uint32_t>(std::sqrt(static_cast<double>(directionCount)) + 0.5);
     const std::size_t   probeCount  = static_cast<std::size_t>(probeWidth) * probeHeight;
     if (state.screenProbeRadiance.size() != probeCount * directionCount)
     {
@@ -427,8 +207,14 @@ void traceScreenProbes(GiPipelineState &state, TaskScheduler *scheduler)
         {
             std::uint32_t probesDone = 0;
             std::uint32_t raysDone   = 0;
-            std::vector<std::uint32_t> candidates;
-            std::vector<float>         luminance;
+            // Per-worker candidate/luminance lists, reserved once per worker
+            // thread and reused every pass (updateProbe's thread_local
+            // convention): a pass whose scheduler splits one row range per
+            // chunk would otherwise re-allocate them per chunk.
+            thread_local std::vector<std::uint32_t> candidates;
+            thread_local std::vector<float>         luminance;
+            candidates.clear();
+            luminance.clear();
             for (std::size_t probeY = rowBegin; probeY < rowEnd; ++probeY)
             {
                 for (std::uint32_t probeX = 0; probeX < probeWidth; ++probeX)
@@ -448,7 +234,7 @@ void traceScreenProbes(GiPipelineState &state, TaskScheduler *scheduler)
                     const std::uint32_t pixelY = std::min(static_cast<std::uint32_t>(probeY) * scale
                             + static_cast<std::uint32_t>(jitterY * scale), height - 1u);
                     const std::size_t pixelIndex = static_cast<std::size_t>(pixelY) * width + pixelX;
-                    if (isBackground(state.viewDepth[pixelIndex]))
+                    if (isViewRasterBackground(state.viewDepth[pixelIndex]))
                     {
                         continue; // background: no probe
                     }
@@ -554,10 +340,10 @@ void traceScreenProbes(GiPipelineState &state, TaskScheduler *scheduler)
                         }
                         // A direction jittered inside the selected texel, so the
                         // traced direction and the texel it is stored into agree.
-                        const float u = (static_cast<float>(selected % screenProbeResolution) + randomFloat(seed))
-                            / static_cast<float>(screenProbeResolution) * 2.0f - 1.0f;
-                        const float v = (static_cast<float>(selected / screenProbeResolution) + randomFloat(seed))
-                            / static_cast<float>(screenProbeResolution) * 2.0f - 1.0f;
+                        const float u = (static_cast<float>(selected % screenProbeMapEdge) + randomFloat(seed))
+                            / static_cast<float>(screenProbeMapEdge) * 2.0f - 1.0f;
+                        const float v = (static_cast<float>(selected / screenProbeMapEdge) + randomFloat(seed))
+                            / static_cast<float>(screenProbeMapEdge) * 2.0f - 1.0f;
                         glm::vec3 direction = octahedralDecode(u, v);
                         const float facing = glm::dot(direction, normal);
                         if (facing < 0.02f)
@@ -613,7 +399,7 @@ void traceScreenProbes(GiPipelineState &state, TaskScheduler *scheduler)
 // filter. Writes gatherIrradiance per pixel (the raw accumulated indirect
 // irradiance E, the temporal history) and gatherFiltered (the display value
 // the debug views read).
-void resolvePixelIrradiance(GiPipelineState &state, TaskScheduler *scheduler)
+void resolvePixelIrradiance(RcPipelineState &state, TaskScheduler *scheduler)
 {
     const std::uint32_t width  = state.viewWidth;
     const std::uint32_t height = state.viewHeight;
@@ -664,7 +450,7 @@ void resolvePixelIrradiance(GiPipelineState &state, TaskScheduler *scheduler)
                 {
                     const std::size_t pixelIndex = y * width + x;
                     const float       depth      = state.viewDepth[pixelIndex];
-                    if (isBackground(depth))
+                    if (isViewRasterBackground(depth))
                     {
                         state.gatherIrradiance[pixelIndex] = glm::vec3(0.0f);
                         state.gatherFiltered[pixelIndex]   = glm::vec3(0.0f);
@@ -751,7 +537,7 @@ void resolvePixelIrradiance(GiPipelineState &state, TaskScheduler *scheduler)
                         if (sameView)
                         {
                             const float previousDepth = state.gatherPreviousDepth[pixelIndex];
-                            if (!isBackground(previousDepth)
+                            if (!isViewRasterBackground(previousDepth)
                                 && std::fabs(previousDepth - depth) / (depth + 1.0f)
                                     < state.settings.gatherTemporalDepthTolerance)
                             {
@@ -775,7 +561,7 @@ void resolvePixelIrradiance(GiPipelineState &state, TaskScheduler *scheduler)
                                         + static_cast<std::size_t>(previousXi);
                                     const float previousDepth = state.gatherPreviousDepth[previousIndex];
                                     const float depthChange   = std::fabs(previousDepth - depth) / (depth + 1.0f);
-                                    if (!isBackground(previousDepth)
+                                    if (!isViewRasterBackground(previousDepth)
                                         && depthChange < state.settings.gatherTemporalDepthTolerance)
                                     {
                                         irradiance = glm::mix(irradiance, state.gatherIrradiancePrevious[previousIndex], temporalBlend);
@@ -814,7 +600,7 @@ void resolvePixelIrradiance(GiPipelineState &state, TaskScheduler *scheduler)
             {
                 const std::size_t pixelIndex = y * width + x;
                 const std::uint32_t pixelSurface = state.viewSurfaceIndex[pixelIndex];
-                if (pixelSurface >= state.surfaces.size() || !state.surfaces[pixelSurface].causticReceiver)
+                if (pixelSurface >= state.registry.surfaces.size() || !state.registry.surfaces[pixelSurface].causticReceiver)
                 {
                     continue;
                 }
@@ -827,7 +613,7 @@ void resolvePixelIrradiance(GiPipelineState &state, TaskScheduler *scheduler)
     };
     const bool anyCausticReceiver = [&state]
     {
-        for (const GiSurface &surface : state.surfaces)
+        for (const RcSurface &surface : state.registry.surfaces)
         {
             if (surface.causticReceiver)
             {
@@ -858,7 +644,7 @@ void resolvePixelIrradiance(GiPipelineState &state, TaskScheduler *scheduler)
                 for (std::uint32_t x = 0; x < width; ++x)
                 {
                     const std::size_t pixelIndex = y * width + x;
-                    if (isBackground(state.viewDepth[pixelIndex]))
+                    if (isViewRasterBackground(state.viewDepth[pixelIndex]))
                     {
                         continue;
                     }
@@ -878,7 +664,7 @@ void resolvePixelIrradiance(GiPipelineState &state, TaskScheduler *scheduler)
                                 continue;
                             }
                             const std::size_t sampleIndex = static_cast<std::size_t>(sy) * width + sx;
-                            if (isBackground(state.viewDepth[sampleIndex]))
+                            if (isViewRasterBackground(state.viewDepth[sampleIndex]))
                             {
                                 continue;
                             }
@@ -910,7 +696,7 @@ namespace
 // display buffer written to <prefix>_pre.ppm / <prefix>_post.ppm around the
 // pass loop, so a divergence between the evaluate-time field and the
 // debug-export field can be localized to the passes themselves.
-void dumpFieldBracket(const GiPipelineState &state, const char *suffix)
+void dumpFieldBracket(const RcPipelineState &state, const char *suffix)
 {
     const std::string &prefix = state.settings.debugExportFieldPrefix;
     if (prefix.empty() || state.viewWidth == 0 || state.gatherFiltered.size() != static_cast<std::size_t>(state.viewWidth) * state.viewHeight)
@@ -938,7 +724,7 @@ void dumpFieldBracket(const GiPipelineState &state, const char *suffix)
 
 } // namespace
 
-void runGatherPasses(GiPipelineState &state, TaskScheduler *scheduler, std::uint32_t gatherPasses)
+void runGatherPasses(RcPipelineState &state, TaskScheduler *scheduler, std::uint32_t gatherPasses)
 {
     rasterizeViewGBuffer(state, scheduler);
     dumpFieldBracket(state, "_pre.ppm");

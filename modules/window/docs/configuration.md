@@ -22,6 +22,7 @@ Every value is read in `construct()` and again whenever a `ConfigurationReloaded
 | `window.height` | integer | 1 - 4294967295 | `720` | Default window height, used when a caller's `WindowDescription::height` is 0. |
 | `window.maximized` | boolean | any TOML boolean | unset | Default for `WindowDescription::maximized` (struct default `false`, the GLFW maximized hint) when the caller leaves `hasMaximized` false. |
 | `window.maximum_height` | integer | 0 - 2147483647 | `0` | As `maximum_width`, for height. |
+| `window.maximum_touch_contacts` | integer | 1 - 1024 | `256` | Most simultaneous touch contacts one window tracks through the `submitTouchEvent` ingress; a `Began` phase for an additional contact is rejected until an active one ends. Copied into every window at creation like the other resource limits. |
 | `window.maximum_width` | integer | 0 - 2147483647 | `0` | Default maximum width (0 = no limit); sizes are clamped into it. |
 | `window.minimum_height` | integer | 0 - 2147483647 | `0` | As `minimum_width`, for height. |
 | `window.minimum_width` | integer | 0 - 2147483647 | `0` | Default minimum width applied at creation when the caller's limit is 0 (`0` = no limit). Sizes are clamped into it. |
@@ -51,7 +52,7 @@ At window creation the resolved defaults only fill fields the caller genuinely l
 
 Because the values are defaults rather than commands, reloading configuration never resizes or moves a window that already exists; the new values apply to windows created afterwards.
 
-The six resource limits (`clipboard_limit_bytes`, `drop_batch_limit`, `drop_batch_limit_bytes`, `drop_file_limit`, `drop_path_limit_bytes`, `headless_surface_budget_bytes`) follow the same rule: each window carries its own snapshot taken at creation, so its clipboard and dropped-file handling honor the limits that were in force then.
+The seven resource limits (`clipboard_limit_bytes`, `drop_batch_limit`, `drop_batch_limit_bytes`, `drop_file_limit`, `drop_path_limit_bytes`, `headless_surface_budget_bytes`, `maximum_touch_contacts`) follow the same rule: each window carries its own snapshot taken at creation, so its clipboard, dropped-file, and touch-ingress handling honor the limits that were in force then.
 
 The two exceptions are the runtime knobs `gamepad_polling` and `gamepad_axis_threshold`. The module forwards them to the active backend on every reload (and after backend initialization), so they affect the very next event pump.
 

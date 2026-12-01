@@ -2,7 +2,7 @@
 
 All keys live in the `[skeletal_animation]` section. Defaults ship in `config.toml`; the application config (or a profile) may override them. `module.toml` mirrors the keys under `config_keys`, and the kernel feeds that list into its unknown-key validation.
 
-Every value is read once in `construct()`; the module does not follow configuration reloads. Keys are listed alphabetically.
+Every value is read in `construct()` and re-read whenever a configuration reload changes a key in the `[skeletal_animation]` section. Keys are listed alphabetically.
 
 | Key | Type | Valid range / values | Default | Effect |
 | --- | --- | --- | --- | --- |
@@ -32,7 +32,7 @@ Invalid values fall back to the built-in defaults; the budgets bite at creation 
 
 Out-of-range integer values, missing values, and invalid strings are ignored and the built-in default stays active. Budgets are enforced when objects or sampling caches are created.
 
-Lowering a configured limit affects new allocations; it does not evict existing objects. `stop()` releases all records and resets usage counters.
+A reload applies the same validation as the initial read: out-of-range values keep the built-in default. Lowering a configured limit affects new allocations; it does not evict existing objects. `stop()` releases all records and resets usage counters.
 
 ## Where the budgets show up
 

@@ -88,7 +88,11 @@ void rfSpatialReuse(RfPipelineState &state, TaskScheduler *scheduler)
 
     const std::uint32_t radius    = state.settings.spatialReuseRadius;
     const float         planeTolerance = state.settings.filterPlaneTolerance; // same-surface plane distance gate (m)
-    const float         roughnessTolerance = 0.15f;
+    // The roughness-similarity half-width is the exported-grid constant the
+    // renderer's field sample gates with (reflectionFieldRoughnessBand): one
+    // definition of "same material" across the module boundary instead of a
+    // second local literal.
+    const float         roughnessTolerance = reflectionFieldRoughnessBand;
 
     // Luminance of this frame's raw field, once per texel (the spatial pass
     // and the bilateral pass both weight through it).
@@ -222,12 +226,15 @@ void rfTemporalAccumulate(RfPipelineState &state, TaskScheduler *scheduler)
 {
     const std::size_t pixelCount = static_cast<std::size_t>(state.fieldWidth) * state.fieldHeight;
     // The published field of the previous frame becomes this pass's history
-    // by swapping the buffers rather than copying them: this pass reassigns
-    // fieldFiltered wholesale below, so after the swap the old history buffer
-    // is scratch that the fill overwrites, and the reprojection reads the
-    // last published field through historyField at no copy cost.
+    // by swapping the buffers rather than copying them: this pass writes
+    // fieldFiltered wholesale below (every texel takes exactly one of the
+    // reuse / invalid / fresh / changed / blend paths), so after the swap the
+    // old history buffer is scratch that the pass overwrites, and the
+    // reprojection reads the last published field through historyField at no
+    // copy cost. A resize (not an assign) covers a resolution change without
+    // re-zeroing a buffer the loop fully rewrites.
     state.historyField.swap(state.fieldFiltered);
-    state.fieldFiltered.assign(pixelCount, glm::vec3(0.0f));
+    state.fieldFiltered.resize(pixelCount);
     state.scratchDisoccluded.assign(pixelCount, 0u);
     // The per-texel accumulation depth travels with the field: a resolution
     // change invalidates every texel's history, so every length restarts.
@@ -282,7 +289,7 @@ void rfTemporalAccumulate(RfPipelineState &state, TaskScheduler *scheduler)
                                         = static_cast<std::size_t>(hy) * state.fieldWidth + hx;
                                     const float currentDepth = state.gbufferDepth[index];
                                     const float historyDepth = state.historyDepth[hIndex];
-                                    if (!rfIsBackground(historyDepth)
+                                    if (!isViewRasterBackground(historyDepth)
                                         && std::fabs(historyDepth - currentDepth)
                                             < state.settings.reprojectionDepthTolerance
                                                 * std::max(currentDepth, 1.0f))
@@ -360,7 +367,7 @@ void rfTemporalAccumulate(RfPipelineState &state, TaskScheduler *scheduler)
                                     // surface was revealed and the corner is
                                     // rejected.
                                     const float historyDepth = state.historyDepth[hIndex];
-                                    if (rfIsBackground(historyDepth)
+                                    if (isViewRasterBackground(historyDepth)
                                         || std::fabs(historyDepth - currentDepth)
                                             >= state.settings.reprojectionDepthTolerance
                                                 * std::max(currentDepth, 1.0f))
@@ -489,8 +496,8 @@ void rfTemporalAccumulate(RfPipelineState &state, TaskScheduler *scheduler)
                     // sample every frame (the stride exemption), so the cap
                     // never blends against a stale carry.
                     const bool texelDynamic = state.gbufferSurface[index] != noSurface
-                        && static_cast<std::size_t>(state.gbufferSurface[index]) < state.surfaces.size()
-                        && state.surfaces[state.gbufferSurface[index]].dynamic;
+                        && static_cast<std::size_t>(state.gbufferSurface[index]) < state.registry.surfaces.size()
+                        && state.registry.surfaces[state.gbufferSurface[index]].dynamic;
                     const float texelStrength = texelDynamic
                         ? std::min(strength, state.settings.temporalDynamicStrengthCap)
                         : strength;
@@ -502,10 +509,11 @@ void rfTemporalAccumulate(RfPipelineState &state, TaskScheduler *scheduler)
             }
         });
 
-    // This frame's depth becomes what the next reprojection validates
-    // against (a copy: the raster pass reassigns gbufferDepth wholesale next
-    // frame, so the history must own its own buffer).
-    state.historyDepth = state.gbufferDepth;
+    // This frame's depth already sits in historyDepth: the raster's swap
+    // handed the previous frame's buffer over at its start, so the depth the
+    // next reprojection validates against is parked at zero copy cost (the
+    // raster reassigns gbufferDepth wholesale every frame, which is what
+    // made the hand-off swappable).
     state.historyViewProjection = state.viewProjection;
     state.historyWidth  = state.fieldWidth;
     state.historyHeight = state.fieldHeight;

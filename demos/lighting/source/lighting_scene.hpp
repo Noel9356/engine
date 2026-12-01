@@ -198,7 +198,7 @@ private:
         std::uint8_t meshSlot     = 0; // 0 box, 1 sphere, 2 column
         std::uint8_t materialSlot = 0;
         bool        dynamic = false;
-        engine::radiance_cache::GiSurfaceHandle giSurface = engine::radiance_cache::invalidGiSurface;
+        engine::radiance_cache::RadianceSurfaceHandle giSurface = engine::radiance_cache::invalidRadianceSurface;
         engine::reflection_field::ReflectionSurfaceHandle reflectionSurface
             = engine::reflection_field::invalidReflectionSurface;
     };
@@ -213,7 +213,7 @@ private:
         float      scale = 1.0f;
         std::uint8_t meshSlot     = 0;
         std::uint8_t materialSlot = 0; // indexes showcaseMaterials_
-        engine::radiance_cache::GiSurfaceHandle giSurface = engine::radiance_cache::invalidGiSurface;
+        engine::radiance_cache::RadianceSurfaceHandle giSurface = engine::radiance_cache::invalidRadianceSurface;
         engine::reflection_field::ReflectionSurfaceHandle reflectionSurface
             = engine::reflection_field::invalidReflectionSurface;
     };
@@ -263,7 +263,7 @@ private:
     bool registerSurfaces();
     bool registerBorrowedGeometry(const std::vector<glm::vec3> &positions, const std::vector<glm::vec3> &normals,
         const std::vector<glm::vec3> &colors, const std::vector<std::uint32_t> &indices, const glm::mat4 &transform,
-        const SurfaceFacts &facts, engine::radiance_cache::GiSurfaceHandle &outGiSurface,
+        const SurfaceFacts &facts, engine::radiance_cache::RadianceSurfaceHandle &outGiSurface,
         engine::reflection_field::ReflectionSurfaceHandle &outReflectionSurface);
     void buildStaticMaterials();
     void composeDrawCommands();
@@ -323,8 +323,8 @@ private:
     float                                     poolWaterHalfZ_ = 0.0f;
     float                                     poolWaterY_     = 0.0f;
     double                                    poolWaterLastBakeSeconds = -1.0;
-    engine::radiance_cache::GiSurfaceHandle           poolWaterGiSurface_
-        = engine::radiance_cache::invalidGiSurface;
+    engine::radiance_cache::RadianceSurfaceHandle           poolWaterGiSurface_
+        = engine::radiance_cache::invalidRadianceSurface;
     engine::reflection_field::ReflectionSurfaceHandle poolWaterReflectionSurface_
         = engine::reflection_field::invalidReflectionSurface;
 
@@ -380,7 +380,7 @@ private:
 
     // The ground tile transforms: a fixed grid centered on the anchor.
     std::vector<glm::mat4>   groundTransforms_;
-    std::vector<engine::radiance_cache::GiSurfaceHandle>             groundGiSurfaces_;
+    std::vector<engine::radiance_cache::RadianceSurfaceHandle>             groundGiSurfaces_;
     std::vector<engine::reflection_field::ReflectionSurfaceHandle>   groundReflectionSurfaces_;
 
     // Per-frame command state. The stores are reserved once and cleared per

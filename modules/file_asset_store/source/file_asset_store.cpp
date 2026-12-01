@@ -46,6 +46,10 @@ namespace engine::file_asset_store
 namespace
 {
 
+// MiB conversion shared by the configuration parsing and the hardware-derived
+// budget path.
+constexpr std::uint64_t bytesPerMegabyte = 1024ull * 1024ull;
+
 // Translates an AssetRequestPriority to the kernel TaskPriority; Default
 // resolves to the configured default_async_priority.
 TaskPriority resolveTaskPriority(AssetRequestPriority requested, TaskPriority defaultPriority) noexcept
@@ -91,6 +95,18 @@ bool parseEvictionPolicy(const std::string &text, EvictionPolicy &out) noexcept
     return true;
 }
 
+// Reads an integer key into `target` when the value is present, integral, and
+// inside [minimum, maximum]; any other case silently leaves the current value
+// (the built-in default or the value an earlier parse step installed), the
+// module's standing configuration convention.
+void readBoundedInteger(ParticipantContext &context, const char *key, std::int64_t minimum, std::int64_t maximum,
+    std::int64_t &target)
+{
+    if (const auto value = context.configurationIntegerInSection("file_asset_store", key);
+        value && *value >= minimum && *value <= maximum)
+        target = *value;
+}
+
 // ModuleInterface implementation: owns the cache, loader, config, and the
 // capability vtable. The capability methods are thin forwarders into the
 // cache and loader; the orchestrator (readAsset) coordinates budget
@@ -122,10 +138,9 @@ public:
         // Structural keys (allow_absolute_paths, root_directory,
         // maximum_path_bytes, maximum_catalog_bytes, maximum_catalog_entries,
         // cooked_catalog_path, cooked_object_directory,
-        // verify_cooked_asset_hashes, verify_loose_asset_hashes,
-        // readahead_hint, drop_after_read, canonical_path_cache_size,
-        // eviction_policy) describe the store's wiring, not the machine, and
-        // stay effective in both modes below.
+        // verify_cooked_asset_hashes, readahead_hint, drop_after_read,
+        // canonical_path_cache_size, eviction_policy) describe the store's
+        // wiring, not the machine, and stay effective in both modes below.
         if (context.configurationBooleanInSection("file_asset_store", "auto_config").value_or(false))
         {
             applyHardwareDerivedMemoryBudgets();
@@ -202,88 +217,99 @@ private:
     // re-reading files (fewer IO stalls on tail frames).
     void applyHardwareDerivedMemoryBudgets()
     {
-        constexpr std::uint64_t mib = 1024ull * 1024ull;
-        constexpr std::uint64_t gib = 1024ull * mib;
-        const std::uint64_t     ram  = util::physicalMemoryBytes();
+        constexpr std::uint64_t gib = 1024ull * bytesPerMegabyte;
+        const std::uint64_t ram = util::physicalMemoryBytes();
         if (ram == 0u)
         {
             std::fprintf(stderr,
-                "file_asset_store: auto_config is on; installed RAM unknown, keeping built-in budgets; "
+                "file_asset_store module: auto_config is on; installed RAM unknown, keeping built-in budgets; "
                 "the memory-budget keys in [file_asset_store] are ignored\n");
             return;
         }
-        config_.maximumResidentBytes    = std::clamp<std::uint64_t>(ram / 4u, 256u * mib, 8192u * mib);
-        config_.maximumInflightBytes    = std::clamp<std::uint64_t>(ram / 8u, 128u * mib, 4096u * mib);
-        config_.cacheEvictionBatchBytes = std::clamp<std::uint64_t>(ram * 3ull / 100ull, 32u * mib, 512u * mib);
-        config_.cacheUnreferencedAssets  = ram >= 8ull * gib;
+        config_.maximumResidentBytes
+            = std::clamp<std::uint64_t>(ram / 4u, 256u * bytesPerMegabyte, 8192u * bytesPerMegabyte);
+        config_.maximumInflightBytes
+            = std::clamp<std::uint64_t>(ram / 8u, 128u * bytesPerMegabyte, 4096u * bytesPerMegabyte);
+        config_.cacheEvictionBatchBytes
+            = std::clamp<std::uint64_t>(ram * 3ull / 100ull, 32u * bytesPerMegabyte, 512u * bytesPerMegabyte);
+        config_.cacheUnreferencedAssets = ram >= 8ull * gib;
         std::fprintf(stderr,
-            "file_asset_store: auto_config is on; budgets derived from %.1f GiB RAM "
+            "file_asset_store module: auto_config is on; budgets derived from %.1f GiB RAM "
             "(resident=%llu MiB, inflight=%llu MiB, eviction_batch=%llu MiB, cache_unreferenced=%s); "
             "the memory-budget keys in [file_asset_store] are ignored\n",
             static_cast<double>(ram) / static_cast<double>(gib),
-            (unsigned long long)(config_.maximumResidentBytes / mib),
-            (unsigned long long)(config_.maximumInflightBytes / mib),
-            (unsigned long long)(config_.cacheEvictionBatchBytes / mib),
+            (unsigned long long)(config_.maximumResidentBytes / bytesPerMegabyte),
+            (unsigned long long)(config_.maximumInflightBytes / bytesPerMegabyte),
+            (unsigned long long)(config_.cacheEvictionBatchBytes / bytesPerMegabyte),
             config_.cacheUnreferencedAssets ? "on" : "off");
     }
 
     void applyManualConfig(ParticipantContext &context)
     {
+        // Each key maps onto one AssetStoreConfig field with its own range;
+        // readBoundedInteger leaves the field untouched when the stored value
+        // is absent, mistyped, or outside the range. MiB-denominated keys
+        // convert to bytes below; the ranges bound the stored MiB value.
+        std::int64_t maximumFileMegabytes
+            = static_cast<std::int64_t>(config_.maximumFileBytes / bytesPerMegabyte);
+        std::int64_t maximumResidentMegabytes
+            = static_cast<std::int64_t>(config_.maximumResidentBytes / bytesPerMegabyte);
+        std::int64_t maximumInflightMegabytes
+            = static_cast<std::int64_t>(config_.maximumInflightBytes / bytesPerMegabyte);
+        std::int64_t cacheEvictionBatchMegabytes
+            = static_cast<std::int64_t>(config_.cacheEvictionBatchBytes / bytesPerMegabyte);
+        std::int64_t maximumAssets          = static_cast<std::int64_t>(config_.maximumAssets);
+        std::int64_t maximumPendingRequests = static_cast<std::int64_t>(config_.maximumPendingRequests);
         // Per-file read cap; 1..16384 MiB.
-        if (const auto value = context.configurationIntegerInSection("file_asset_store", "maximum_file_size_mb");
-            value && *value >= 1 && *value <= 16384)
-            config_.maximumFileBytes = static_cast<std::uint64_t>(*value) * 1024ull * 1024ull;
+        readBoundedInteger(context, "maximum_file_size_mb", 1, 16384, maximumFileMegabytes);
         // Live-record cap; 1..1,000,000.
-        if (const auto value = context.configurationIntegerInSection("file_asset_store", "maximum_cached_assets");
-            value && *value >= 1 && *value <= 1'000'000)
-            config_.maximumAssets = static_cast<std::size_t>(*value);
+        readBoundedInteger(context, "maximum_cached_assets", 1, 1'000'000, maximumAssets);
         // Queued asynchronous read cap; 1..1,000,000.
-        if (const auto value = context.configurationIntegerInSection("file_asset_store", "maximum_pending_requests");
-            value && *value >= 1 && *value <= 1'000'000)
-            config_.maximumPendingRequests = static_cast<std::size_t>(*value);
+        readBoundedInteger(context, "maximum_pending_requests", 1, 1'000'000, maximumPendingRequests);
         // Cap on loaded bytes held in memory; 1..65536 MiB.
-        if (const auto value = context.configurationIntegerInSection("file_asset_store", "maximum_resident_memory_mb");
-            value && *value >= 1 && *value <= 65536)
-            config_.maximumResidentBytes = static_cast<std::uint64_t>(*value) * 1024ull * 1024ull;
+        readBoundedInteger(context, "maximum_resident_memory_mb", 1, 65536, maximumResidentMegabytes);
         // Cap on bytes reserved by reads in progress; 1..65536 MiB.
-        if (const auto value = context.configurationIntegerInSection("file_asset_store", "maximum_inflight_memory_mb");
-            value && *value >= 1 && *value <= 65536)
-            config_.maximumInflightBytes = static_cast<std::uint64_t>(*value) * 1024ull * 1024ull;
+        readBoundedInteger(context, "maximum_inflight_memory_mb", 1, 65536, maximumInflightMegabytes);
+        // Extra bytes evicted beyond the shortfall when making room; 0..4096 MiB.
+        readBoundedInteger(context, "cache_eviction_batch_mb", 0, 4096, cacheEvictionBatchMegabytes);
+        config_.maximumFileBytes         = static_cast<std::uint64_t>(maximumFileMegabytes) * bytesPerMegabyte;
+        config_.maximumAssets            = static_cast<std::size_t>(maximumAssets);
+        config_.maximumPendingRequests   = static_cast<std::size_t>(maximumPendingRequests);
+        config_.maximumResidentBytes     = static_cast<std::uint64_t>(maximumResidentMegabytes) * bytesPerMegabyte;
+        config_.maximumInflightBytes     = static_cast<std::uint64_t>(maximumInflightMegabytes) * bytesPerMegabyte;
+        config_.cacheEvictionBatchBytes  = static_cast<std::uint64_t>(cacheEvictionBatchMegabytes) * bytesPerMegabyte;
         // Keep zero-reference assets instead of freeing them immediately.
         config_.cacheUnreferencedAssets
             = context.configurationBooleanInSection("file_asset_store", "cache_unreferenced_assets").value_or(false);
-        // Extra bytes evicted beyond the shortfall when making room; 0..4096 MiB.
-        if (const auto value = context.configurationIntegerInSection("file_asset_store", "cache_eviction_batch_mb");
-            value && *value >= 0 && *value <= 4096)
-            config_.cacheEvictionBatchBytes = static_cast<std::uint64_t>(*value) * 1024ull * 1024ull;
         // Queue used when a request passes AssetRequestPriority::Default.
         if (const auto value = context.configurationStringInSection("file_asset_store", "default_async_priority"))
         {
             if (!parsePriority(*value, defaultAsyncPriority_))
-                std::fprintf(
-                    stderr, "file_asset_store: unknown default_async_priority '%s'; using low\n", value->c_str());
+                std::fprintf(stderr,
+                    "file_asset_store module: unknown default_async_priority '%s'; using low\n",
+                    value->c_str());
         }
         // The remaining tuning keys (eviction_policy, readahead_hint,
-        // drop_after_read, canonical_path_cache_size,
-        // verify_loose_asset_hashes) are structural: applyStructuralConfig
-        // reads them, so they apply in both modes.
+        // drop_after_read, canonical_path_cache_size) are structural:
+        // applyStructuralConfig reads them, so they apply in both modes.
     }
 
     // Structural keys honored in both auto_config and manual modes.
     void applyStructuralConfig(ParticipantContext &context)
     {
         // Canonical path length cap; 64..65536 bytes.
-        if (const auto value = context.configurationIntegerInSection("file_asset_store", "maximum_path_bytes");
-            value && *value >= 64 && *value <= 65536)
-            config_.maximumPathBytes = static_cast<std::size_t>(*value);
+        std::int64_t maximumPathBytes = static_cast<std::int64_t>(config_.maximumPathBytes);
+        readBoundedInteger(context, "maximum_path_bytes", 64, 65536, maximumPathBytes);
+        config_.maximumPathBytes = static_cast<std::size_t>(maximumPathBytes);
         // Cooked catalog size cap; 1..16384 MiB.
-        if (const auto value = context.configurationIntegerInSection("file_asset_store", "maximum_catalog_bytes");
-            value && *value >= 1 && *value <= 16384)
-            config_.maximumCatalogBytes = static_cast<std::uint64_t>(*value) * 1024ull * 1024ull;
+        std::int64_t maximumCatalogMegabytes
+            = static_cast<std::int64_t>(config_.maximumCatalogBytes / bytesPerMegabyte);
+        readBoundedInteger(context, "maximum_catalog_bytes", 1, 16384, maximumCatalogMegabytes);
+        config_.maximumCatalogBytes = static_cast<std::uint64_t>(maximumCatalogMegabytes) * bytesPerMegabyte;
         // Cooked catalog entry-count cap; 1..100000000 entries.
-        if (const auto value = context.configurationIntegerInSection("file_asset_store", "maximum_catalog_entries");
-            value && *value >= 1 && *value <= 100'000'000)
-            config_.maximumCatalogEntries = static_cast<std::uint32_t>(*value);
+        std::int64_t maximumCatalogEntries = static_cast<std::int64_t>(config_.maximumCatalogEntries);
+        readBoundedInteger(context, "maximum_catalog_entries", 1, 100'000'000, maximumCatalogEntries);
+        config_.maximumCatalogEntries = static_cast<std::uint32_t>(maximumCatalogEntries);
         // Cooked assets: load the binary catalog and index it by logical key;
         // objects are read from the catalog's directory unless
         // cooked_object_directory overrides it. A missing or corrupt catalog
@@ -314,9 +340,10 @@ private:
                 }
                 if (skippedKeyCount != 0)
                     std::fprintf(stderr,
-                        "file_asset_store: %zu cooked catalog entries exceed maximum_path_bytes and were skipped\n",
+                        "file_asset_store module: %zu cooked catalog entries exceed maximum_path_bytes "
+                        "and were skipped\n",
                         skippedKeyCount);
-                config_.cookedCatalogAvailable  = true;
+                config_.cookedCatalogAvailable = true;
                 config_.cookedObjectDirectory  = cookedCatalogPath_.parent_path();
                 if (const auto objectDirectory
                     = context.configurationStringInSection("file_asset_store", "cooked_object_directory");
@@ -325,16 +352,14 @@ private:
             }
             else
             {
-                std::fprintf(stderr, "file_asset_store: cooked asset catalog unavailable: %s\n", catalogError.c_str());
+                std::fprintf(stderr,
+                    "file_asset_store module: cooked asset catalog unavailable: %s\n",
+                    catalogError.c_str());
             }
         }
         // Re-hash loaded bytes against the catalog digest when set.
         config_.verifyCookedAssetHashes
             = context.configurationBooleanInSection("file_asset_store", "verify_cooked_asset_hashes").value_or(false);
-        // Reserved for future loose-file integrity hooks (loose files carry no
-        // expected digest today, so the switch is inert).
-        config_.verifyLooseAssetHashes
-            = context.configurationBooleanInSection("file_asset_store", "verify_loose_asset_hashes").value_or(false);
         // Linux readahead hint before descriptor reads.
         config_.readaheadHint
             = context.configurationBooleanInSection("file_asset_store", "readahead_hint").value_or(false);
@@ -342,14 +367,16 @@ private:
         config_.dropAfterRead
             = context.configurationBooleanInSection("file_asset_store", "drop_after_read").value_or(false);
         // Canonical-path cache size; 0..65536 entries.
-        if (const auto value = context.configurationIntegerInSection("file_asset_store", "canonical_path_cache_size");
-            value && *value >= 0 && *value <= 65536)
-            config_.canonicalPathCacheSize = static_cast<std::size_t>(*value);
+        std::int64_t canonicalPathCacheSize = static_cast<std::int64_t>(config_.canonicalPathCacheSize);
+        readBoundedInteger(context, "canonical_path_cache_size", 0, 65536, canonicalPathCacheSize);
+        config_.canonicalPathCacheSize = static_cast<std::size_t>(canonicalPathCacheSize);
         // Eviction policy for unreferenced finished records.
         if (const auto value = context.configurationStringInSection("file_asset_store", "eviction_policy"))
         {
             if (!parseEvictionPolicy(*value, config_.evictionPolicy))
-                std::fprintf(stderr, "file_asset_store: unknown eviction_policy '%s'; using lru\n", value->c_str());
+                std::fprintf(stderr,
+                    "file_asset_store module: unknown eviction_policy '%s'; using lru\n",
+                    value->c_str());
         }
         // Optional filesystem root. Relative requests resolve against it and
         // every path is confined to it; if the root does not resolve to an
@@ -362,22 +389,20 @@ private:
         // the deliberate fail-closed choice over falling back to unrestricted
         // access, but it is indistinguishable from "file not found" at the
         // capability level, so say so once at startup.
-        bool rootConfiguredButUnresolved = false;
         if (const auto value = context.configurationStringInSection("file_asset_store", "root_directory");
             value && !value->empty())
         {
-            config_.rootConfigured = true;
             std::error_code error;
             config_.rootDirectory = std::filesystem::weakly_canonical(*value, error);
-            config_.rootRestricted
-                = !error && !config_.rootDirectory.empty() && std::filesystem::is_directory(config_.rootDirectory, error) && !error;
-            rootConfiguredButUnresolved = !config_.rootRestricted;
-        }
-        if (rootConfiguredButUnresolved)
-        {
-            std::fprintf(stderr,
-                "file_asset_store: root_directory does not resolve to an existing directory; "
-                "all loose-file requests will fail with InvalidPath\n");
+            const bool resolved    = !error && !config_.rootDirectory.empty()
+                && std::filesystem::is_directory(config_.rootDirectory, error) && !error;
+            config_.rootMode = resolved ? RootMode::Restricted : RootMode::Unresolved;
+            if (!resolved)
+            {
+                std::fprintf(stderr,
+                    "file_asset_store module: root_directory does not resolve to an existing directory; "
+                    "all loose-file requests will fail with InvalidPath\n");
+            }
         }
     }
 
@@ -407,35 +432,38 @@ private:
 
     // --- Load orchestrator ---
 
+    // Shared failure epilogue of the load orchestrator: publishes the failure
+    // state, reports the reason via *error when given, and releases the
+    // record's resources. `reservedBytes` (the size passed to reserveForLoad)
+    // is returned to the in-flight budget when the failure happens after the
+    // reservation; pass 0 on the pre-reservation paths. The byte-buffer
+    // cleanup runs on every failure: the copy API refuses non-Ready records,
+    // so bytes a Failed record still holds could never be served again and
+    // would pin the resident budget until the last handle is released.
+    bool failLoad(const std::shared_ptr<AssetRecord> &record, std::uint64_t reservedBytes, AssetError *error,
+        AssetError code)
+    {
+        cache_.releaseReservation(reservedBytes);
+        setAssetState(*record, AssetState::Failed, code);
+        setError(error, code);
+        cache_.discardLoadedBytes(record);
+        return false;
+    }
+
     // Stats the file, reserves budget, reads bytes, verifies hash, commits.
     // Leaves the record Ready or Failed and reports the reason via *error
     // when given. The whole post-reservation region is exception-safe: an
     // allocation failure between reserveForLoad and commitLoad releases the
     // reservation and fails the record, so the in-flight budget cannot leak
-    // and no exception crosses the capability boundary. Every failure also
-    // discards any bytes the record still held: the copy API refuses
-    // non-Ready records, so bytes on a Failed record can never be served
-    // again and would pin the resident budget until the last handle goes.
+    // and no exception crosses the capability boundary.
     bool readAsset(const std::shared_ptr<AssetRecord> &record, AssetError *error)
     {
         const auto [fileSize, statError] = loader_.stat(record->path);
         if (statError != AssetError::None)
-        {
-            setAssetState(*record, AssetState::Failed, statError);
-            if (error != nullptr)
-                *error = statError;
-            cache_.discardLoadedBytes(record);
-            return false;
-        }
+            return failLoad(record, 0, error, statError);
         // Cooked assets must still match the catalog's recorded size.
         if (record->expectedSize != std::numeric_limits<std::uint64_t>::max() && fileSize != record->expectedSize)
-        {
-            setAssetState(*record, AssetState::Failed, AssetError::CookedAssetIntegrityFailed);
-            if (error != nullptr)
-                *error = AssetError::CookedAssetIntegrityFailed;
-            cache_.discardLoadedBytes(record);
-            return false;
-        }
+            return failLoad(record, 0, error, AssetError::CookedAssetIntegrityFailed);
         if (!cache_.reserveForLoad(record, fileSize, error))
             return false;
 
@@ -444,29 +472,12 @@ private:
             AssetError readError = AssetError::None;
             std::vector<std::uint8_t> loaded = loader_.read(record->path, fileSize, &readError);
             if (readError != AssetError::None)
-            {
-                cache_.releaseReservation(fileSize);
-                setAssetState(*record, AssetState::Failed, readError);
-                if (error != nullptr)
-                    *error = readError;
-                cache_.discardLoadedBytes(record);
-                return false;
-            }
-            // Optional integrity check for cooked assets (and loose files when
-            // verify_loose_asset_hashes is set, though loose files have no
-            // expectedSha256 so the check is a no-op for them).
-            if (config_.verifyCookedAssetHashes && !record->expectedSha256.empty())
-            {
-                if (!loader_.verifyHash(loaded, record->expectedSha256))
-                {
-                    cache_.releaseReservation(fileSize);
-                    setAssetState(*record, AssetState::Failed, AssetError::CookedAssetIntegrityFailed);
-                    if (error != nullptr)
-                        *error = AssetError::CookedAssetIntegrityFailed;
-                    cache_.discardLoadedBytes(record);
-                    return false;
-                }
-            }
+                return failLoad(record, fileSize, error, readError);
+            // Optional integrity check for cooked assets: the record only
+            // carries a digest when it was created from a catalog entry.
+            if (config_.verifyCookedAssetHashes && !record->expectedSha256.empty()
+                && !loader_.verifyHash(loaded, record->expectedSha256))
+                return failLoad(record, fileSize, error, AssetError::CookedAssetIntegrityFailed);
             cache_.commitLoad(record, loaded, fileSize);
         }
         catch (...)
@@ -475,16 +486,10 @@ private:
             // hex string, or a container growth) must not escape this
             // orchestrator: the record would sit in Loading forever and the
             // reservation would leak for the module's lifetime.
-            cache_.releaseReservation(fileSize);
-            setAssetState(*record, AssetState::Failed, AssetError::ReadFailed);
-            if (error != nullptr)
-                *error = AssetError::ReadFailed;
-            cache_.discardLoadedBytes(record);
-            return false;
+            return failLoad(record, fileSize, error, AssetError::ReadFailed);
         }
         setAssetState(*record, AssetState::Ready, AssetError::None);
-        if (error != nullptr)
-            *error = AssetError::None;
+        setError(error, AssetError::None);
         return true;
     }
 

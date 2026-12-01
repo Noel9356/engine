@@ -43,6 +43,32 @@ bool takeHandle(std::uint32_t &nextHandle, std::uint32_t &output) noexcept
     return true;
 }
 
+// Publishes a fully built record under `handle`, rolling the handle counter
+// back when the map node cannot be allocated. A record that never landed is
+// unpublished, so the failed handle is offered to the next caller again
+// instead of being spent; the callers report CapacityExceeded exactly like
+// the module's other allocation paths (the sampling cache, the inverse-bind
+// pose cache, event queuing).
+template <typename Map, typename Record>
+bool publishRecord(std::uint32_t &nextHandle, std::uint32_t handle, Map &records, Record &&record) noexcept
+{
+    try
+    {
+        records.emplace(handle, std::forward<Record>(record));
+        return true;
+    }
+    catch (const std::bad_alloc &)
+    {
+        nextHandle = handle;
+        return false;
+    }
+    catch (const std::length_error &)
+    {
+        nextHandle = handle;
+        return false;
+    }
+}
+
 // Populates `record.inverseBindMatrices` when `cacheInverseBindPose` is true.
 // Returns true on success, false if any joint's bind pose is non-invertible
 // (the cache is left empty in that case so the public API can still report a
@@ -102,6 +128,71 @@ public:
 
     void construct(ParticipantContext &context) override
     {
+        context_ = &context;
+        readConfiguration();
+        reloadSubscription_ = context.eventBus()
+                                  .channel<ConfigurationReloadedEvent>()
+                                  .subscribe<SkeletalAnimationModule,
+                                      &SkeletalAnimationModule::onConfigurationReloaded>(this);
+
+        scriptRuntime_ = context.tryAcquireCapability<script_runtime::ScriptRuntimeCapability>();
+        if (script_runtime::canRegisterRuntimeInitializer(scriptRuntime_))
+        {
+            luaBridgeContext_.scriptRuntime = scriptRuntime_;
+            luaBridgeContext_.animation = &capability_;
+            runtimeInitializer_ = script_runtime::tryRegisterRuntimeInitializer(
+                scriptRuntime_, initializeSkeletalAnimationLuaRuntime, &luaBridgeContext_);
+        }
+    }
+
+    void start() override
+    {}
+
+    void stop() override
+    {
+        if (reloadSubscription_ != 0 && context_ != nullptr)
+        {
+            context_->eventBus().channel<ConfigurationReloadedEvent>().unsubscribe(reloadSubscription_);
+            reloadSubscription_ = 0;
+        }
+        script_runtime::unregisterRuntimeInitializer(scriptRuntime_, runtimeInitializer_);
+        shutdownSkeletalAnimationLuaBridge(luaBridgeContext_);
+        players_.clear();
+        clips_.clear();
+        skeletons_.clear();
+        totalKeyframes_             = 0;
+        totalJoints_                = 0;
+        totalSamplingCacheEntries_  = 0;
+        totalEventMarkers_          = 0;
+        totalPendingEvents_         = 0;
+        context_ = nullptr;
+    }
+
+    void *capabilityPointerFor(const std::string &name) override
+    {
+        return name == SkeletalAnimationCapability::capabilityName ? &capability_ : nullptr;
+    }
+
+private:
+    static ParticipantManifest makeManifest()
+    {
+        return ParticipantManifest{
+            .name                 = "skeletal_animation",
+            .kind                 = ParticipantKind::EngineModule,
+            .version              = "0.1.0",
+            .providedCapabilities = {"skeletal_animation"},
+            .optionalCapabilities = {"script_runtime"}};
+    }
+
+    // Reads every [skeletal_animation] key into the module's limits and
+    // defaults. Values outside their validated range are ignored so the
+    // built-in default stays active. Called once in construct() and again
+    // whenever a configuration reload changes a key in the section.
+    void readConfiguration()
+    {
+        if (context_ == nullptr)
+            return;
+        ParticipantContext &context = *context_;
         readPositiveLimit(context, "maximum_joints", 65536, maximumJoints_);
         readPositiveLimit(context, "maximum_clips", 65536, maximumClips_);
         readPositiveLimit(context, "maximum_players", 65536, maximumPlayers_);
@@ -142,62 +233,41 @@ public:
                 defaultInterpolation_ = AnimationInterpolation::Step;
         }
 
-        scriptRuntime_ = context.tryAcquireCapability<script_runtime::ScriptRuntimeCapability>();
-        if (script_runtime::canRegisterRuntimeInitializer(scriptRuntime_))
-        {
-            luaBridgeContext_.scriptRuntime = scriptRuntime_;
-            luaBridgeContext_.animation = &capability_;
-            luaBridgeContext_.maximumJoints = maximumJoints_;
-            luaBridgeContext_.maximumSkeletonBuilders = maximumSkeletons_;
-            luaBridgeContext_.maximumClipBuilders = maximumClips_;
-            luaBridgeContext_.maximumTracksPerClip = maximumTracksPerClip_;
-            luaBridgeContext_.maximumKeyframesPerTrack = maximumKeyframesPerTrack_;
-            luaBridgeContext_.maximumEventMarkersPerClip = maximumEventMarkersPerClip_;
-            luaBridgeContext_.maximumPendingEventMarkers = maximumTotalEventMarkers_;
-            luaBridgeContext_.maximumPendingJoints = maximumTotalJoints_;
-            luaBridgeContext_.maximumPendingKeyframes = maximumTotalKeyframes_;
-            runtimeInitializer_ = script_runtime::tryRegisterRuntimeInitializer(
-                scriptRuntime_, initializeSkeletalAnimationLuaRuntime, &luaBridgeContext_);
-        }
-
         // Reserving the configured live-object budgets avoids rehash pauses
         // during object creation. Record payloads remain separately sized.
         skeletons_.reserve(maximumSkeletons_);
         clips_.reserve(maximumClips_);
         players_.reserve(maximumPlayers_);
+
+        refreshLuaBridgeBudgets();
     }
 
-    void start() override
-    {}
-
-    void stop() override
+    // Re-reads the module's configuration when a reload changed at least one
+    // key in the [skeletal_animation] section. Lowering a limit affects new
+    // allocations; existing records are never evicted.
+    void onConfigurationReloaded(const ConfigurationReloadedEvent &event)
     {
-        script_runtime::unregisterRuntimeInitializer(scriptRuntime_, runtimeInitializer_);
-        shutdownSkeletalAnimationLuaBridge(luaBridgeContext_);
-        players_.clear();
-        clips_.clear();
-        skeletons_.clear();
-        totalKeyframes_             = 0;
-        totalJoints_                = 0;
-        totalSamplingCacheEntries_  = 0;
-        totalEventMarkers_          = 0;
-        totalPendingEvents_         = 0;
+        const bool animationChanged = std::any_of(event.changedKeys.begin(),
+            event.changedKeys.end(),
+            [](const std::string &key) { return key.rfind("skeletal_animation.", 0) == 0; });
+        if (animationChanged)
+            readConfiguration();
     }
 
-    void *capabilityPointerFor(const std::string &name) override
+    // Pushes the configured budgets into the Lua bridge context; the bridge's
+    // builder functions read them under the context's own mutex.
+    void refreshLuaBridgeBudgets()
     {
-        return name == SkeletalAnimationCapability::capabilityName ? &capability_ : nullptr;
-    }
-
-private:
-    static ParticipantManifest makeManifest()
-    {
-        return ParticipantManifest{
-            .name                 = "skeletal_animation",
-            .kind                 = ParticipantKind::EngineModule,
-            .version              = "0.1.0",
-            .providedCapabilities = {"skeletal_animation"},
-            .optionalCapabilities = {"script_runtime"}};
+        std::lock_guard lock(luaBridgeContext_.mutex);
+        luaBridgeContext_.maximumJoints = maximumJoints_;
+        luaBridgeContext_.maximumSkeletonBuilders = maximumSkeletons_;
+        luaBridgeContext_.maximumClipBuilders = maximumClips_;
+        luaBridgeContext_.maximumTracksPerClip = maximumTracksPerClip_;
+        luaBridgeContext_.maximumKeyframesPerTrack = maximumKeyframesPerTrack_;
+        luaBridgeContext_.maximumEventMarkersPerClip = maximumEventMarkersPerClip_;
+        luaBridgeContext_.maximumPendingEventMarkers = maximumTotalEventMarkers_;
+        luaBridgeContext_.maximumPendingJoints = maximumTotalJoints_;
+        luaBridgeContext_.maximumPendingKeyframes = maximumTotalKeyframes_;
     }
 
     template <typename T>
@@ -260,8 +330,15 @@ private:
     void configureSamplingCache(PlayerRecord &player, std::size_t trackCount)
     {
         releaseSamplingCache(player);
-        if (!samplingCacheEnabled_ || trackCount == 0
-            || trackCount > maximumTotalSamplingCacheEntries_ - totalSamplingCacheEntries_)
+        // Remaining module-wide cache budget, saturated at zero: a reload can
+        // lower the configured cap below the total currently in use, and the
+        // unsaturated subtraction would wrap around and grant every cache
+        // request afterwards (the other budgets reject that case outright
+        // before their own subtraction).
+        const std::uint64_t remaining = totalSamplingCacheEntries_ >= maximumTotalSamplingCacheEntries_
+                                          ? 0
+                                          : maximumTotalSamplingCacheEntries_ - totalSamplingCacheEntries_;
+        if (!samplingCacheEnabled_ || trackCount == 0 || trackCount > remaining)
             return;
 
         try
@@ -297,21 +374,10 @@ private:
         // Allocation pressure must not escape through the capability boundary:
         // the function table is a C ABI consumed from arbitrary host code (and
         // from the script bridge's native calls), so a throwing allocation
-        // would terminate the host process instead of reporting a failure. The
-        // guard mirrors the module's standing pattern on the other allocation
-        // paths (the sampling cache, the inverse-bind-pose cache, event
-        // queuing): report CapacityExceeded and hand back no handle. A handle
-        // whose record never landed is unpublished, so the failure path offers
-        // it to the next caller again instead of spending it.
-        SkeletonHandle takenHandle = invalidSkeleton;
-        const auto returnUnpublishedHandle = [this, &takenHandle]
-        {
-            if (takenHandle != invalidSkeleton)
-            {
-                nextSkeleton_ = takenHandle;
-                takenHandle = invalidSkeleton;
-            }
-        };
+        // would terminate the host process instead of reporting a failure.
+        // The guard mirrors the module's standing pattern on the other
+        // allocation paths (the sampling cache, the inverse-bind-pose cache,
+        // event queuing): report CapacityExceeded and hand back no handle.
         try
         {
             SkeletonRecord record;
@@ -365,25 +431,22 @@ private:
                 tryCacheInverseBindPose(record);
 
             SkeletonHandle handle = invalidSkeleton;
-            if (!takeHandle(nextSkeleton_, handle))
+            if (!takeHandle(nextSkeleton_, handle)
+                || !publishRecord(nextSkeleton_, handle, skeletons_, std::move(record)))
             {
                 setError(error, AnimationError::CapacityExceeded);
                 return invalidSkeleton;
             }
-            takenHandle = handle;
-            skeletons_.emplace(handle, std::move(record));
             totalJoints_ += description->jointCount;
             return handle;
         }
         catch (const std::bad_alloc &)
         {
-            returnUnpublishedHandle();
             setError(error, AnimationError::CapacityExceeded);
             return invalidSkeleton;
         }
         catch (const std::length_error &)
         {
-            returnUnpublishedHandle();
             setError(error, AnimationError::CapacityExceeded);
             return invalidSkeleton;
         }
@@ -494,15 +557,6 @@ private:
         // the caller's counts, and the map node - so it reports
         // CapacityExceeded through the error out-parameter like every other
         // allocation path of the module instead of terminating the host.
-        AnimationClipHandle takenHandle = invalidAnimationClip;
-        const auto returnUnpublishedHandle = [this, &takenHandle]
-        {
-            if (takenHandle != invalidAnimationClip)
-            {
-                nextClip_ = takenHandle;
-                takenHandle = invalidAnimationClip;
-            }
-        };
         try
         {
             ClipRecord record;
@@ -621,26 +675,22 @@ private:
 
 
             AnimationClipHandle handle = invalidAnimationClip;
-            if (!takeHandle(nextClip_, handle))
+            if (!takeHandle(nextClip_, handle) || !publishRecord(nextClip_, handle, clips_, std::move(record)))
             {
                 setError(error, AnimationError::CapacityExceeded);
                 return invalidAnimationClip;
             }
-            takenHandle = handle;
-            clips_.emplace(handle, std::move(record));
             totalKeyframes_ += requestedKeyframes;
             totalEventMarkers_ += description->eventMarkerCount;
             return handle;
         }
         catch (const std::bad_alloc &)
         {
-            returnUnpublishedHandle();
             setError(error, AnimationError::CapacityExceeded);
             return invalidAnimationClip;
         }
         catch (const std::length_error &)
         {
-            returnUnpublishedHandle();
             setError(error, AnimationError::CapacityExceeded);
             return invalidAnimationClip;
         }
@@ -770,13 +820,13 @@ private:
         configureSamplingCache(record, clipIter->second.tracks.size());
 
         AnimationPlayerHandle handle = invalidAnimationPlayer;
-        if (!takeHandle(nextPlayer_, handle))
+        if (!takeHandle(nextPlayer_, handle)
+            || !publishRecord(nextPlayer_, handle, players_, std::move(record)))
         {
             releaseSamplingCache(record);
             setError(error, AnimationError::CapacityExceeded);
             return invalidAnimationPlayer;
         }
-        players_.emplace(handle, std::move(record));
         return handle;
     }
 
@@ -1095,6 +1145,8 @@ private:
 
     ParticipantManifest manifest_;
     SkeletalAnimationCapability capability_{};
+    ParticipantContext *context_ = nullptr;
+    SubscriptionToken reloadSubscription_ = 0;
     script_runtime::ScriptRuntimeCapability *scriptRuntime_ = nullptr;
     script_runtime::ScriptRuntimeInitializerHandle runtimeInitializer_ = script_runtime::invalidScriptRuntimeInitializer;
     SkeletalAnimationLuaBridgeContext luaBridgeContext_{};

@@ -3,9 +3,9 @@
 //
 // All calls guard through frameContext; layout calls outside an active
 // frame are silently ignored (no ImGui state is mutated). Tree-node pop
-// must pair with
-// every treeNode/treeNodeEx that returned true; collapsingHeader never needs
-// a pop because it sets the NoTreePushOnOpen flag internally.
+// must pair with every treeNode/treeNodeEx that returned true;
+// collapsingHeader never needs a pop because it sets the NoTreePushOnOpen
+// flag internally.
 
 #include "ui_backend.hpp"
 

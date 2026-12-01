@@ -30,6 +30,7 @@
 #include <engine/radiance_cache/capabilities.hpp>
 #include <engine/pbr/capabilities.hpp>
 #include <engine/renderer/device_profile.hpp>
+#include <engine/renderer/lighting_module_support.hpp>
 #include <engine/util/hardware_info.hpp>
 #include <engine/util/ppm.hpp>
 #include "reflection_field_internal.hpp"
@@ -101,7 +102,7 @@ void applySettingsToState(const ReflectionSettings &settings, RfPipelineState &s
     // their last few fresh draws (for strength 0.98 the old exponential-only
     // estimate returned 2 frames, which froze the field long before its
     // history had accumulated anything).
-    state.convergenceFrames = strength <= 1.0e-3f
+    state.staticFrames.convergenceFrames = strength <= 1.0e-3f
         ? 1u
         : strength >= 0.999f
               ? 100u
@@ -109,7 +110,7 @@ void applySettingsToState(const ReflectionSettings &settings, RfPipelineState &s
                     std::ceil(strength / (1.0f - strength)), 1.0f, 128.0f));
     // The registry capacity follows the configured scene bound (the setting
     // is the documented limit createSurface enforces).
-    state.registryCapacity = settings.maxSurfaces;
+    state.registry.capacity = settings.maxSurfaces;
 }
 
 // The module singleton backing the "reflection_field" capability. moduleMutex_
@@ -146,6 +147,13 @@ public:
         {
             std::lock_guard<std::mutex> lock(moduleMutex_);
             readConfigurationLocked();
+            // The settings land in the pipeline state once here - the
+            // quality-scaled settings, the static skip's convergence window,
+            // and the registry capacity - so the first evaluate runs against
+            // the same applied configuration the reload path applies (the
+            // module's construct counterpart of radiance_cache's
+            // rebuild-after-read step).
+            applySettingsToState(settings_, state_, qualityScale(0u, processorCount_));
         }
     }
 
@@ -160,8 +168,7 @@ public:
         }
         context_ = nullptr;
         std::lock_guard<std::mutex> lock(moduleMutex_);
-        state_.surfaces.clear();
-        surfaceIndexByHandle_.clear();
+        state_.registry.clear();
         state_.tlas.clear();
         state_.tlasSurfaces.clear();
         state_.hasView          = false;
@@ -191,7 +198,7 @@ public:
         // stale grid would keep feeding reflections an environment the
         // radiance_cache no longer stands behind.
         state_.probeGrid              = RfProbeGrid{};
-        state_.sceneDirty             = true;
+        state_.staticFrames.sceneDirty             = true;
         publishSnapshotLocked();
     }
 
@@ -244,41 +251,17 @@ private:
     void readConfigurationLocked()
     {
         ReflectionSettings settings;
-        auto integer = [&](const char *key, std::int64_t fallback, std::int64_t minimum, std::int64_t maximum)
-        {
-            const auto value = context_->configurationIntegerInSection("reflection_field", key);
-            if (!value.has_value() || *value < minimum || *value > maximum)
-            {
-                return fallback;
-            }
-            return *value;
-        };
-        auto floating = [&](const char *key, double fallback, double minimum, double maximum)
-        {
-            const auto value = context_->configurationFloatingInSection("reflection_field", key);
-            if (!value.has_value() || !std::isfinite(*value) || *value < minimum || *value > maximum)
-            {
-                return fallback;
-            }
-            return *value;
-        };
-        auto boolean = [&](const char *key, bool fallback)
-        {
-            const auto value = context_->configurationBooleanInSection("reflection_field", key);
-            return value.has_value() ? *value : fallback;
-        };
-        auto environmentVector = [&](const char *key, glm::vec3 fallback, bool nonNegative)
-        {
-            const auto values = context_->configurationFloatingArrayInSection("reflection_field", key);
-            if (values.size() != 3 || !std::isfinite(values[0]) || !std::isfinite(values[1])
-                || !std::isfinite(values[2]) || (nonNegative && (values[0] < 0.0 || values[1] < 0.0
-                    || values[2] < 0.0)))
-            {
-                return fallback;
-            }
-            return glm::vec3(static_cast<float>(values[0]), static_cast<float>(values[1]),
-                static_cast<float>(values[2]));
-        };
+        // The typed readers with the fallback / range contract come from the
+        // shared module-support kit (radiance_cache reads its section through
+        // the same reader).
+        const lighting::ConfigSectionReader config{context_, "reflection_field"};
+        const auto integer = [&config](const char *key, std::int64_t fallback, std::int64_t minimum,
+            std::int64_t maximum) { return config.integer(key, fallback, minimum, maximum); };
+        const auto floating = [&config](const char *key, double fallback, double minimum, double maximum)
+        { return config.floating(key, fallback, minimum, maximum); };
+        const auto boolean = [&config](const char *key, bool fallback) { return config.boolean(key, fallback); };
+        const auto environmentVector = [&config](const char *key, glm::vec3 fallback, bool nonNegative)
+        { return config.vector3(key, fallback, nonNegative); };
         settings.enabled               = boolean("enabled", true);
         settings.skipUnchangedFrames   = boolean("skip_unchanged_frames", true);
         settings.quality              = static_cast<std::uint32_t>(integer("quality", 3, 0, 4));
@@ -304,6 +287,10 @@ private:
         settings.temporalDynamicStrengthCap = static_cast<float>(
             floating("temporal.dynamic_strength_cap", 0.55, 0.0, 1.0));
         settings.updateBudgetMilliseconds = floating("temporal.update_budget_milliseconds", 0.0, 0.0, 1000.0);
+        settings.maxUpdateStride          = static_cast<std::uint32_t>(
+            integer("temporal.max_update_stride", 8, 1, 32));
+        settings.updateStrideHoldFrames   = static_cast<std::uint32_t>(
+            integer("temporal.update_stride_hold_frames", 8, 1, 64));
         settings.neighborhoodClampSigma = static_cast<float>(
             floating("temporal.neighborhood_clamp_sigma", 1.0, 0.0, 16.0));
         settings.varianceThreshold    = static_cast<float>(floating("filter.variance_threshold", 0.02, 0.0, 4.0));
@@ -323,7 +310,7 @@ private:
         settings.referenceSamples      = static_cast<std::uint32_t>(integer("debug.reference_samples", 16, 1, 4096));
         settings_                      = settings;
         // The capacity key is the documented registry bound.
-        state_.registryCapacity = settings_.maxSurfaces;
+        state_.registry.capacity = settings_.maxSurfaces;
         // Fallback environment (used when the optional pbr capability is
         // absent or its copy fails): the same defaults the renderer's built-in
         // environment carries, overridable so a headless consumer without pbr
@@ -364,14 +351,14 @@ private:
         // A resolution change invalidates the temporal history and the
         // raster caches.
         state_.historyValid = false;
-        state_.sceneDirty   = true;
+        state_.staticFrames.sceneDirty   = true;
         ++state_.rasterSerial;
         publishSnapshotLocked();
     }
 
     // ---- surface registry -----------------------------------------------------
 
-    // Handle -> index into state_.surfaces, maintained at every registry
+    // Handle -> index into state_.registry.surfaces, maintained at every registry
     // mutation under moduleMutex_. Dynamic surfaces re-look up their entry
     // every frame (updateSurfaceTransform), so the registry must answer in
     // O(1) at registry capacities in the tens of thousands, not scan the
@@ -380,24 +367,20 @@ private:
     // registration order the consumers never observe - they hold handles.
     std::uint32_t findSurfaceLocked(ReflectionSurfaceHandle handle) const
     {
-        const auto found = surfaceIndexByHandle_.find(handle);
-        if (found == surfaceIndexByHandle_.end() || found->second >= state_.surfaces.size())
-        {
-            return 0xffffffffu;
-        }
-        return found->second;
+        return state_.registry.indexOf(handle);
     }
 
     void applySurfaceDescriptionLocked(RfSurface &surface, const ReflectionSurfaceDescription &description,
         ReflectionError *error)
     {
-        RfSurfaceGeometry geometry;
-        rfBuildSurfaceGeometry(geometry, description, settings_.maxTrianglesPerSurface, error);
+        SceneSurfaceGeometry geometry;
+        buildSurfaceGeometry(geometry, description, settings_.maxTrianglesPerSurface,
+            ReflectionError::InvalidDescription, error);
         if (error != nullptr && *error != ReflectionError::None)
         {
             return;
         }
-        rfBuildSurfaceBvh(geometry);
+        buildSurfaceBvh(geometry);
         surface.geometry = std::move(geometry);
         surface.albedo   = glm::clamp(glm::vec3(description.albedoColor[0], description.albedoColor[1],
             description.albedoColor[2]), glm::vec3(0.0f), glm::vec3(1.0e6f));
@@ -430,7 +413,7 @@ private:
     void registryChangedLocked()
     {
         state_.tlasDirty  = true;
-        state_.sceneDirty = true;
+        state_.staticFrames.sceneDirty = true;
         // Registry changes shift surface indices: every projected-triangle
         // cache rebuilds on the next raster pass.
         ++state_.rasterSerial;
@@ -449,29 +432,27 @@ private:
             setError(error, ReflectionError::InvalidDescription);
             return invalidReflectionSurface;
         }
-        if (state_.surfaces.size() >= state_.registryCapacity)
-        {
-            setError(error, ReflectionError::CapacityReached);
-            return invalidReflectionSurface;
-        }
-        if (state_.nextHandle == invalidReflectionSurface || state_.nextHandle == 0xffffffffu)
+        if (state_.registry.full() || state_.registry.nextHandle == static_cast<ReflectionSurfaceHandle>(0xffffffffu))
         {
             setError(error, ReflectionError::CapacityReached);
             return invalidReflectionSurface;
         }
         ReflectionError localError = ReflectionError::None;
         RfSurface       surface;
-        surface.handle = state_.nextHandle;
         applySurfaceDescriptionLocked(surface, *description, &localError);
         if (localError != ReflectionError::None)
         {
             setError(error, localError);
             return invalidReflectionSurface;
         }
-        // The handle is consumed only once the surface really exists.
-        const ReflectionSurfaceHandle handle = state_.nextHandle++;
-        surfaceIndexByHandle_.emplace(handle, static_cast<std::uint32_t>(state_.surfaces.size()));
-        state_.surfaces.push_back(std::move(surface));
+        // The handle is consumed only once the surface really exists; a full
+        // registry or handle space reports CapacityReached.
+        const ReflectionSurfaceHandle handle = state_.registry.append(std::move(surface));
+        if (handle == invalidReflectionSurface)
+        {
+            setError(error, ReflectionError::CapacityReached);
+            return invalidReflectionSurface;
+        }
         registryChangedLocked();
         setError(error, ReflectionError::None);
         return handle;
@@ -540,7 +521,7 @@ private:
             setError(error, localError);
             return false;
         }
-        state_.surfaces[index] = std::move(replacement);
+        state_.registry.surfaces[index] = std::move(replacement);
         registryChangedLocked();
         setError(error, ReflectionError::None);
         return true;
@@ -565,7 +546,7 @@ private:
                 return false;
             }
         }
-        RfSurface   &replacementTarget = state_.surfaces[index];
+        RfSurface   &replacementTarget = state_.registry.surfaces[index];
         const glm::mat4 transform = glm::make_mat4(transformColumnMajor16);
         if (transform == replacementTarget.transform)
         {
@@ -578,7 +559,7 @@ private:
             return false;
         }
         state_.tlasDirty  = true;
-        state_.sceneDirty = true;
+        state_.staticFrames.sceneDirty = true;
         return true;
     }
 
@@ -590,16 +571,10 @@ private:
         {
             return false;
         }
-        // Swap-and-pop: the last surface moves into the hole and its map
-        // entry follows, so removal stays O(1) like the lookup (a middle
-        // erase would shift every later index and force an O(n) map walk).
-        surfaceIndexByHandle_.erase(surface);
-        if (index + 1u < state_.surfaces.size())
-        {
-            state_.surfaces[index] = std::move(state_.surfaces.back());
-            surfaceIndexByHandle_[state_.surfaces[index].handle] = index;
-        }
-        state_.surfaces.pop_back();
+        // Swap-and-pop removal through the shared registry: the last surface
+        // moves into the hole and its map entry follows, so removal stays
+        // O(1) like the lookup.
+        state_.registry.removeAt(index);
         registryChangedLocked();
         return true;
     }
@@ -632,32 +607,13 @@ private:
         bool viewChanged = true;
         if (state_.hasView)
         {
-            viewChanged = false;
-            for (std::uint32_t column = 0; column < 4; ++column)
-            {
-                for (std::uint32_t row = 0; row < 4; ++row)
-                {
-                    if (state_.viewProjection[column][row] != viewProjectionColumnMajor16[column * 4 + row])
-                    {
-                        viewChanged = true;
-                    }
-                }
-            }
-            for (std::uint32_t axis = 0; axis < 3; ++axis)
-            {
-                if (state_.cameraPosition[axis] != cameraPosition3[axis])
-                {
-                    viewChanged = true;
-                }
-            }
-            if (state_.viewportWidth != viewportWidth || state_.viewportHeight != viewportHeight)
-            {
-                viewChanged = true;
-            }
+            viewChanged = !lighting::matrixEqualsColumnMajor(state_.viewProjection, viewProjectionColumnMajor16)
+                || state_.cameraPosition != glm::make_vec3(cameraPosition3)
+                || state_.viewportWidth != viewportWidth || state_.viewportHeight != viewportHeight;
         }
         if (viewChanged)
         {
-            state_.viewDirty = true;
+            state_.staticFrames.viewDirty = true;
             // Projected-triangle caches depend on the view matrices.
             ++state_.rasterSerial;
         }
@@ -680,52 +636,14 @@ private:
         RfEnvironmentSnapshot snapshot;
         std::uint64_t         pbrVersion    = 0;
         std::uint64_t         lightsVersion = 0;
-        // Fallback environment first (used when the optional pbr capability is
-        // absent or its copy fails): the same defaults the renderer's built-in
-        // environment carries, overridable through the
-        // [reflection_field.environment] keys so a headless consumer without
-        // pbr can still tune the sun and the hemispheric skylight.
-        snapshot.hasSun           = true;
-        snapshot.sunEnabled       = fallbackEnvironment_.sunEnabled;
-        snapshot.sunDirection     = glm::normalize(fallbackEnvironment_.sunDirection);
-        if (!std::isfinite(snapshot.sunDirection.x) || !std::isfinite(snapshot.sunDirection.y)
-            || !std::isfinite(snapshot.sunDirection.z))
-        {
-            // A zero (or degenerate) configured direction: fall back to the
-            // built-in default instead of a NaN direction.
-            snapshot.sunDirection = glm::normalize(glm::vec3(0.45f, 0.62f, 0.35f));
-        }
-        snapshot.sunColor         = fallbackEnvironment_.sunColor;
-        snapshot.sunIntensity     = fallbackEnvironment_.sunIntensity;
-        snapshot.ambientSky       = fallbackEnvironment_.ambientSky;
-        snapshot.ambientGround    = fallbackEnvironment_.ambientGround;
-        snapshot.ambientIntensity = fallbackEnvironment_.ambientIntensity;
-        pbrVersion = lighting::copyPbrEnvironment(pbrCapability_, snapshot);
-        if (directLightingCapability_ != nullptr && directLightingCapability_->copyLights != nullptr)
-        {
-            // The scratch is a member, not a local (the same steady-state
-            // allocation rule radiance_cache's snapshot applies): evaluate() runs
-            // every frame, so the worst-case light buffer is reserved once
-            // instead of reallocated per frame.
-            directLightsScratch_.resize(direct_lighting::maxDirectLights);
-            const std::uint32_t count = directLightingCapability_->copyLights(directLightingCapability_->self,
-                directLightsScratch_.data(), static_cast<std::uint32_t>(directLightsScratch_.size()), &lightsVersion);
-            const direct_lighting::DirectLight *lights = directLightsScratch_.data();
-            const std::size_t lightCount = std::min<std::size_t>(count, directLightsScratch_.size());
-            // Precompute the per-light constants the shading loop needs and
-            // drop inactive lights; the shared lighting::prepareLight fills the
-            // same structure radiance_cache snapshots, so the two modules' direct
-            // terms stay identical.
-            snapshot.preparedLights.reserve(lightCount);
-            for (std::size_t index = 0; index < lightCount; ++index)
-            {
-                RfEnvironmentSnapshot::PreparedDirectLight prepared;
-                if (lighting::prepareLight(lights[index], prepared))
-                {
-                    snapshot.preparedLights.push_back(prepared);
-                }
-            }
-        }
+        // The fallback environment, the pbr copy, and the direct lights (with
+        // the per-light constants precomputed and inactive lights dropped)
+        // come from the shared module-support kit, the same fill radiance_cache
+        // snapshots - the two modules' environment terms stay identical. The
+        // scratch is a member, not a local: steady-state evaluates stop
+        // hitting the allocator for the same worst-case light set.
+        lighting::snapshotEnvironmentInto(snapshot, fallbackEnvironment_, pbrCapability_,
+            directLightingCapability_, directLightsScratch_, pbrVersion, lightsVersion);
         const bool environmentChanged = !state_.environmentValid
             || pbrVersion != state_.environmentVersion || lightsVersion != state_.directLightsVersion;
         state_.environmentVersion    = pbrVersion;
@@ -775,36 +693,39 @@ private:
         // convergence window to settle (see convergenceFrames), re-running
         // would only re-blend the same radiance. Return early - and keep the
         // field version so a renderer polling copyField skips its upload too.
-        const bool viewChanged  = state_.viewDirty;
-        const bool sceneChanged = state_.sceneDirty;
-        state_.viewDirty  = false;
-        state_.sceneDirty = false;
-        if (viewChanged || sceneChanged || environmentChanged || probeGridChanged)
-        {
-            state_.framesSinceDirty = 0;
-        }
-        if (settings_.skipUnchangedFrames && state_.hasPreviousView && !viewChanged && !sceneChanged
-            && !environmentChanged && !probeGridChanged
-            && state_.framesSinceDirty >= state_.convergenceFrames)
+        const bool viewChanged  = state_.staticFrames.viewDirty;
+        const bool sceneChanged = state_.staticFrames.sceneDirty;
+        state_.staticFrames.viewDirty  = false;
+        state_.staticFrames.sceneDirty = false;
+        // The skip contract (dirty-flag consumption, the clean-frame counter,
+        // the convergence window) lives in the shared tracker; a probe-grid
+        // version change joins the environment as a provider-driven signal.
+        if (state_.staticFrames.beginEvaluate(settings_.skipUnchangedFrames, viewChanged, sceneChanged,
+                environmentChanged || probeGridChanged))
         {
             state_.framesSkippedStatic.fetch_add(1, std::memory_order_relaxed);
             lastEvaluateMilliseconds_ = 0.0;
             setError(error, ReflectionError::None);
             return true;
         }
-        ++state_.framesSinceDirty;
 
         TaskScheduler *scheduler = schedulerLocked();
         rfEnsureSceneTlas(state_);
-        applySettingsToState(settings_, state_, qualityScale(0u, processorCount_));
+        // The applied settings were resolved by construct / the reload
+        // handler; the frame itself runs against that frozen state.
         if (!rfRunReflectionFrame(state_, scheduler))
         {
-            state_.framesSinceDirty = 0;
-            state_.sceneDirty       = true;
+            state_.staticFrames.framesSinceDirty = 0;
+            state_.staticFrames.sceneDirty       = true;
+            // A half-finished frame leaves the raster's depth hand-off ahead
+            // of the temporal pass's reprojection bookkeeping, so the next
+            // frame rebuilds its history from fresh samples instead of
+            // reprojecting against a partial frame's state.
+            state_.historyValid = false;
             setError(error, ReflectionError::EvaluationFailed);
             return false;
         }
-        state_.hasPreviousView = true;
+        state_.staticFrames.hasPreviousView = true;
         publishSnapshotLocked();
 
         const auto endTime = std::chrono::steady_clock::now();
@@ -813,9 +734,10 @@ private:
             / 1000.0;
         // Adaptive stride governor (update_budget_milliseconds): an EMA of
         // the measured evaluate cost retunes the trace interleave in integer
-        // steps (hysteresis: at most one step every 8 frames), so the field
-        // refreshes at whatever rate THIS machine can afford inside the
-        // budget. Stride 1 = every texel every frame (the fixed pipeline).
+        // steps (hysteresis: at most one step per update_stride_hold_frames
+        // frames), so the field refreshes at whatever rate THIS machine can
+        // afford inside the budget. Stride 1 = every texel every frame (the
+        // fixed pipeline); the stride never exceeds max_update_stride.
         if (settings_.updateBudgetMilliseconds > 0.0 && lastEvaluateMilliseconds_ > 0.0)
         {
             state_.tracePhase += 1;
@@ -829,15 +751,15 @@ private:
             else
             {
                 const double budget = settings_.updateBudgetMilliseconds;
-                if (state_.governorMeasuredMs > budget && state_.traceStride < 8)
+                if (state_.governorMeasuredMs > budget && state_.traceStride < settings_.maxUpdateStride)
                 {
                     state_.traceStride += 1;
-                    state_.governorHoldFrames = 8;
+                    state_.governorHoldFrames = settings_.updateStrideHoldFrames;
                 }
                 else if (state_.governorMeasuredMs < budget * 0.7 && state_.traceStride > 1)
                 {
                     state_.traceStride -= 1;
-                    state_.governorHoldFrames = 8;
+                    state_.governorHoldFrames = settings_.updateStrideHoldFrames;
                 }
             }
         }
@@ -855,21 +777,29 @@ private:
     // pre-reserved to its sizes and built.
     void publishSnapshotLocked()
     {
-        std::shared_ptr<FieldSnapshot> previous;
-        {
-            std::lock_guard<std::mutex> lock(snapshotMutex_);
-            previous = snapshot_;
-        }
         auto snapshot = std::make_shared<FieldSnapshot>();
-        if (previous != nullptr && previous.use_count() == 1)
         {
-            snapshot->radiance  = std::move(previous->radiance);
-            snapshot->roughness = std::move(previous->roughness);
-        }
-        else if (previous != nullptr)
-        {
-            snapshot->radiance.reserve(previous->radiance.size());
-            snapshot->roughness.reserve(previous->roughness.size());
+            // The recycle check and the buffer moves run under the snapshot
+            // mutex: copyField copies the published pointer under the same
+            // mutex, so a poll either already holds its own reference (the
+            // count is above one and the reserve path runs) or copies after
+            // this block and reads the drained previous object - empty
+            // vectors, the same clean zero-copy an unpublished state reports.
+            // Checking the count without the mutex would leave a window where
+            // a poll grabs the published pointer while this move-from is
+            // draining its vectors.
+            std::lock_guard<std::mutex> lock(snapshotMutex_);
+            const std::shared_ptr<FieldSnapshot> &previous = snapshot_;
+            if (previous != nullptr && previous.use_count() == 1)
+            {
+                snapshot->radiance  = std::move(previous->radiance);
+                snapshot->roughness = std::move(previous->roughness);
+            }
+            else if (previous != nullptr)
+            {
+                snapshot->radiance.reserve(previous->radiance.size());
+                snapshot->roughness.reserve(previous->roughness.size());
+            }
         }
         buildFieldSnapshot(state_, *snapshot);
         snapshot->version = fieldVersion_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
@@ -946,9 +876,9 @@ private:
         std::lock_guard<std::mutex> lock(moduleMutex_);
         ReflectionStatistics &statistics = *outStatistics;
         statistics.frameIndex               = state_.frameIndex;
-        statistics.surfaces                 = static_cast<std::uint32_t>(state_.surfaces.size());
+        statistics.surfaces                 = static_cast<std::uint32_t>(state_.registry.surfaces.size());
         std::uint64_t triangles            = 0;
-        for (const RfSurface &surface : state_.surfaces)
+        for (const RfSurface &surface : state_.registry.surfaces)
         {
             triangles += surface.geometry.indices.size() / 3;
         }
@@ -1105,21 +1035,11 @@ private:
 
     ReflectionSettings                  settings_;
     RfPipelineState                     state_;
-    // Registry lookup side of state_.surfaces (see findSurfaceLocked).
-    std::unordered_map<ReflectionSurfaceHandle, std::uint32_t> surfaceIndexByHandle_;
     // Built-in environment used when the pbr capability is absent or its copy
-    // fails; fed from the [reflection_field.environment] configuration keys.
-    struct FallbackEnvironment
-    {
-        glm::vec3 sunDirection{0.45f, 0.62f, 0.35f};
-        glm::vec3 sunColor{1.0f, 0.96f, 0.88f};
-        float     sunIntensity     = 3.0f;
-        bool      sunEnabled       = true;
-        glm::vec3 ambientSky{0.55f, 0.65f, 0.80f};
-        glm::vec3 ambientGround{0.35f, 0.30f, 0.25f};
-        float     ambientIntensity = 0.5f;
-    };
-    FallbackEnvironment fallbackEnvironment_;
+    // fails; fed from the [reflection_field.environment] configuration keys
+    // (the shared module-support kit's FallbackEnvironment, the same defaults
+    // and fallback behavior radiance_cache applies).
+    lighting::FallbackEnvironment fallbackEnvironment_;
     ReflectionFieldCapability           capability_{};
     double                              lastEvaluateMilliseconds_ = 0.0;
 };

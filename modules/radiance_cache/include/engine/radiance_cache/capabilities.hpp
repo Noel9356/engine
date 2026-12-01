@@ -2,7 +2,7 @@
 //
 // Declares the POD types and function-pointer tables consumers receive
 // through ParticipantContext::acquireCapability for the "radiance_cache" capability
-// (ABI 4): a registry of GI scene surfaces, a camera-driven frame evaluation that runs
+// (ABI 5): a registry of GI scene surfaces, a camera-driven frame evaluation that runs
 // a Lumen-style dynamic global illumination pipeline (card-based surface
 // cache, amortized direct/indirect lighting, world-space radiance probes,
 // screen-space final gather), a probe-grid snapshot copy API for renderers,
@@ -21,12 +21,12 @@ namespace radiance_cache
 {
 
 // ABI version of this capability struct; consumers must match it. History:
-// 1 -> 2 added GiStatistics::framesSkippedStatic (the static-frame skip
+// 1 -> 2 added RadianceStatistics::framesSkippedStatic (the static-frame skip
 // reports how many evaluate() calls returned early because the camera, the
 // scene, and the environment were all unchanged and the caches converged).
-// 2 -> 3 added GiError::EvaluationFailed and GiStatistics::indirectRaysThisFrame,
-// and defined GiProbe::sh2 as irradiance-ready coefficients (see GiProbe).
-// 3 -> 4 added GiSurfaceDescription's transmission pair (opacity,
+// 2 -> 3 added RadianceError::EvaluationFailed and RadianceStatistics::indirectRaysThisFrame,
+// and defined RadianceProbe::sh2 as irradiance-ready coefficients (see RadianceProbe).
+// 3 -> 4 added RadianceSurfaceDescription's transmission pair (opacity,
 // indexOfRefraction): gather and probe rays transmit through surfaces with
 // opacity below 1 (attenuated by the (1 - opacity) share, tinted by the
 // albedo, bent once by Snell's law with the index ratio), and shadow rays
@@ -36,22 +36,22 @@ namespace radiance_cache
 // (the reflection field's refracted chains) light receiver hits with the
 // focused patterns a transmitter casts onto them.
 inline constexpr std::uint32_t radianceCacheCapabilityAbi = 5u;
-using GiSurfaceHandle                               = std::uint32_t;
-inline constexpr GiSurfaceHandle invalidGiSurface   = 0;
+using RadianceSurfaceHandle                               = std::uint32_t;
+inline constexpr RadianceSurfaceHandle invalidRadianceSurface   = 0;
 
-// GiSurfaceDescription.flagBits values. Unlit surfaces emit their albedo as
+// RadianceSurfaceDescription.flagBits values. Unlit surfaces emit their albedo as
 // radiance (renderer "unlit" semantics); Excluded surfaces are invisible to
 // GI rays entirely (decorative sky/sun geometry the environment already
 // covers); Dynamic surfaces expect per-frame transform updates.
-inline constexpr std::uint32_t giSurfaceFlagUnlit    = 1u;
-inline constexpr std::uint32_t giSurfaceFlagExcluded = 2u;
-inline constexpr std::uint32_t giSurfaceFlagDynamic  = 4u;
+inline constexpr std::uint32_t radianceSurfaceFlagUnlit    = 1u;
+inline constexpr std::uint32_t radianceSurfaceFlagExcluded = 2u;
+inline constexpr std::uint32_t radianceSurfaceFlagDynamic  = 4u;
 
-// Status codes written through optional GiError out-parameters: malformed
+// Status codes written through optional RadianceError out-parameters: malformed
 // description (non-finite floats, bad counts, degenerate geometry), unknown
 // handle, the module or handle space being full, a missing camera for
 // evaluate, or a failed debug export.
-enum class GiError : std::uint32_t
+enum class RadianceError : std::uint32_t
 {
     None = 0,
     InvalidDescription,
@@ -74,7 +74,7 @@ enum class GiError : std::uint32_t
 // surface transmissive: gather, probe, and shadow rays pass through with
 // the (1 - opacity) share (tinted by albedoColor), bent by Snell's law with
 // indexOfRefraction (>= 1) at the entering interface.
-struct GiSurfaceDescription
+struct RadianceSurfaceDescription
 {
     const float         *positions           = nullptr;
     std::uint32_t        positionStrideBytes = 0;
@@ -107,7 +107,7 @@ struct GiSurfaceDescription
 // radiance L evaluates to exactly pi * L. validity is 0 for probes without
 // data or inside geometry and 1 for fully usable probes (it is reduced for
 // probes that partly look into a wall).
-struct GiProbe
+struct RadianceProbe
 {
     float         position[3] = {0.0f, 0.0f, 0.0f};
     float         sh2[9][3]   = {};
@@ -120,7 +120,7 @@ struct GiProbe
 // times coarser, covering that many times the extent). Probes are exported in
 // logical lattice order (x fastest, then y, then z), level 0 first, then
 // level 1; probe 0 of a level sits at its lattice anchor.
-struct GiProbeHeader
+struct RadianceProbeHeader
 {
     float         gridCenter[3]       = {0.0f, 0.0f, 0.0f};
     float         level0Spacing       = 2.0f;
@@ -139,7 +139,7 @@ struct GiProbeHeader
 // framesSkippedStatic counts the evaluate() calls that returned early under
 // the static-frame skip (camera, scene, and environment unchanged, caches
 // converged).
-struct GiStatistics
+struct RadianceStatistics
 {
     std::uint64_t frameIndex               = 0;
     std::uint32_t surfaces                 = 0;
@@ -160,7 +160,7 @@ struct GiStatistics
 
 // Device-resolved budgets produced by resolveProfile: explicit configuration
 // wins; automatic values scale the configured budgets by device class.
-struct GiProfile
+struct RadianceProfile
 {
     std::uint32_t captureTexelsPerFrame  = 262144u;
     std::uint32_t directTexelsPerFrame   = 65536u;
@@ -176,7 +176,7 @@ struct GiProfile
 // (direct + indirect radiance); SurfaceCache shows captured albedo/coverage;
 // ProbeIrradiance visualizes the world probe grid; Reference path traces the
 // same camera as ground truth for validation.
-enum class GiDebugView : std::uint32_t
+enum class RadianceDebugView : std::uint32_t
 {
     FinalImage = 0,
     GiOnly,
@@ -197,14 +197,14 @@ struct RadianceCacheCapability
     std::uint32_t abi  = radianceCacheCapabilityAbi;
     void         *self = nullptr;
 
-    GiSurfaceHandle (*createSurface)(void *self, const GiSurfaceDescription *description, GiError *error);
-    bool (*updateSurface)(void *self, GiSurfaceHandle surface, const GiSurfaceDescription *description, GiError *error);
+    RadianceSurfaceHandle (*createSurface)(void *self, const RadianceSurfaceDescription *description, RadianceError *error);
+    bool (*updateSurface)(void *self, RadianceSurfaceHandle surface, const RadianceSurfaceDescription *description, RadianceError *error);
 
     // Fast per-frame transform path for Dynamic surfaces; geometry and
     // material are kept. Returns false for unknown handles.
-    bool (*updateSurfaceTransform)(void *self, GiSurfaceHandle surface, const float *transformColumnMajor16);
+    bool (*updateSurfaceTransform)(void *self, RadianceSurfaceHandle surface, const float *transformColumnMajor16);
 
-    bool (*destroySurface)(void *self, GiSurfaceHandle surface);
+    bool (*destroySurface)(void *self, RadianceSurfaceHandle surface);
 
     // Camera used for probe placement, capture priority, and the screen-space
     // final gather. viewProjection is column-major 4x4; position is world eye.
@@ -217,24 +217,24 @@ struct RadianceCacheCapability
     // advance one frame per evaluate), so the module's temporal behavior
     // does not scale with the reported step - the parameter stays in the
     // signature so a future time-quantized mode needs no ABI change.
-    bool (*evaluate)(void *self, double deltaSeconds, GiError *error);
+    bool (*evaluate)(void *self, double deltaSeconds, RadianceError *error);
 
     // Snapshot read of the world-space radiance cache. With a null/zero
     // capacity buffer it still reports the version and fills outHeader, so
     // callers can size their buffer and detect changes. Returns the number of
     // probes copied (truncated to capacity).
     std::uint32_t (*copyProbes)(
-        void *self, GiProbe *output, std::uint32_t capacity, GiProbeHeader *outHeader, std::uint64_t *outVersion);
+        void *self, RadianceProbe *output, std::uint32_t capacity, RadianceProbeHeader *outHeader, std::uint64_t *outVersion);
 
-    bool (*statistics)(void *self, GiStatistics *outStatistics);
-    bool (*resolveProfile)(void *self, const renderer::DeviceProfile *device, GiProfile *outProfile);
+    bool (*statistics)(void *self, RadianceStatistics *outStatistics);
+    bool (*resolveProfile)(void *self, const renderer::DeviceProfile *device, RadianceProfile *outProfile);
 
     // Writes one debug view as a binary PPM file. The view reflects the
     // most recent evaluate() state (a gather view runs the field's
     // accumulate passes first, up to the configured export_gather_frames,
     // so the exported field carries converged temporal state); export
     // failures (bad path) report ExportFailed.
-    bool (*debugExport)(void *self, GiDebugView view, const char *filePath, GiError *error);
+    bool (*debugExport)(void *self, RadianceDebugView view, const char *filePath, RadianceError *error);
 
     // Samples the photon caustics pass's deposited irradiance at a world-space
     // position: the caustic receiver surfaces whose bounds contain the
@@ -317,7 +317,7 @@ struct RadianceGatherCapability
 };
 
 // Core of the cosine-lobed SH2 irradiance evaluation below; the sh2 array
-// holds 9 RGB coefficient triplets in the GiProbe basis order.
+// holds 9 RGB coefficient triplets in the RadianceProbe basis order.
 inline void evaluateSh2Irradiance(const float sh2[27], const float normal[3], float outIrradiance[3])
 {
     constexpr float k0 = 3.141592654f;  // pi      (band 0)
@@ -347,8 +347,8 @@ inline void evaluateSh2Irradiance(const float sh2[27], const float normal[3], fl
 // with band constants A0 = pi, A1 = 2pi/3, A2 = pi/4). Shared with consumers
 // so a renderer hook and the module agree on the representation; returns
 // irradiance, which a Lambertian BRDF turns into outgoing radiance as
-// albedo / pi * irradiance. The sh2 basis order matches GiProbe.
-inline void evaluateProbeIrradiance(const GiProbe &probe, const float normal[3], float outIrradiance[3])
+// albedo / pi * irradiance. The sh2 basis order matches RadianceProbe.
+inline void evaluateProbeIrradiance(const RadianceProbe &probe, const float normal[3], float outIrradiance[3])
 {
     evaluateSh2Irradiance(&probe.sh2[0][0], normal, outIrradiance);
 }

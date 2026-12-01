@@ -30,7 +30,7 @@ namespace renderer
 // snapshot, radiance_cache gather-field snapshot, and reflection_field field
 // snapshot passed to RenderBackend::setProbeGrid / setGatherField /
 // setReflectionField).
-struct GiProbeGrid;
+struct ProbeGrid;
 struct GatherField;
 struct ReflectionField;
 
@@ -65,7 +65,7 @@ public:
     // (headless: the CPU sampling path in gi_probe_sampling.hpp; Vulkan: the
     // packed std430 probe storage buffer). An invalid/empty grid disables the
     // hook and keeps the legacy hemispheric ambient.
-    virtual void setProbeGrid(const GiProbeGrid &grid) = 0;
+    virtual void setProbeGrid(const ProbeGrid &grid) = 0;
 
     // The reflection_field screen-space field snapshot for the indirect
     // specular hook. The view is borrowed only for this call. An invalid/

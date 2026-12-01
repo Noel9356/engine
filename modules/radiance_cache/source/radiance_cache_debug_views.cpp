@@ -42,7 +42,7 @@ bool writePpm(const char *filePath, std::uint32_t width, std::uint32_t height, c
 // Camera ray through the pixel (u, v in pixels). Unprojects two NDC depths
 // and takes their difference, so perspective and orthographic projections
 // both give the exact view ray.
-glm::vec3 viewRayDirection(const GiPipelineState &state, const glm::mat4 &inverseViewProjection, float px, float py)
+glm::vec3 viewRayDirection(const RcPipelineState &state, const glm::mat4 &inverseViewProjection, float px, float py)
 {
     const glm::vec2 ndc(px / static_cast<float>(state.viewWidth) * 2.0f - 1.0f,
         1.0f - py / static_cast<float>(state.viewHeight) * 2.0f);
@@ -66,9 +66,9 @@ glm::vec3 viewRayDirection(const GiPipelineState &state, const glm::mat4 &invers
 // reference path tracer's transmitted branch one interface at a time, so the
 // composed image and the reference agree on what a glass body shows of the
 // room behind it.
-glm::vec3 transmittedShareRadiance(const GiPipelineState &state, const GiEnvironmentSnapshot &snapshot,
+glm::vec3 transmittedShareRadiance(const RcPipelineState &state, const RcEnvironmentSnapshot &snapshot,
     const glm::vec3 &position, const glm::vec3 &normal, const glm::vec3 &viewDirection,
-    const glm::vec3 &albedo, float opacityShare, const GiSurface &surface, bool hasSun)
+    const glm::vec3 &albedo, float opacityShare, const RcSurface &surface, bool hasSun)
 {
     glm::vec3 throughput = albedo * (1.0f - opacityShare);
     const glm::vec3 interfaceNormal = glm::dot(normal, viewDirection) < 0.0f ? normal : -normal;
@@ -84,13 +84,13 @@ glm::vec3 transmittedShareRadiance(const GiPipelineState &state, const GiEnviron
     std::uint32_t segments = state.settings.maxTransmissionSegments;
     while (segments-- > 0u)
     {
-        const GiHit hit = traceScene(state, GiRay{origin, bent, state.settings.maxTraceDistance});
+        const RcHit hit = traceScene(state, SceneRay{origin, bent, state.settings.maxTraceDistance});
         if (!hit.hit)
         {
             radiance += throughput * snapshot.skyRadiance(bent);
             break;
         }
-        const GiSurface &hitSurface = state.surfaces[hit.surfaceIndex];
+        const RcSurface &hitSurface = state.registry.surfaces[hit.surfaceIndex];
         const float     hitOpacity  = glm::clamp(hitSurface.opacity, 0.0f, 1.0f);
         const glm::vec3 hitInterfaceNormal
             = glm::dot(hit.normal, bent) < 0.0f ? hit.normal : -hit.normal;
@@ -188,17 +188,17 @@ glm::vec3 transmittedShareRadiance(const GiPipelineState &state, const GiEnviron
 // ---- composition -------------------------------------------------------------
 
 void composeDebugView(
-    GiPipelineState &state, TaskScheduler *scheduler, GiDebugView view, std::vector<std::uint8_t> &outRgb)
+    RcPipelineState &state, TaskScheduler *scheduler, RadianceDebugView view, std::vector<std::uint8_t> &outRgb)
 {
     const std::uint32_t width      = state.viewWidth;
     const std::uint32_t height     = state.viewHeight;
     const std::size_t   pixelCount = static_cast<std::size_t>(width) * height;
     outRgb.assign(pixelCount * 3, 0u);
-    const GiEnvironmentSnapshot &snapshot = state.environment;
+    const RcEnvironmentSnapshot &snapshot = state.environment;
     const glm::mat4 inverseViewProjection = glm::inverse(state.viewProjection); // once, not per pixel
     const glm::vec3 sunRadiance           = snapshot.sunRadiance();
     const bool      hasSun                = sunRadiance.x + sunRadiance.y + sunRadiance.z > 0.0f;
-    const GiPipelineState &constState     = state;
+    const RcPipelineState &constState     = state;
 
     parallelRange(scheduler, height, 4,
         [&](std::size_t rowBegin, std::size_t rowEnd)
@@ -228,18 +228,18 @@ void composeDebugView(
                     // the scattered response, so every lit term carries it -
                     // the card caches and the renderer's shading apply the
                     // same share.
-                    const float opacityShare = glm::clamp(constState.surfaces[surfaceIndex].opacity, 0.0f, 1.0f);
+                    const float opacityShare = glm::clamp(constState.registry.surfaces[surfaceIndex].opacity, 0.0f, 1.0f);
 
                     glm::vec3 color(0.0f);
                     switch (view)
                     {
-                    case GiDebugView::SurfaceCache:
+                    case RadianceDebugView::SurfaceCache:
                         sampleSurfaceAlbedo(constState, surfaceIndex, position, normal, color);
                         break;
-                    case GiDebugView::RadianceScene:
+                    case RadianceDebugView::RadianceScene:
                         sampleSurfaceCache(constState, surfaceIndex, position, normal, true, color);
                         break;
-                    case GiDebugView::ProbeIrradiance:
+                    case RadianceDebugView::ProbeIrradiance:
                     {
                         glm::vec3 irradiance(0.0f);
                         color = worldCacheIrradiance(constState, position, normal, irradiance)
@@ -247,14 +247,14 @@ void composeDebugView(
                             : emissive;
                         break;
                     }
-                    case GiDebugView::GiOnly:
+                    case RadianceDebugView::GiOnly:
                         // The indirect term on top of emission, so lamp pixels
                         // stay identifiable in the A/B against FinalImage. Both
                         // terms scatter at the surface's opacity share.
                         color = albedo / kPi * constState.gatherFiltered[pixelIndex] * opacityShare
                             + emissive * opacityShare;
                         break;
-                    case GiDebugView::FinalImage:
+                    case RadianceDebugView::FinalImage:
                     default:
                     {
                         color = emissive * opacityShare;
@@ -306,7 +306,7 @@ void composeDebugView(
                             const glm::vec3 viewRay = viewRayDirection(constState, inverseViewProjection,
                                 static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f);
                             color += transmittedShareRadiance(constState, snapshot, position, normal, viewRay,
-                                albedo, opacityShare, constState.surfaces[surfaceIndex], hasSun);
+                                albedo, opacityShare, constState.registry.surfaces[surfaceIndex], hasSun);
                         }
                         break;
                     }
@@ -319,19 +319,19 @@ void composeDebugView(
 
 // ---- reference path tracer -----------------------------------------------------
 
-void referencePathTrace(GiPipelineState &state, TaskScheduler *scheduler, std::vector<std::uint8_t> &outRgb)
+void referencePathTrace(RcPipelineState &state, TaskScheduler *scheduler, std::vector<std::uint8_t> &outRgb)
 {
     const std::uint32_t width      = state.viewWidth;
     const std::uint32_t height     = state.viewHeight;
     const std::size_t   pixelCount = static_cast<std::size_t>(width) * height;
     outRgb.assign(pixelCount * 3, 0u);
-    const GiEnvironmentSnapshot &snapshot = state.environment;
+    const RcEnvironmentSnapshot &snapshot = state.environment;
     const std::uint32_t samples = std::max(state.settings.referenceSamples, 1u);
     const std::uint32_t bounces = std::max(state.settings.referenceBounces, 1u);
     const glm::mat4     inverseViewProjection = glm::inverse(state.viewProjection);
     const glm::vec3     sunRadiance = snapshot.sunRadiance();
     const bool          hasSun      = sunRadiance.x + sunRadiance.y + sunRadiance.z > 0.0f;
-    const GiPipelineState &constState = state;
+    const RcPipelineState &constState = state;
 
     // One pending transmitted continuation of a reference path: a transparent
     // interface split the path into its scattered share (walked now) and its
@@ -400,7 +400,7 @@ void referencePathTrace(GiPipelineState &state, TaskScheduler *scheduler, std::v
                         };
                         for (;;)
                         {
-                            const GiHit hit = traceScene(constState, GiRay{origin, direction, constState.settings.maxTraceDistance});
+                            const RcHit hit = traceScene(constState, SceneRay{origin, direction, constState.settings.maxTraceDistance});
                             if (!hit.hit)
                             {
                                 pathRadiance += throughput * snapshot.skyRadiance(direction);
@@ -410,7 +410,7 @@ void referencePathTrace(GiPipelineState &state, TaskScheduler *scheduler, std::v
                                 }
                                 continue;
                             }
-                            const GiSurface &surface = constState.surfaces[hit.surfaceIndex];
+                            const RcSurface &surface = constState.registry.surfaces[hit.surfaceIndex];
                             const float     opacity  = glm::clamp(surface.opacity, 0.0f, 1.0f);
                             if (hit.backface && opacity >= 1.0f)
                             {
@@ -586,10 +586,10 @@ void referencePathTrace(GiPipelineState &state, TaskScheduler *scheduler, std::v
 // ---- export entry point ---------------------------------------------------------
 
 bool exportDebugView(
-    GiPipelineState &state, TaskScheduler *scheduler, GiDebugView view, const char *filePath, GiError *error)
+    RcPipelineState &state, TaskScheduler *scheduler, RadianceDebugView view, const char *filePath, RadianceError *error)
 {
     std::vector<std::uint8_t> rgb;
-    if (view == GiDebugView::Reference)
+    if (view == RadianceDebugView::Reference)
     {
         referencePathTrace(state, scheduler, rgb);
     }
@@ -601,13 +601,13 @@ bool exportDebugView(
     {
         if (error != nullptr)
         {
-            *error = GiError::ExportFailed;
+            *error = RadianceError::ExportFailed;
         }
         return false;
     }
     if (error != nullptr)
     {
-        *error = GiError::None;
+        *error = RadianceError::None;
     }
     return true;
 }

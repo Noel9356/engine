@@ -330,7 +330,7 @@ private:
     // Probe storage for the radiance_cache indirect-lighting hook: one host-visible
     // std430 buffer per frame in flight, always bound on set 0 binding 1
     // (a zeroed dummy when no grid is active keeps the pipeline valid).
-    static constexpr VkDeviceSize probeStorageBytes_ = maxGiProbes * giProbeRecordFloats * sizeof(float);
+    static constexpr VkDeviceSize probeStorageBytes_ = maxProbeGridProbes * probeGridRecordFloats * sizeof(float);
     std::vector<VkBuffer>        probeStorageBuffers_;
     std::vector<VmaAllocation>   probeStorageAllocations_;
     std::vector<void *>          probeStorageMappings_;

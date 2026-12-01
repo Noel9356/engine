@@ -1,11 +1,13 @@
 // Implementation of the [window] configuration parsing; see the header for
-// the struct and the reader contract.
+// the struct and the reader contract. Integer and floating keys go through
+// the shared engine::util configuration readers, so the warning format and
+// range handling match every other engine module.
 
 #include <engine/kernel/participant_interface.hpp>
+#include <engine/util/module_configuration.hpp>
 #include "window_configuration.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -17,39 +19,13 @@ namespace engine
 namespace window
 {
 
-namespace
-{
-
-// Reads one bounded integer key: the value applies when present and inside
-// [minimum, maximum]; out-of-range values warn and leave the destination
-// untouched. One reader serves every integer [window] key so the warning
-// format and range handling cannot drift apart.
-template <typename Destination>
-void readBoundedInteger(const ParticipantContext &context, const char *key,
-    std::int64_t minimum, std::int64_t maximum, Destination &destination)
-{
-    const std::optional<std::int64_t> value = context.configurationIntegerInSection("window", key);
-    if (!value.has_value())
-    {
-        return;
-    }
-    if (*value < minimum || *value > maximum)
-    {
-        std::fprintf(stderr,
-            "window module: ignoring [window] %s %lld; expected %lld..%lld\n",
-            key,
-            (long long)*value,
-            (long long)minimum,
-            (long long)maximum);
-        return;
-    }
-    destination = static_cast<Destination>(*value);
-}
-
-} // namespace
-
 WindowModuleConfiguration readWindowModuleConfiguration(const ParticipantContext &context)
 {
+    using engine::util::readBoundedFloatingKey;
+    using engine::util::readBoundedIntegerKey;
+    using engine::util::readBooleanKey;
+
+    std::string_view moduleLabel = "window";
     WindowModuleConfiguration configuration;
 
     // Only "glfw" and "headless" are known; unknown values warn and behave
@@ -68,8 +44,10 @@ WindowModuleConfiguration readWindowModuleConfiguration(const ParticipantContext
         }
     }
 
-    readBoundedInteger(context, "width", 1, std::numeric_limits<std::uint32_t>::max(), configuration.width);
-    readBoundedInteger(context, "height", 1, std::numeric_limits<std::uint32_t>::max(), configuration.height);
+    readBoundedIntegerKey(context, moduleLabel, "window", "width", 1,
+        std::numeric_limits<std::uint32_t>::max(), configuration.width);
+    readBoundedIntegerKey(context, moduleLabel, "window", "height", 1,
+        std::numeric_limits<std::uint32_t>::max(), configuration.height);
 
     const std::optional<std::string> title = context.configurationStringInSection("window", "title");
     if (title.has_value() && !title->empty())
@@ -82,13 +60,17 @@ WindowModuleConfiguration readWindowModuleConfiguration(const ParticipantContext
     configuration.floating  = context.configurationBooleanInSection("window", "floating");
 
     // Size limits are window dimensions: 0 - INT_MAX, 0 meaning "no limit".
-    readBoundedInteger(context, "minimum_width", 0, std::numeric_limits<int>::max(), configuration.minimumWidth);
-    readBoundedInteger(context, "minimum_height", 0, std::numeric_limits<int>::max(), configuration.minimumHeight);
-    readBoundedInteger(context, "maximum_width", 0, std::numeric_limits<int>::max(), configuration.maximumWidth);
-    readBoundedInteger(context, "maximum_height", 0, std::numeric_limits<int>::max(), configuration.maximumHeight);
+    readBoundedIntegerKey(context, moduleLabel, "window", "minimum_width", 0, std::numeric_limits<int>::max(),
+        configuration.minimumWidth);
+    readBoundedIntegerKey(context, moduleLabel, "window", "minimum_height", 0, std::numeric_limits<int>::max(),
+        configuration.minimumHeight);
+    readBoundedIntegerKey(context, moduleLabel, "window", "maximum_width", 0, std::numeric_limits<int>::max(),
+        configuration.maximumWidth);
+    readBoundedIntegerKey(context, moduleLabel, "window", "maximum_height", 0, std::numeric_limits<int>::max(),
+        configuration.maximumHeight);
 
-    readBoundedInteger(context, "event_queue_capacity", 0, std::numeric_limits<std::uint32_t>::max(),
-        configuration.eventQueueCapacity);
+    readBoundedIntegerKey(context, moduleLabel, "window", "event_queue_capacity", 0,
+        std::numeric_limits<std::uint32_t>::max(), configuration.eventQueueCapacity);
 
     // A position is only used when both coordinates are valid int32s.
     const std::optional<std::int64_t> positionX = context.configurationIntegerInSection("window", "position_x");
@@ -121,51 +103,30 @@ WindowModuleConfiguration readWindowModuleConfiguration(const ParticipantContext
         configuration.hasFocusOnShow = true;
     }
 
-    const std::optional<double> opacity = context.configurationFloatingInSection("window", "opacity");
-    if (opacity.has_value())
-    {
-        if (std::isfinite(*opacity) && *opacity >= 0.0 && *opacity <= 1.0)
-        {
-            configuration.opacity    = static_cast<float>(*opacity);
-            configuration.hasOpacity = true;
-        }
-        else
-        {
-            std::fprintf(stderr, "window module: ignoring [window] opacity; expected 0.0..1.0\n");
-        }
-    }
+    configuration.hasOpacity
+        = readBoundedFloatingKey(context, moduleLabel, "window", "opacity", 0.0, 1.0, configuration.opacity);
 
-    const std::optional<bool> gamepadPolling = context.configurationBooleanInSection("window", "gamepad_polling");
-    if (gamepadPolling.has_value())
-    {
-        configuration.gamepadPolling = *gamepadPolling;
-    }
-    const std::optional<double> gamepadAxisEpsilon
-        = context.configurationFloatingInSection("window", "gamepad_axis_threshold");
-    if (gamepadAxisEpsilon.has_value())
-    {
-        if (std::isfinite(*gamepadAxisEpsilon) && *gamepadAxisEpsilon >= 0.0 && *gamepadAxisEpsilon <= 1.0)
-        {
-            configuration.gamepadAxisEpsilon = static_cast<float>(*gamepadAxisEpsilon);
-        }
-        else
-        {
-            std::fprintf(stderr, "window module: ignoring [window] gamepad_axis_threshold; expected 0.0..1.0\n");
-        }
-    }
+    readBooleanKey(context, "window", "gamepad_polling", configuration.gamepadPolling);
+    readBoundedFloatingKey(context, moduleLabel, "window", "gamepad_axis_threshold", 0.0, 1.0,
+        configuration.gamepadAxisEpsilon);
 
     // Resource limits: byte sizes span 1 KiB..1 GiB (except the surface
     // budget, which reaches 8 GiB for very large headless framebuffers) and
     // counts stay comfortably above any real need while rejecting nonsense.
-    readBoundedInteger(context, "clipboard_limit_bytes", 1024, 1024ull * 1024ull * 1024ull,
+    readBoundedIntegerKey(context, moduleLabel, "window", "clipboard_limit_bytes", 1024, 1024ull * 1024ull * 1024ull,
         configuration.limits.clipboardBytes);
-    readBoundedInteger(context, "drop_path_limit_bytes", 256, 1024ull * 1024ull, configuration.limits.dropPathBytes);
-    readBoundedInteger(context, "drop_batch_limit_bytes", 4096, 1024ull * 1024ull * 1024ull,
-        configuration.limits.dropBatchBytes);
-    readBoundedInteger(context, "drop_file_limit", 1, 65536, configuration.limits.dropFiles);
-    readBoundedInteger(context, "drop_batch_limit", 1, 4096, configuration.limits.dropBatches);
-    readBoundedInteger(context, "headless_surface_budget_bytes", 1024ull * 1024ull,
+    readBoundedIntegerKey(context, moduleLabel, "window", "drop_path_limit_bytes", 256, 1024ull * 1024ull,
+        configuration.limits.dropPathBytes);
+    readBoundedIntegerKey(context, moduleLabel, "window", "drop_batch_limit_bytes", 4096,
+        1024ull * 1024ull * 1024ull, configuration.limits.dropBatchBytes);
+    readBoundedIntegerKey(context, moduleLabel, "window", "drop_file_limit", 1, 65536,
+        configuration.limits.dropFiles);
+    readBoundedIntegerKey(context, moduleLabel, "window", "drop_batch_limit", 1, 4096,
+        configuration.limits.dropBatches);
+    readBoundedIntegerKey(context, moduleLabel, "window", "headless_surface_budget_bytes", 1024ull * 1024ull,
         8ull * 1024ull * 1024ull * 1024ull, configuration.limits.surfaceBudgetBytes);
+    readBoundedIntegerKey(context, moduleLabel, "window", "maximum_touch_contacts", 1, 1024,
+        configuration.limits.touchContacts);
 
     return configuration;
 }

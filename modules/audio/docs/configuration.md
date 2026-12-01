@@ -4,7 +4,7 @@ All keys live in the `[audio]` section. Defaults ship in `config.toml`; the appl
 
 The `config_keys` list in `module.toml` mirrors this table. Values are read once in `construct()`.
 
-Invalid values are ignored and the built-in default remains active. Keys are listed alphabetically.
+Invalid values are reported on stderr (`audio module: ignoring [audio] <key> ...`) and ignored; the built-in default remains active. Keys are listed alphabetically.
 
 | Key | Type | Valid range | Default | Effect |
 | --- | --- | --- | --- | --- |

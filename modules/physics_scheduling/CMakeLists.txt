@@ -5,8 +5,7 @@ target_compile_features(engine_physics_scheduling_capabilities INTERFACE cxx_std
 
 add_library(engine_module_physics_scheduling MODULE source/physics_scheduling.cpp)
 target_compile_definitions(engine_module_physics_scheduling
-    PRIVATE ENGINE_PHYSICS_SCHEDULING_EMBEDDED=1
-            ENGINE_PHYSICS_SCHEDULING_MODULE_VERSION="0.1.0")
+    PRIVATE ENGINE_PHYSICS_SCHEDULING_EMBEDDED=1)
 target_link_libraries(engine_module_physics_scheduling
     PRIVATE engine_util_types
             engine_kernel

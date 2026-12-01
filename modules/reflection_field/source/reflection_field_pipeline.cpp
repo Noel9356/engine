@@ -36,198 +36,39 @@ namespace reflection_field
 namespace
 {
 
-// Clip distance and band granularity come from the shared GBuffer raster
-// core (engine/renderer/gbuffer_raster.hpp, shared with radiance_cache).
-constexpr float         nearW    = engine::renderer::gbufferNearPlaneW;
-constexpr std::uint32_t bandRows = engine::renderer::gbufferRasterBandRows;
+// The screen-trace march linearizes against the shared near-plane distance
+// (engine/renderer/gbuffer_raster.hpp, shared with radiance_cache).
+constexpr float nearW = engine::renderer::gbufferNearPlaneW;
 
-// ---- GBuffer raster ------------------------------------------------------------
+// ---- GBuffer raster -------------------------------------------------------------
 
-// The frustum test, the near-plane clip and the screen projection are the
-// shared core's templates (gbufferSurfaceOutsideFrustum,
-// gbufferClipTriangleNearPlane, gbufferProjectVertex).
-
-// Projects one surface's triangles to the field, caching them per surface:
-// the world-space vertices depend only on the surface transform, the clip
-// vertices on the view, and the projected triangles on both, so the work is
-// only redone when the surface's recorded raster serial no longer matches the
-// pipeline's (view / registry / field-size change, or a transform update).
-void setupSurfaceTriangles(RfPipelineState &state, std::uint32_t surfaceIndex, std::uint32_t width,
-    std::uint32_t height, std::vector<RfScreenTriangle> &out)
-{
-    RfSurface &surface = state.surfaces[surfaceIndex];
-    if (surface.rasterBuiltSerial == state.rasterSerial)
-    {
-        return; // the projected triangles are still current
-    }
-    out.clear();
-    surface.rasterBuiltSerial = state.rasterSerial;
-    if (surface.excluded || engine::renderer::gbufferSurfaceOutsideFrustum(state.viewProjection, surface))
-    {
-        return;
-    }
-    const RfSurfaceGeometry &geometry = surface.geometry;
-    const std::size_t         vertexCount = geometry.positions.size();
-    if (surface.rasterWorldPositions.size() != vertexCount)
-    {
-        surface.rasterWorldPositions.resize(vertexCount);
-        surface.rasterWorldDirty = true;
-    }
-    if (surface.rasterWorldDirty)
-    {
-        for (std::size_t vertex = 0; vertex < vertexCount; ++vertex)
-        {
-            surface.rasterWorldPositions[vertex]
-                = glm::vec3(surface.transform * glm::vec4(geometry.positions[vertex], 1.0f));
-        }
-        surface.rasterWorldDirty = false;
-    }
-    surface.rasterClipPositions.resize(vertexCount);
-    for (std::size_t vertex = 0; vertex < vertexCount; ++vertex)
-    {
-        surface.rasterClipPositions[vertex] = state.viewProjection * glm::vec4(surface.rasterWorldPositions[vertex], 1.0f);
-    }
-    const std::uint32_t triangleCount = static_cast<std::uint32_t>(geometry.indices.size() / 3);
-    for (std::uint32_t triangle = 0; triangle < triangleCount; ++triangle)
-    {
-        RfClipVertex polygon[4];
-        RfClipVertex input[3];
-        for (std::uint32_t corner = 0; corner < 3; ++corner)
-        {
-            const std::uint32_t index = geometry.indices[triangle * 3 + corner];
-            input[corner].clip  = surface.rasterClipPositions[index];
-            input[corner].world = surface.rasterWorldPositions[index];
-            input[corner].bary  = glm::vec3(corner == 0 ? 1.0f : 0.0f, corner == 1 ? 1.0f : 0.0f, corner == 2 ? 1.0f : 0.0f);
-        }
-        // Near-plane clip from the shared GBuffer raster core (identical in
-        // radiance_cache's gather): triangles that cross it are clipped
-        // instead of discarded.
-        const std::uint32_t count = engine::renderer::gbufferClipTriangleNearPlane(input, polygon);
-        if (count < 3)
-        {
-            continue;
-        }
-        RfScreenVertex projected[4];
-        for (std::uint32_t corner = 0; corner < count; ++corner)
-        {
-            engine::renderer::gbufferProjectVertex(polygon[corner], projected[corner], width, height);
-        }
-        for (std::uint32_t fan = 1; fan + 1 < count; ++fan)
-        {
-            RfScreenTriangle screen;
-            screen.vertex[0] = projected[0];
-            screen.vertex[1] = projected[fan];
-            screen.vertex[2] = projected[fan + 1];
-            screen.surface   = surfaceIndex;
-            screen.triangle  = triangle;
-            out.push_back(screen);
-        }
-    }
-}
-
-void rasterizeBand(RfPipelineState &state, const std::vector<RfScreenTriangle> &triangles,
-    const std::vector<std::uint32_t> &binned, std::uint32_t rowBegin, std::uint32_t rowEnd)
-{
-    const std::uint32_t width = state.fieldWidth;
-    for (const std::uint32_t triangleIndex : binned)
-    {
-        const RfScreenTriangle &screen = triangles[triangleIndex];
-        const glm::vec2 a = screen.vertex[0].pixel;
-        const glm::vec2 b = screen.vertex[1].pixel;
-        const glm::vec2 c = screen.vertex[2].pixel;
-        const glm::vec2 boundsMin = glm::min(a, glm::min(b, c));
-        const glm::vec2 boundsMax = glm::max(a, glm::max(b, c));
-        const std::int32_t xBegin = std::max(static_cast<std::int32_t>(std::floor(boundsMin.x)), 0);
-        const std::int32_t xEnd   = std::min(static_cast<std::int32_t>(std::ceil(boundsMax.x)) + 1,
-            static_cast<std::int32_t>(width));
-        const std::int32_t yBegin = std::max(static_cast<std::int32_t>(std::floor(boundsMin.y)), static_cast<std::int32_t>(rowBegin));
-        const std::int32_t yEnd   = std::min(static_cast<std::int32_t>(std::ceil(boundsMax.y)) + 1,
-            static_cast<std::int32_t>(rowEnd));
-        if (xBegin >= xEnd || yBegin >= yEnd)
-        {
-            continue;
-        }
-        const glm::vec2 edge1 = b - a;
-        const glm::vec2 edge2 = c - a;
-        const float     denominator = edge1.x * edge2.y - edge2.x * edge1.y;
-        if (std::fabs(denominator) < 1.0e-12f)
-        {
-            continue;
-        }
-        const float invDenominator = 1.0f / denominator;
-        const RfSurface         &surface  = state.surfaces[screen.surface];
-        const RfSurfaceGeometry &geometry = surface.geometry;
-        const std::uint32_t      i0 = geometry.indices[screen.triangle * 3 + 0];
-        const std::uint32_t      i1 = geometry.indices[screen.triangle * 3 + 1];
-        const std::uint32_t      i2 = geometry.indices[screen.triangle * 3 + 2];
-        // World-space vertex normals through the surface's normal matrix (the
-        // inverse transpose): the plain linear matrix skews them under
-        // non-uniform scale. The transform is linear, so shifting it before the
-        // barycentric interpolation instead of after gives the same
-        // interpolated direction (and the length change the interpolation
-        // applies is erased by the final normalize).
-        const glm::vec3 worldNormal0 = surface.normalMatrix * geometry.normals[i0];
-        const glm::vec3 worldNormal1 = surface.normalMatrix * geometry.normals[i1];
-        const glm::vec3 worldNormal2 = surface.normalMatrix * geometry.normals[i2];
-        for (std::int32_t y = yBegin; y < yEnd; ++y)
-        {
-            for (std::int32_t x = xBegin; x < xEnd; ++x)
-            {
-                // Coverage and perspective-correct weights from the shared
-                // GBuffer raster core (identical in radiance_cache's gather).
-                engine::renderer::GbufferSampleWeights weights;
-                if (!engine::renderer::gbufferTriangleSample(screen,
-                        invDenominator,
-                        glm::vec2(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f),
-                        weights))
-                {
-                    continue;
-                }
-                const glm::vec3 &worldPosition = weights.worldPosition;
-                const glm::vec3   relative = worldPosition - state.cameraPosition;
-                const float       distanceSquared = glm::dot(relative, relative);
-                const std::size_t pixelIndex = static_cast<std::size_t>(y) * width + static_cast<std::size_t>(x);
-                // Squared comparison against the stored camera distance (the
-                // square root is only spent on the texels that win the depth
-                // test; the background sentinel squares to infinity).
-                if (distanceSquared >= state.gbufferDepth[pixelIndex] * state.gbufferDepth[pixelIndex])
-                {
-                    continue;
-                }
-                const glm::vec3 &bary = weights.bary;
-                glm::vec3 interpolatedNormal = worldNormal0 * bary.x + worldNormal1 * bary.y
-                                              + worldNormal2 * bary.z;
-                const float normalLength = glm::length(interpolatedNormal);
-                const glm::vec3 normal = normalLength > 1.0e-8f ? interpolatedNormal / normalLength
-                                                               : glm::vec3(0.0f, 1.0f, 0.0f);
-                state.gbufferDepth[pixelIndex]         = std::sqrt(distanceSquared);
-                state.gbufferPosition[pixelIndex]       = worldPosition;
-                state.gbufferSurface[pixelIndex]        = screen.surface;
-                state.gbufferNormal[pixelIndex]         = normal;
-                state.gbufferAlbedo[pixelIndex] = surface.albedo
-                    * (geometry.colors[i0] * bary.x + geometry.colors[i1] * bary.y + geometry.colors[i2] * bary.z);
-                state.gbufferRoughness[pixelIndex]      = surface.roughness;
-                state.gbufferMetallic[pixelIndex]       = surface.metallic;
-                state.gbufferOpacity[pixelIndex]        = surface.opacity;
-                state.gbufferIor[pixelIndex]            = surface.indexOfRefraction;
-                state.gbufferEmissive[pixelIndex]       = surface.emissive;
-                state.gbufferUnlit[pixelIndex]          = static_cast<std::uint8_t>(surface.unlit ? 1u : 0u);
-            }
-        }
-    }
-}
+// The three-phase view raster (per-surface projected-triangle caches, row
+// banding, parallel per-band coverage with perspective-correct weights) is
+// the shared view raster (engine/renderer/lighting_view_raster.hpp). The
+// reflection field runs it unfiltered over the registered surfaces (the
+// reflection rays see the transmissive surfaces' own texels - the screen
+// traces pass through them) with the attribute writer that fills the
+// module's GBuffer arrays.
 
 } // namespace
 
 void rfRasterizeGBuffer(RfPipelineState &state, TaskScheduler *scheduler)
 {
-    const std::uint32_t scale = std::max(state.settings.screenScale, 1u);
+    const std::uint32_t scale  = std::max(state.settings.screenScale, 1u);
     const std::uint32_t width  = std::max(state.viewportWidth / scale, 1u);
     const std::uint32_t height = std::max(state.viewportHeight / scale, 1u);
     state.fieldWidth  = width;
     state.fieldHeight = height;
     const std::size_t pixelCount = static_cast<std::size_t>(width) * height;
-    state.gbufferDepth.assign(pixelCount, rfBackgroundDepth);
+    // The depth hand-off for the temporal reprojection swaps instead of
+    // copying: gbufferDepth is wholesale-reassigned below (the raster writes
+    // every texel), so the swap parks the previous frame's depth in
+    // historyDepth at zero copy cost while the raster's clear buffer is the
+    // stale history content this frame overwrites. The post-evaluate readers
+    // (the debug views, the exported snapshot's gates) keep reading the
+    // CURRENT frame's depth in gbufferDepth as before.
+    state.historyDepth.swap(state.gbufferDepth);
+    state.gbufferDepth.assign(pixelCount, viewRasterBackgroundDepth);
     state.gbufferPosition.assign(pixelCount, glm::vec3(0.0f));
     state.gbufferNormal.assign(pixelCount, glm::vec3(0.0f, 1.0f, 0.0f));
     state.gbufferAlbedo.assign(pixelCount, glm::vec3(0.0f));
@@ -239,71 +80,38 @@ void rfRasterizeGBuffer(RfPipelineState &state, TaskScheduler *scheduler)
     state.gbufferUnlit.assign(pixelCount, 0u);
     state.gbufferSurface.assign(pixelCount, noSurface);
 
-    // A field-size change retires every projected-triangle cache (the pixel
-    // coordinates depend on the resolution).
-    if (state.rasterFieldWidth != width || state.rasterFieldHeight != height)
-    {
-        state.rasterFieldWidth  = width;
-        state.rasterFieldHeight = height;
-        ++state.rasterSerial;
-    }
-    if (state.rasterTriangles.size() < state.surfaces.size())
-    {
-        state.rasterTriangles.resize(state.surfaces.size());
-    }
-    parallelRange(scheduler, state.surfaces.size(), 1,
-        [&](std::size_t begin, std::size_t end)
+    lighting::rasterizeViewGBuffer(state, state.registry.surfaces, scheduler, width, height,
+        [](const RfSurface &surface) { return !surface.excluded; },
+        [](RfPipelineState &state, const ViewScreenTriangle &screen,
+            const engine::renderer::GbufferSampleWeights &weights, const SceneSurfaceGeometry &geometry,
+            std::uint32_t i0, std::uint32_t i1, std::uint32_t i2, std::size_t pixelIndex)
         {
-            for (std::size_t surface = begin; surface < end; ++surface)
+            const glm::vec3 &worldPosition = weights.worldPosition;
+            const float      distance      = glm::length(worldPosition - state.cameraPosition);
+            if (distance >= state.gbufferDepth[pixelIndex])
             {
-                setupSurfaceTriangles(state, static_cast<std::uint32_t>(surface), width, height,
-                    state.rasterTriangles[surface]);
+                return;
             }
-        });
-    state.rasterConcat.clear();
-    const std::size_t cachedSurfaces = std::min(state.surfaces.size(), state.rasterTriangles.size());
-    for (std::size_t surface = 0; surface < cachedSurfaces; ++surface)
-    {
-        state.rasterConcat.insert(state.rasterConcat.end(), state.rasterTriangles[surface].begin(),
-            state.rasterTriangles[surface].end());
-    }
-    const std::uint32_t bandCount = (height + bandRows - 1) / bandRows;
-    if (state.rasterBins.size() != bandCount)
-    {
-        state.rasterBins.assign(bandCount, std::vector<std::uint32_t>());
-    }
-    else
-    {
-        for (std::vector<std::uint32_t> &bin : state.rasterBins)
-        {
-            bin.clear();
-        }
-    }
-    for (std::uint32_t index = 0; index < state.rasterConcat.size(); ++index)
-    {
-        const RfScreenTriangle &screen = state.rasterConcat[index];
-        const float yMin = std::min({screen.vertex[0].pixel.y, screen.vertex[1].pixel.y, screen.vertex[2].pixel.y});
-        const float yMax = std::max({screen.vertex[0].pixel.y, screen.vertex[1].pixel.y, screen.vertex[2].pixel.y});
-        if (yMax < 0.0f || yMin > static_cast<float>(height))
-        {
-            continue;
-        }
-        const std::int32_t firstBand = std::max(static_cast<std::int32_t>(std::floor(yMin)) / static_cast<std::int32_t>(bandRows), 0);
-        const std::int32_t lastBand  = std::min(static_cast<std::int32_t>(std::ceil(yMax)) / static_cast<std::int32_t>(bandRows),
-            static_cast<std::int32_t>(bandCount) - 1);
-        for (std::int32_t band = firstBand; band <= lastBand; ++band)
-        {
-            state.rasterBins[band].push_back(index);
-        }
-    }
-    parallelRange(scheduler, bandCount, 1,
-        [&](std::size_t begin, std::size_t end)
-        {
-            for (std::size_t band = begin; band < end; ++band)
-            {
-                const std::uint32_t rowBegin = static_cast<std::uint32_t>(band) * bandRows;
-                rasterizeBand(state, state.rasterConcat, state.rasterBins[band], rowBegin, std::min(rowBegin + bandRows, height));
-            }
+            const RfSurface &surface = state.registry.surfaces[screen.surface];
+            const glm::vec3 &bary    = weights.bary;
+            glm::vec3 localNormal = geometry.normals[i0] * bary.x + geometry.normals[i1] * bary.y
+                                  + geometry.normals[i2] * bary.z;
+            const float normalLength = glm::length(localNormal);
+            localNormal = normalLength > 1.0e-8f ? localNormal / normalLength : glm::vec3(0.0f, 1.0f, 0.0f);
+            state.gbufferDepth[pixelIndex]    = distance;
+            state.gbufferPosition[pixelIndex] = worldPosition;
+            state.gbufferNormal[pixelIndex]   = surface.localIsWorld
+                ? localNormal
+                : glm::normalize(surface.normalMatrix * localNormal);
+            state.gbufferAlbedo[pixelIndex] = surface.albedo
+                * (geometry.colors[i0] * bary.x + geometry.colors[i1] * bary.y + geometry.colors[i2] * bary.z);
+            state.gbufferRoughness[pixelIndex] = surface.roughness;
+            state.gbufferMetallic[pixelIndex]  = surface.metallic;
+            state.gbufferOpacity[pixelIndex]   = surface.opacity;
+            state.gbufferIor[pixelIndex]       = surface.indexOfRefraction;
+            state.gbufferEmissive[pixelIndex]  = surface.emissive;
+            state.gbufferUnlit[pixelIndex]     = static_cast<std::uint8_t>(surface.unlit ? 1u : 0u);
+            state.gbufferSurface[pixelIndex]   = screen.surface;
         });
 }
 
@@ -436,7 +244,7 @@ glm::vec3 rfRadianceAtHit(const RfPipelineState &state, const RfHit &hit, const 
     {
         return glm::vec3(0.0f);
     }
-    const RfSurface &surface = state.surfaces[hit.surfaceIndex];
+    const RfSurface &surface = state.registry.surfaces[hit.surfaceIndex];
     if (surface.unlit)
     {
         return surface.albedo;
@@ -487,6 +295,16 @@ ScreenTraceResult screenTrace(const RfPipelineState &state, const glm::vec4 &cli
 
     const std::uint32_t maxSteps  = std::max(state.settings.screenTraceMaxSteps, 1u);
     const float         thickness = std::max(state.settings.screenTraceThickness, 0.01f);
+    // The whole march linearizes against clip w: an origin at or behind the
+    // near plane, or a ray that crosses behind the eye within the screen
+    // distance, has no screen content to march (the in-loop w <= nearW break
+    // covers the same case mid-march). Returning here keeps the projected-
+    // extent estimate below from dividing by a non-positive w, whose inf/nan
+    // quotient would poison the step count.
+    if (clipOrigin.w <= nearW || clipOrigin.w + clipDir.w * maxDistance <= nearW)
+    {
+        return result;
+    }
     // The world step is derived from the on-screen ray extent so near-surface
     // reflections get dense sampling and long grazes stay cheap.
     const glm::vec2 ndcStart(clipOrigin.x / clipOrigin.w, clipOrigin.y / clipOrigin.w);
@@ -535,7 +353,7 @@ ScreenTraceResult screenTrace(const RfPipelineState &state, const glm::vec4 &cli
         const std::uint32_t y = std::min(static_cast<std::uint32_t>(v * height), state.fieldHeight - 1u);
         const std::size_t index = static_cast<std::size_t>(y) * state.fieldWidth + x;
         const float storedDepth = state.gbufferDepth[index];
-        if (rfIsBackground(storedDepth))
+        if (isViewRasterBackground(storedDepth))
         {
             continue;
         }
@@ -695,7 +513,7 @@ RfChainResolve resolveRayChain(const RfPipelineState &state, const glm::vec4 &cl
             return result;
         }
     }
-    const RfRay ray{origin, direction, state.settings.maxTraceDistance};
+    const SceneRay ray{origin, direction, state.settings.maxTraceDistance};
     const RfHit hit = rfTraceScene(state, ray);
     if (!hit.hit)
     {
@@ -703,7 +521,7 @@ RfChainResolve resolveRayChain(const RfPipelineState &state, const glm::vec4 &cl
         result.resolve  = RfResolve::Sky;
         return result;
     }
-    const RfSurface &surface = state.surfaces[hit.surfaceIndex];
+    const RfSurface &surface = state.registry.surfaces[hit.surfaceIndex];
     if (surface.opacity >= 1.0f)
     {
         result.radiance = rfRadianceAtHit(state, hit, direction) * weight;
@@ -829,7 +647,7 @@ void rfTraceReflections(RfPipelineState &state, TaskScheduler *scheduler)
     // WHICH texels trace: every texel gets its turn within `stride` frames
     // while the temporal accumulation (the denoise pass's reuse path) holds
     // the skipped ones at their reprojected history.
-    const std::uint32_t traceStride = std::clamp(state.traceStride, 1u, 8u);
+    const std::uint32_t traceStride = std::clamp(state.traceStride, 1u, std::max(state.settings.maxUpdateStride, 1u));
     const std::size_t tracePhase = state.tracePhase;
     if (state.screenColor.size() != pixelCount)
     {
@@ -850,7 +668,7 @@ void rfTraceReflections(RfPipelineState &state, TaskScheduler *scheduler)
     // per frame (bounded by scene.max_surfaces) and skips two screen marches
     // per rough-band texel in scenes lit entirely by the sun/sky.
     bool sceneHasEmissive = false;
-    for (const RfSurface &surface : state.surfaces)
+    for (const RfSurface &surface : state.registry.surfaces)
     {
         if (!surface.excluded && luminance(surface.emissive) > 0.0f)
         {
@@ -887,7 +705,7 @@ void rfTraceReflections(RfPipelineState &state, TaskScheduler *scheduler)
                 for (std::uint32_t x = 0; x < state.fieldWidth; ++x)
                 {
                     const std::size_t index = y * width + x;
-                    if (rfIsBackground(state.gbufferDepth[index]) || state.gbufferUnlit[index] != 0u)
+                    if (isViewRasterBackground(state.gbufferDepth[index]) || state.gbufferUnlit[index] != 0u)
                     {
                         continue;
                     }
@@ -908,8 +726,8 @@ void rfTraceReflections(RfPipelineState &state, TaskScheduler *scheduler)
                     // trace every frame and the stride paces the static field
                     // alone.
                     const bool texelDynamic = state.gbufferSurface[index] != noSurface
-                        && static_cast<std::size_t>(state.gbufferSurface[index]) < state.surfaces.size()
-                        && state.surfaces[state.gbufferSurface[index]].dynamic;
+                        && static_cast<std::size_t>(state.gbufferSurface[index]) < state.registry.surfaces.size()
+                        && state.registry.surfaces[state.gbufferSurface[index]].dynamic;
                     if (traceStride > 1 && ((index + tracePhase) % traceStride) != 0 && !texelDynamic)
                     {
                         state.fieldReused[index] = 1u;
@@ -968,7 +786,7 @@ void rfTraceReflections(RfPipelineState &state, TaskScheduler *scheduler)
                     // The near-mirror band supersamples: mirror and
                     // transmission content aliases at field resolution, so
                     // each texel integrates several sub-texel-jittered taps
-                    // (see RfSettings::mirrorBandTaps) and the temporal
+                    // (see ReflectionSettings::mirrorBandTaps) and the temporal
                     // accumulation converges the rejittered draws.
                     const std::uint32_t tapCount = mirrorBand
                         ? std::max(std::max(state.settings.mirrorBandTaps, 1u), raysPerPixel)
@@ -986,7 +804,7 @@ void rfTraceReflections(RfPipelineState &state, TaskScheduler *scheduler)
                     {
                         const auto sameSurfaceDelta = [&](std::size_t neighborIndex) -> glm::vec3
                         {
-                            if (rfIsBackground(state.gbufferDepth[neighborIndex])
+                            if (isViewRasterBackground(state.gbufferDepth[neighborIndex])
                                 || state.gbufferUnlit[neighborIndex] != 0u)
                             {
                                 return glm::vec3(0.0f);

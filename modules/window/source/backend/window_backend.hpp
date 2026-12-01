@@ -23,12 +23,20 @@ namespace engine
 namespace window
 {
 
+// Built-in defaults for the internal structures below. [window]
+// configuration overrides them per value; these constants are the fallback
+// every configuration reader and struct shares, so a default exists in
+// exactly one place.
 inline constexpr std::size_t defaultClipboardLimitBytes = 1024u * 1024u;
 inline constexpr std::size_t defaultDropPathLimitBytes = 32768u;
 inline constexpr std::size_t defaultDropBatchLimitBytes = 8u * 1024u * 1024u;
 inline constexpr std::uint32_t defaultDropFileLimit = 256u;
 inline constexpr std::uint32_t defaultDropBatchLimit = 64u;
 inline constexpr std::size_t defaultSurfaceBudgetBytes = 512ull * 1024ull * 1024ull;
+inline constexpr std::uint32_t defaultTouchContactsPerWindow = maximumTouchContactsPerWindow;
+inline constexpr std::uint32_t defaultEventQueueCapacity = 4096u;
+inline constexpr bool defaultGamepadPolling = true;
+inline constexpr float defaultGamepadAxisEpsilon = 0.0005f;
 
 // Resource limits the module applies to its helpers and backends. The
 // defaults are built in (see [window] configuration), and every window record
@@ -54,6 +62,10 @@ struct WindowLimits
 
     // Largest CPU surface one headless window may allocate, in bytes.
     std::size_t surfaceBudgetBytes = defaultSurfaceBudgetBytes;
+
+    // Most simultaneous touch contacts one window tracks through the
+    // submitTouchEvent ingress.
+    std::uint32_t touchContacts = defaultTouchContactsPerWindow;
 };
 
 // Runtime knobs for backend gamepad polling. enabled skips the per-frame
@@ -62,8 +74,8 @@ struct WindowLimits
 // treated as noise).
 struct GamepadPollingOptions
 {
-    bool  enabled    = true;
-    float axisEpsilon = 0.0005f;
+    bool  enabled    = defaultGamepadPolling;
+    float axisEpsilon = defaultGamepadAxisEpsilon;
 };
 
 // Length of the NUL-terminated string at text, capped at limit: the scan
@@ -218,7 +230,7 @@ struct WindowRecord
     std::uint64_t nextDroppedFileBatchId = 1;
 
     std::deque<WindowEvent> events;
-    std::size_t             eventQueueCapacity = 4096;
+    std::size_t             eventQueueCapacity = defaultEventQueueCapacity;
 
     void *platformWindow = nullptr;
 
@@ -357,7 +369,7 @@ inline bool submitTouchContact(WindowRecord &record, const TouchEventDescription
     if (description.phase == TouchPhase::Began)
     {
         if (contact != record.activeTouches.end()
-            || record.activeTouches.size() >= maximumTouchContactsPerWindow)
+            || record.activeTouches.size() >= record.limits.touchContacts)
             return false;
         try
         {
@@ -491,6 +503,22 @@ inline bool releaseDroppedFileBatch(WindowRecord &record, std::uint64_t batchId)
     const std::size_t originalSize = record.droppedFileBatches.size();
     eraseDroppedFileBatch(record, batchId);
     return record.droppedFileBatches.size() != originalSize;
+}
+
+// Clamps a requested client-area size into the window's minimum/maximum
+// limits (0 on either side of a limit means "no limit"). Shared by window
+// creation (where the record carries the effective description's limits) and
+// by setSize (where the record carries the limits it was created with).
+inline void clampSizeToLimits(const WindowRecord &record, std::uint32_t &width, std::uint32_t &height) noexcept
+{
+    if (record.minimumWidth != 0)
+        width = std::max(width, record.minimumWidth);
+    if (record.maximumWidth != 0)
+        width = std::min(width, record.maximumWidth);
+    if (record.minimumHeight != 0)
+        height = std::max(height, record.minimumHeight);
+    if (record.maximumHeight != 0)
+        height = std::min(height, record.maximumHeight);
 }
 
 // Interface every window backend implements (GLFW, headless). Calls come

@@ -203,7 +203,7 @@ See `configuration.md` for the `[skeletal_animation]` keys. In addition to objec
 
 ## Integration
 
-The module publishes no events, subscribes to no events, and declares no permissions. Consumers acquire the capability and drive it directly:
+The module publishes no events and declares no permissions. It subscribes to the kernel's `ConfigurationReloadedEvent` in `construct()` and re-reads the `[skeletal_animation]` section when a reload changes any of its keys, so limits and defaults follow live configuration edits without a restart. Consumers acquire the capability and drive it directly:
 
 ```cpp
 #include <engine/skeletal_animation/capabilities.hpp>

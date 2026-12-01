@@ -14,20 +14,6 @@
 namespace engine::skeletal_animation
 {
 
-namespace
-{
-
-// Builds the global bind pose matrices of `skeleton` in column-major 4x4 form
-// into `globalMatrices`: the global transform walk evaluated over the bind
-// pose itself. `globalMatrices` must hold `jointCount * 16` floats.
-void buildGlobalBindMatrices(const SkeletonRecord &skeleton, float *globalMatrices) noexcept
-{
-    const std::uint32_t jointCount = static_cast<std::uint32_t>(skeleton.bindPose.size());
-    buildGlobalTransformsInternal(skeleton, skeleton.bindPose.data(), globalMatrices, jointCount, nullptr);
-}
-
-} // namespace
-
 bool blendPosesInternal(const JointDescription *const *poses, const float *weights,
     const float *const *jointMasks, std::uint32_t poseCount, std::uint32_t jointCount,
     JointDescription *output, std::uint32_t capacity, AnimationError *error,
@@ -299,9 +285,10 @@ bool buildInverseBindPoseInternal(const SkeletonRecord &skeleton, float *outputM
     }
 
     // No cached inverse bind pose: build the global bind pose on a scratch
-    // buffer and invert each joint in place. The scratch avoids re-walking
-    // the parent chain for every inversion. The allocation is guarded so
-    // this noexcept operation reports CapacityExceeded instead of letting
+    // buffer (the global transform walk evaluated over the bind pose itself)
+    // and invert each joint in place. The scratch avoids re-walking the
+    // parent chain for every inversion. The allocation is guarded so this
+    // noexcept operation reports CapacityExceeded instead of letting
     // bad_alloc terminate the process (the module's standing pattern).
     std::vector<float> globalMatrices;
     try
@@ -314,7 +301,7 @@ bool buildInverseBindPoseInternal(const SkeletonRecord &skeleton, float *outputM
             *error = AnimationError::CapacityExceeded;
         return false;
     }
-    buildGlobalBindMatrices(skeleton, globalMatrices.data());
+    buildGlobalTransformsInternal(skeleton, skeleton.bindPose.data(), globalMatrices.data(), jointCount, nullptr);
     for (std::uint32_t joint = 0; joint < jointCount; ++joint)
     {
         const float *global = globalMatrices.data() + static_cast<std::size_t>(joint) * 16;

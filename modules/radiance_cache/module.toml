@@ -1,6 +1,7 @@
 config_keys           = [
     "radiance_cache.capture.texels_per_frame",
     "radiance_cache.cards.depth_layers",
+    "radiance_cache.cards.max_depth_layers",
     "radiance_cache.cards.max_texels_per_card_axis",
     "radiance_cache.cards.max_texels_per_surface",
     "radiance_cache.cards.per_surface_max",
@@ -38,6 +39,7 @@ config_keys           = [
     "radiance_cache.gather.plane_depth_tolerance",
     "radiance_cache.gather.probe_temporal_blend",
     "radiance_cache.gather.rays_per_probe",
+    "radiance_cache.gather.screen_probe_resolution",
     "radiance_cache.gather.screen_ray_distance_m",
     "radiance_cache.gather.screen_scale",
     "radiance_cache.gather.spatial_filter",
@@ -45,6 +47,7 @@ config_keys           = [
     "radiance_cache.gather.temporal_depth_tolerance",
     "radiance_cache.lighting.direct_texels_per_frame",
     "radiance_cache.lighting.indirect_rays_per_texel",
+    "radiance_cache.lighting.indirect_settle_passes",
     "radiance_cache.lighting.indirect_temporal_blend",
     "radiance_cache.lighting.indirect_texels_per_frame",
     "radiance_cache.lighting.point_light_shadows",

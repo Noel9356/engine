@@ -68,13 +68,10 @@ namespace radiance_cache
 namespace
 {
 
-// One staged deposit: the flat texel (across every card) the photon landed
-// on and the irradiance the photon contributed to this frame's estimate.
-struct CausticDeposit
-{
-    std::uint64_t texel = 0;
-    glm::vec3     irradiance{0.0f};
-};
+// The staged deposit (RcCausticDeposit) and the emission source
+// (RcEmissionSource) types live in radiance_cache_internal.hpp: both are the
+// persistent scratch members of the pipeline state (the per-worker deposit
+// chunks and the per-frame emission plan), reused across frames.
 
 // Landing of one traced photon chain: the opaque receiver's surface and
 // local shading pair plus the RGB flux share the chain carried to it.
@@ -131,7 +128,7 @@ void emissionAxesOf(const glm::vec3 &direction, glm::vec3 &axisU, glm::vec3 &axi
 // no transparent interface returns a miss - that light is plain direct
 // lighting the direct pass already evaluates, and the caustic term must not
 // double-count it. Backface opaque hits are the anti-leak rule: no deposit.
-PhotonLanding tracePhotonChain(const GiPipelineState &state, const glm::vec3 &origin, const glm::vec3 &direction,
+PhotonLanding tracePhotonChain(const RcPipelineState &state, const glm::vec3 &origin, const glm::vec3 &direction,
     const glm::vec3 &flux, std::uint32_t maxSegments)
 {
     PhotonLanding landing;
@@ -141,12 +138,12 @@ PhotonLanding tracePhotonChain(const GiPipelineState &state, const glm::vec3 &or
     bool          crossedInterface = false;
     for (std::uint32_t segment = 0; segment <= maxSegments; ++segment)
     {
-        const GiShadingHit hit = traceSceneShading(state, GiRay{rayOrigin, rayDirection, state.settings.maxTraceDistance});
+        const RcShadingHit hit = traceSceneShading(state, SceneRay{rayOrigin, rayDirection, state.settings.maxTraceDistance});
         if (!hit.hit)
         {
             return landing; // escaped to the sky: no deposit
         }
-        const GiSurface &surface = state.surfaces[hit.surfaceIndex];
+        const RcSurface &surface = state.registry.surfaces[hit.surfaceIndex];
         if (surface.opacity >= 1.0f)
         {
             if (!crossedInterface || hit.backface)
@@ -222,27 +219,25 @@ PhotonLanding tracePhotonChain(const GiPipelineState &state, const glm::vec3 &or
 // disc, so each photon's flux is conserved whatever the radius). The first
 // card that accepts the hit takes the deposit; a footprint clipped at a card
 // edge simply loses its outside share.
-void depositPhoton(const GiPipelineState &state, const PhotonLanding &landing, float footprintRadius,
-    const glm::vec3 &flux, std::vector<CausticDeposit> &out)
+void depositPhoton(const RcPipelineState &state, const PhotonLanding &landing, float footprintRadius,
+    const glm::vec3 &flux, std::vector<RcCausticDeposit> &out)
 {
-    const GiSurface &surface = state.surfaces[landing.surfaceIndex];
+    const RcSurface &surface = state.registry.surfaces[landing.surfaceIndex];
     // Localization runs in the receiver's local space (cards are local): the
     // trace already returns the hit in the surface's own local space, so the
     // landing IS local - re-applying the inverse transform would double-shift
     // every translated surface's deposits off their cards (a pool posed at
     // the far end of a scene would deposit into the empty space its shift
     // points at, or outside the card entirely, and the net would never
-    // appear where the water focuses).
+    // appear where the water focuses). The walk runs over the landing
+    // surface's OWN cards through its firstFlatCard block: a registry holding
+    // thousands of surfaces would otherwise pay a whole-registry card scan
+    // per landed photon.
     const glm::vec3 local       = landing.localPosition;
     const glm::vec3 localNormal = landing.localNormal;
-    for (std::uint32_t flatCard = 0; flatCard < state.cardRefs.size(); ++flatCard)
+    for (std::uint32_t cardIndex = 0; cardIndex < surface.cards.size(); ++cardIndex)
     {
-        const GiCardRef &reference = state.cardRefs[flatCard];
-        if (reference.surface != landing.surfaceIndex)
-        {
-            continue;
-        }
-        const GiCard &card = surface.cards[reference.card];
+        const RcCard &card = surface.cards[cardIndex];
         const std::uint32_t axis = card.axisIndex;
         const float        wSign = card.axisW[axis];
         if (localNormal[axis] * wSign <= 0.15f)
@@ -284,7 +279,7 @@ void depositPhoton(const GiPipelineState &state, const PhotonLanding &landing, f
         const std::int32_t spanV = std::min<std::int32_t>(static_cast<std::int32_t>(std::ceil(radiusV)),
             static_cast<std::int32_t>(card.texelHeight));
         const std::size_t plane = card.planeTexels();
-        const std::uint64_t texelBase = state.cardTexelBase(flatCard);
+        const std::uint64_t texelBase = state.cardTexelBase(surface.firstFlatCard + cardIndex);
         for (std::int32_t dy = -spanV; dy <= spanV; ++dy)
         {
             const std::int32_t y = centerY + dy;
@@ -328,7 +323,7 @@ void depositPhoton(const GiPipelineState &state, const PhotonLanding &landing, f
                     {
                         continue;
                     }
-                    out.push_back(CausticDeposit{texelBase + texel, flux * kernel});
+                    out.push_back(RcCausticDeposit{texelBase + texel, flux * kernel});
                     break;
                 }
             }
@@ -337,42 +332,14 @@ void depositPhoton(const GiPipelineState &state, const PhotonLanding &landing, f
     }
 }
 
-// One emission source of the frame: a parallel beam (the sun or a registry
-// directional light) or a cone (a registry point or spot light aimed at a
-// transmitter), each with its per-photon flux and the emission-plane axes the
-// differential offsets use.
-struct EmissionSource
-{
-    enum class Kind : std::uint8_t
-    {
-        Beam,
-        Cone
-    };
-    Kind          kind = Kind::Beam;
-    glm::vec3     origin{0.0f};       // Beam: emission-plane center; Cone: light position
-    glm::vec3     direction{0.0f, 0.0f, 1.0f}; // Beam: beam direction; Cone: transmitter center
-    glm::vec3     axisU{1.0f, 0.0f, 0.0f};     // Beam only: emission-plane axes
-    glm::vec3     axisV{0.0f, 1.0f, 0.0f};
-    // Beam only: the emission rectangle's half extents along axisU/axisV.
-    // The rectangle fits the transmitter's projected bounds per axis (a
-    // square pad wastes up to half the beam's photons on empty space beside
-    // an elongated sheet - a pool's projection is roughly twice as long as
-    // wide), while the per-photon cell areas stay uniform (the flux
-    // normalization divides by the rectangle's own area).
-    float         halfExtentU = 0.0f;
-    float         halfExtentV = 0.0f;
-    float         cosMax = 1.0f;              // Cone only: cone half-angle cosine
-    glm::vec3     fluxPerPhoton{0.0f};
-};
-
 // Builds the beam frame of one transmitter for one parallel light: the plane
 // through the transmitter's center perpendicular to the light direction,
 // sized to the projected extents of its world bounds (padded to a square so
 // the per-photon cell areas stay uniform).
-EmissionSource beamSourceFor(const GiSurface &transmitter, const glm::vec3 &lightDirection)
+RcEmissionSource beamSourceFor(const RcSurface &transmitter, const glm::vec3 &lightDirection)
 {
-    EmissionSource source;
-    source.kind      = EmissionSource::Kind::Beam;
+    RcEmissionSource source;
+    source.kind      = RcEmissionSource::Kind::Beam;
     source.direction = lightDirection;
     emissionAxesOf(lightDirection, source.axisU, source.axisV);
     const glm::vec3 center = 0.5f * (transmitter.worldMin + transmitter.worldMax);
@@ -400,19 +367,19 @@ EmissionSource beamSourceFor(const GiSurface &transmitter, const glm::vec3 &ligh
 // Flux share one photon of a beam carries: the beam's irradiance times the
 // emission square's area over the photon count (each photon is one cell of
 // the beam's cross-section).
-glm::vec3 beamFluxPerPhoton(const EmissionSource &source, std::uint32_t photons)
+glm::vec3 beamFluxPerPhoton(const RcEmissionSource &source, std::uint32_t photons)
 {
     const float area = 4.0f * source.halfExtentU * source.halfExtentV;
-    return source.kind == EmissionSource::Kind::Beam && photons > 0
+    return source.kind == RcEmissionSource::Kind::Beam && photons > 0
         ? source.fluxPerPhoton * (area / static_cast<float>(photons))
         : glm::vec3(0.0f);
 }
 
 // Flux share one photon of a cone carries: the light's radiant intensity into
 // the cone's solid angle over the photon count.
-glm::vec3 coneFluxPerPhoton(const EmissionSource &source, std::uint32_t photons)
+glm::vec3 coneFluxPerPhoton(const RcEmissionSource &source, std::uint32_t photons)
 {
-    if (source.kind != EmissionSource::Kind::Cone || photons <= 0)
+    if (source.kind != RcEmissionSource::Kind::Cone || photons <= 0)
     {
         return glm::vec3(0.0f);
     }
@@ -445,7 +412,7 @@ constexpr float kPlanarNormalAlignment = 0.999f;
 // vary across the waves, so it focuses exactly the way a pool floor's
 // caustic net expects. All tests read local geometry (vertex normals, local
 // bounds), so they are transform-invariant.
-bool nonFocusingGeometry(const GiSurfaceGeometry &geometry)
+bool nonFocusingGeometry(const SceneSurfaceGeometry &geometry)
 {
     glm::vec3 dominantDirection(0.0f);
     bool hasDominant = false;
@@ -516,12 +483,12 @@ bool nonFocusingGeometry(const GiSurfaceGeometry &geometry)
 
 } // namespace
 
-void rebuildCausticsTransmitters(GiPipelineState &state)
+void rebuildCausticsTransmitters(RcPipelineState &state)
 {
     state.scratchCausticTransmitters.clear();
-    for (std::uint32_t index = 0; index < state.surfaces.size(); ++index)
+    for (std::uint32_t index = 0; index < state.registry.surfaces.size(); ++index)
     {
-        GiSurface &surface = state.surfaces[index];
+        RcSurface &surface = state.registry.surfaces[index];
         // Transmitter = a transmissive surface that focuses the light it
         // passes (see nonFocusingGeometry): photons aim at it and the photon
         // pass owns its transmitted share. Planes and thin slabs stay on the
@@ -537,7 +504,7 @@ void rebuildCausticsTransmitters(GiPipelineState &state)
     state.causticTransmittersDirty = false;
 }
 
-void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
+void runCausticsPass(RcPipelineState &state, TaskScheduler *scheduler)
 {
     if (!state.settings.causticsEnabled)
     {
@@ -545,7 +512,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
     }
     // Transmitters: the transmissive surfaces the sources aim at (and the
     // surfaces whose transmitted light this pass owns - see
-    // GiSurface::causticTransmitter). The list rebuild happens at frame-plan
+    // RcSurface::causticTransmitter). The list rebuild happens at frame-plan
     // time; here it only reads it.
     const std::vector<std::uint32_t> &transmitters = state.scratchCausticTransmitters;
     if (transmitters.empty() && state.causticsDecayFrames == 0)
@@ -554,7 +521,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
     }
 
     // ---- plan the frame's emission (single threaded) -------------------------
-    const GiSettings &settings = state.settings;
+    const RcSettings &settings = state.settings;
     const std::uint32_t photonBudget = std::max(settings.causticsPhotonsPerFrame, 1u);
     const glm::vec3 sunRadiance = state.environment.sunRadiance();
     // A beam needs a transmitter to aim at: with the registry holding none
@@ -567,16 +534,20 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
     // Emission sources: the environment sun, every registry directional
     // light, and the registry's point and spot lights (one cone each, aimed
     // at the transmitter nearest the light). Emissive texels are handled as
-    // their own source class below (they need the captured card data).
-    std::vector<EmissionSource> sources;
-    std::vector<std::uint32_t> sourcePhotons;
+    // their own source class below (they need the captured card data). The
+    // plan lives in the persistent scratch members (capacities survive a
+    // steady-state frame).
+    std::vector<RcEmissionSource> &sources = state.scratchCausticSources;
+    std::vector<std::uint32_t> &sourcePhotons = state.scratchCausticSourcePhotons;
+    sources.clear();
+    sourcePhotons.clear();
     {
         std::uint32_t beamCount = 0;
         if (sunSource)
         {
             ++beamCount;
         }
-        for (const GiEnvironmentSnapshot::PreparedDirectLight &light : state.environment.preparedLights)
+        for (const RcEnvironmentSnapshot::PreparedDirectLight &light : state.environment.preparedLights)
         {
             if (light.type == direct_lighting::DirectLightType::Directional && hasTransmitters)
             {
@@ -584,17 +555,18 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
             }
         }
         // Cone sources: point and spot lights with a transmitter in range.
-        std::vector<std::uint32_t> coneLights;
+        std::vector<std::uint32_t> &coneLights = state.scratchCausticConeLights;
+        coneLights.clear();
         for (std::uint32_t lightIndex = 0; lightIndex < state.environment.preparedLights.size(); ++lightIndex)
         {
-            const GiEnvironmentSnapshot::PreparedDirectLight &light = state.environment.preparedLights[lightIndex];
+            const RcEnvironmentSnapshot::PreparedDirectLight &light = state.environment.preparedLights[lightIndex];
             if (light.type == direct_lighting::DirectLightType::Directional)
             {
                 continue;
             }
             for (std::uint32_t transmitter = 0; transmitter < transmitters.size(); ++transmitter)
             {
-                const GiSurface &target = state.surfaces[transmitters[transmitter]];
+                const RcSurface &target = state.registry.surfaces[transmitters[transmitter]];
                 const glm::vec3 center = 0.5f * (target.worldMin + target.worldMax);
                 const float distance = glm::length(center - light.position);
                 if (distance <= light.range + 0.5f * glm::length(target.worldMax - target.worldMin))
@@ -646,7 +618,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
             const std::uint32_t count = static_cast<std::uint32_t>(transmitters.size());
             for (std::uint32_t index = 0; index < count; ++index)
             {
-                const GiSurface &target = state.surfaces[transmitters[index]];
+                const RcSurface &target = state.registry.surfaces[transmitters[index]];
                 // Projected area of the bounds box along the beam (the same
                 // rectangle beamSourceFor sizes its emission to).
                 const glm::vec3 extent(target.worldMax.x - target.worldMin.x,
@@ -681,13 +653,13 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
             // beam plane sits on the light side only when it is negated (the
             // un-negated beam started underground on the shadow side and its
             // photons flew upward into the sky - backfaces only, no deposits).
-            EmissionSource source = beamSourceFor(state.surfaces[transmitter],
+            RcEmissionSource source = beamSourceFor(state.registry.surfaces[transmitter],
                 -state.environment.sunDirection);
             source.fluxPerPhoton = sunRadiance;
             sources.push_back(source);
             sourcePhotons.push_back(perBeam);
         }
-        for (const GiEnvironmentSnapshot::PreparedDirectLight &light : state.environment.preparedLights)
+        for (const RcEnvironmentSnapshot::PreparedDirectLight &light : state.environment.preparedLights)
         {
             if (light.type != direct_lighting::DirectLightType::Directional || perBeam == 0)
             {
@@ -701,7 +673,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
             // both pass a negated vector - the un-negated beam started
             // underground on the shadow side and its photons flew upward
             // into the sky (backfaces only, no deposits).
-            EmissionSource source = beamSourceFor(state.surfaces[transmitter],
+            RcEmissionSource source = beamSourceFor(state.registry.surfaces[transmitter],
                 -light.direction);
             source.fluxPerPhoton = light.color * light.intensity;
             sources.push_back(source);
@@ -710,7 +682,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
         const std::uint32_t perCone = coneLights.empty() ? 0u : conePhotons / static_cast<std::uint32_t>(coneLights.size());
         for (std::uint32_t index = 0; index < coneLights.size(); ++index)
         {
-            const GiEnvironmentSnapshot::PreparedDirectLight &light = state.environment.preparedLights[coneLights[index]];
+            const RcEnvironmentSnapshot::PreparedDirectLight &light = state.environment.preparedLights[coneLights[index]];
             // Aim at the transmitter nearest the light among the ones its
             // range covers (the same range test that admitted the light): a
             // cone aimed past the range would spend its photons on a
@@ -720,7 +692,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
             float bestDistance = std::numeric_limits<float>::max();
             for (std::uint32_t transmitter = 0; transmitter < transmitters.size(); ++transmitter)
             {
-                const GiSurface &target = state.surfaces[transmitters[transmitter]];
+                const RcSurface &target = state.registry.surfaces[transmitters[transmitter]];
                 const glm::vec3 center = 0.5f * (target.worldMax + target.worldMin);
                 const float distance = glm::length(center - light.position);
                 if (distance <= light.range + 0.5f * glm::length(target.worldMax - target.worldMin)
@@ -730,12 +702,12 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
                     bestTransmitter = transmitter;
                 }
             }
-            const GiSurface &target = state.surfaces[transmitters[bestTransmitter]];
+            const RcSurface &target = state.registry.surfaces[transmitters[bestTransmitter]];
             const glm::vec3 center = 0.5f * (target.worldMax + target.worldMin);
             const float radius = std::max(0.5f * glm::length(target.worldMax - target.worldMin), 1.0e-3f);
             const float centerDistance = std::max(glm::length(center - light.position), radius);
-            EmissionSource source;
-            source.kind = EmissionSource::Kind::Cone;
+            RcEmissionSource source;
+            source.kind = RcEmissionSource::Kind::Cone;
             source.origin = light.position;
             source.direction = center; // the cone axis target
             // The cone that circumscribes the transmitter: half-angle
@@ -769,11 +741,13 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
 
     // ---- run the photon batches over the scheduler ---------------------------
     // Worker-local staging: photons of one chunk append into the worker's
-    // list, and the list is published into the pass's chunk vectors under a
-    // tiny mutex (one lock per chunk; the sequential commit below runs after
-    // every worker finished).
+    // thread-local list, and the list is published into one chunk slot of
+    // the pass's persistent scratch under a tiny mutex (one lock per chunk;
+    // the sequential commit below runs after every worker finished, and the
+    // chunk vectors keep their capacities across frames).
     std::mutex publishMutex;
-    std::vector<std::vector<CausticDeposit>> chunkDeposits;
+    std::vector<std::vector<RcCausticDeposit>> &chunkDeposits = state.scratchCausticChunks;
+    state.scratchCausticChunksUsed = 0;
     std::atomic<std::uint32_t> depositsThisFrame{0};
 
     const std::uint32_t maxSegments = settings.maxTransmissionSegments;
@@ -785,7 +759,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
         {
             for (std::size_t sourceIndex = begin; sourceIndex < end; ++sourceIndex)
             {
-                const EmissionSource &source = sources[sourceIndex];
+                const RcEmissionSource &source = sources[sourceIndex];
                 const std::uint32_t photons = sourcePhotons[sourceIndex];
                 glm::vec3 fluxPerPhoton(0.0f);
                 // The emission cell one photon covers: its side drives the
@@ -793,7 +767,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
                 // corners, so their landing parallelogram IS the cell's image
                 // under the transport) and the flux normalization.
                 float cellArea = 0.0f;
-                if (source.kind == EmissionSource::Kind::Beam)
+                if (source.kind == RcEmissionSource::Kind::Beam)
                 {
                     fluxPerPhoton = beamFluxPerPhoton(source, photons);
                     cellArea     = 4.0f * source.halfExtentU * source.halfExtentV / std::max(photons, 1u);
@@ -808,7 +782,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
                     continue;
                 }
                 const float differential = std::max(std::sqrt(cellArea), 1.0e-4f);
-                thread_local std::vector<CausticDeposit> staging;
+                thread_local std::vector<RcCausticDeposit> staging;
                 staging.clear();
                 for (std::uint32_t photon = 0; photon < photons; ++photon)
                 {
@@ -818,7 +792,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
                     glm::vec3 direction(0.0f, 0.0f, 1.0f);
                     glm::vec3 axisU(1.0f, 0.0f, 0.0f);
                     glm::vec3 axisV(0.0f, 1.0f, 0.0f);
-                    if (source.kind == EmissionSource::Kind::Beam)
+                    if (source.kind == RcEmissionSource::Kind::Beam)
                     {
                         const float u = randomFloat(seed);
                         const float v = randomFloat(seed);
@@ -849,7 +823,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
                     }
                     PhotonLanding landingU;
                     PhotonLanding landingV;
-                    if (source.kind == EmissionSource::Kind::Cone)
+                    if (source.kind == RcEmissionSource::Kind::Cone)
                     {
                         landingU = tracePhotonChain(state, origin,
                             rotateAbout(direction, axisU, differential), fluxPerPhoton, maxSegments);
@@ -890,8 +864,14 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
                     depositsThisFrame.fetch_add(static_cast<std::uint32_t>(staging.size()),
                         std::memory_order_relaxed);
                     std::lock_guard<std::mutex> lock(publishMutex);
-                    chunkDeposits.emplace_back();
-                    chunkDeposits.back().assign(staging.begin(), staging.end());
+                    // One reused chunk slot per publishing worker; the inner
+                    // vector keeps its capacity across frames.
+                    const std::size_t slot = state.scratchCausticChunksUsed++;
+                    if (slot == chunkDeposits.size())
+                    {
+                        chunkDeposits.emplace_back();
+                    }
+                    chunkDeposits[slot].assign(staging.begin(), staging.end());
                 }
             }
         });
@@ -911,7 +891,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
             state.scratchCausticEmissiveCards.clear();
             for (std::uint32_t flatCard = 0; flatCard < state.cardRefs.size(); ++flatCard)
             {
-                const GiSurface &surface = state.cardSurface(flatCard);
+                const RcSurface &surface = state.cardSurface(flatCard);
                 if (!surface.excluded && glm::dot(surface.emissive, surface.emissive) > 1.0e-12f)
                 {
                     state.scratchCausticEmissiveCards.push_back(flatCard);
@@ -928,70 +908,65 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
         const std::uint32_t emissivePhotons = photonBudget - std::min(spentPhotons, photonBudget);
         if (emissivePhotons > 0 && !state.scratchCausticEmissiveCards.empty())
         {
-            // Total emissive texel count across the emissive cards.
-            std::uint64_t emissiveTexels = 0;
+            // Cumulative plane-texel prefix over the emissive cards: each
+            // photon resolves its stratum cursor to an emitter card through
+            // a binary search over it instead of walking the card list per
+            // photon.
+            std::vector<std::uint64_t> &emissivePrefix = state.scratchCausticEmissivePrefix;
+            emissivePrefix.clear();
+            emissivePrefix.push_back(0);
             for (const std::uint32_t flatCard : state.scratchCausticEmissiveCards)
             {
-                emissiveTexels += state.card(flatCard).planeTexels();
+                emissivePrefix.push_back(emissivePrefix.back() + state.card(flatCard).planeTexels());
             }
+            const std::uint64_t emissiveTexels = emissivePrefix.back();
             if (emissiveTexels > 0)
             {
                 parallelRange(scheduler, emissivePhotons, 64,
                     [&](std::size_t begin, std::size_t end)
                     {
-                        thread_local std::vector<CausticDeposit> staging;
+                        thread_local std::vector<RcCausticDeposit> staging;
                         staging.clear();
                         for (std::size_t photon = begin; photon < end; ++photon)
                         {
                             // Rotating stratum: photon ordinal + the frame's
                             // stride covers the emitter area over frames.
                             const std::uint64_t ordinal = state.frameIndex * emissivePhotons + photon;
-                            std::uint64_t texelCursor = ordinal % emissiveTexels;
-                            const GiCard *card = nullptr;
-                            const GiSurface *emitter = nullptr;
-                            std::uint32_t texelX = 0;
-                            std::uint32_t texelY = 0;
-                            for (const std::uint32_t candidate : state.scratchCausticEmissiveCards)
-                            {
-                                const GiCard &candidateCard = state.card(candidate);
-                                const std::uint64_t plane = candidateCard.planeTexels();
-                                if (texelCursor < plane)
-                                {
-                                    card = &candidateCard;
-                                    emitter = &state.cardSurface(candidate);
-                                    texelX = static_cast<std::uint32_t>(texelCursor % candidateCard.texelWidth);
-                                    texelY = static_cast<std::uint32_t>(texelCursor / candidateCard.texelWidth);
-                                    break;
-                                }
-                                texelCursor -= plane;
-                            }
-                            if (card == nullptr || emitter == nullptr)
-                            {
-                                continue;
-                            }
+                            const std::uint64_t texelCursor = ordinal % emissiveTexels;
+                            // The emitter card whose texel range holds the
+                            // cursor: the first prefix entry above it.
+                            const std::size_t cardSlot = static_cast<std::size_t>(
+                                std::upper_bound(emissivePrefix.begin(), emissivePrefix.end(), texelCursor)
+                                - emissivePrefix.begin()) - 1u;
+                            const std::uint32_t flatCard = state.scratchCausticEmissiveCards[cardSlot];
+                            const RcCard &card = state.card(flatCard);
+                            const RcSurface &emitter = state.cardSurface(flatCard);
+                            const std::uint64_t cardTexel = texelCursor - emissivePrefix[cardSlot];
+                            const std::uint32_t texelX = static_cast<std::uint32_t>(cardTexel % card.texelWidth);
+                            const std::uint32_t texelY = static_cast<std::uint32_t>(cardTexel / card.texelWidth);
                             std::uint64_t seed = hashSeed(0xD1B54A32D192ED03ull + ordinal * 0x9E3779B1ull);
                             // Only the card's front-most layer emits (a
                             // captured back layer belongs to geometry the
                             // card also sees through).
-                            const std::size_t texel = static_cast<std::size_t>(texelY) * card->texelWidth + texelX;
-                            if (card->depthTexels[texel] >= invalidCardDepth)
+                            const std::size_t texel = static_cast<std::size_t>(texelY) * card.texelWidth + texelX;
+                            if (card.depthTexels[texel] >= invalidCardDepth)
                             {
                                 continue; // not captured (or empty) texel
                             }
                             // The transmitter this photon aims at (rotating).
                             const std::uint32_t transmitterIndex
                                 = static_cast<std::uint32_t>(ordinal % transmitters.size());
-                            const GiSurface &target = state.surfaces[transmitters[transmitterIndex]];
+                            const RcSurface &target = state.registry.surfaces[transmitters[transmitterIndex]];
                             const glm::vec3 targetCenter = 0.5f * (target.worldMax + target.worldMin);
                             const float targetRadius = 0.5f * glm::length(target.worldMax - target.worldMin);
                             // Emitter texel in world space.
-                            const glm::vec3 localPosition = cardTexelLocalPositionXY(*card, texelX, texelY, texel);
-                            const glm::vec3 position = emitter->localIsWorld
+                            const glm::vec3 localPosition = cardTexelLocalPositionXY(card, texelX, texelY, texel);
+                            const glm::vec3 position = emitter.localIsWorld
                                 ? localPosition
-                                : emitter->linear * localPosition + emitter->translation;
-                            const glm::vec3 normal = emitter->localIsWorld
-                                ? card->normal[texel]
-                                : glm::normalize(emitter->normalMatrix * card->normal[texel]);
+                                : emitter.linear * localPosition + emitter.translation;
+                            const glm::vec3 normal = emitter.localIsWorld
+                                ? card.normal[texel]
+                                : glm::normalize(emitter.normalMatrix * card.normal[texel]);
                             const float distance = std::max(glm::length(targetCenter - position), 1.0e-3f);
                             // Circumscribing cone (half-angle atan(r/d), so
                             // cosMax = distance / hypot): the emission the
@@ -1007,11 +982,11 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
                                 continue; // below the emitter's horizon: no emission
                             }
                             // Texel world area (Lambertian emission scaling).
-                            const std::uint32_t cardAxis = card->axisIndex;
-                            const float pitchU = card->width / std::max(static_cast<float>(card->texelWidth), 1.0f);
-                            const float pitchV = card->height / std::max(static_cast<float>(card->texelHeight), 1.0f);
-                            const float scaleU = std::max(emitter->axisScale[(cardAxis + 1u) % 3u], 1.0e-6f);
-                            const float scaleV = std::max(emitter->axisScale[(cardAxis + 2u) % 3u], 1.0e-6f);
+                            const std::uint32_t cardAxis = card.axisIndex;
+                            const float pitchU = card.width / std::max(static_cast<float>(card.texelWidth), 1.0f);
+                            const float pitchV = card.height / std::max(static_cast<float>(card.texelHeight), 1.0f);
+                            const float scaleU = std::max(emitter.axisScale[(cardAxis + 1u) % 3u], 1.0e-6f);
+                            const float scaleV = std::max(emitter.axisScale[(cardAxis + 2u) % 3u], 1.0e-6f);
                             const float texelArea = pitchU * scaleU * pitchV * scaleV;
                             const float solidAngle = 2.0f * kPi * (1.0f - cosMax);
                             // The photon represents emissiveTexels /
@@ -1021,7 +996,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
                             // it covers (texel area x share) drives the
                             // differential offset below.
                             const float share = static_cast<float>(emissiveTexels) / static_cast<float>(emissivePhotons);
-                            const glm::vec3 flux = emitter->emissive * (texelArea * cosine * solidAngle) * share;
+                            const glm::vec3 flux = emitter.emissive * (texelArea * cosine * solidAngle) * share;
                             const float cellArea = texelArea * share;
                             const float differential = std::max(std::sqrt(cellArea), 1.0e-4f);
                             const PhotonLanding center
@@ -1034,12 +1009,12 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
                             // The differential offsets live on the emitter
                             // texel's card axes (the emission plane), in world
                             // space through the emitter's transform.
-                            const glm::vec3 axisU = emitter->localIsWorld
-                                ? card->axisU
-                                : emitter->linear * card->axisU;
-                            const glm::vec3 axisV = emitter->localIsWorld
-                                ? card->axisV
-                                : emitter->linear * card->axisV;
+                            const glm::vec3 axisU = emitter.localIsWorld
+                                ? card.axisU
+                                : emitter.linear * card.axisU;
+                            const glm::vec3 axisV = emitter.localIsWorld
+                                ? card.axisV
+                                : emitter.linear * card.axisV;
                             const PhotonLanding landingU = tracePhotonChain(
                                 state, position + axisU * differential, direction, flux, maxSegments);
                             const PhotonLanding landingV = tracePhotonChain(
@@ -1065,8 +1040,14 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
                             depositsThisFrame.fetch_add(static_cast<std::uint32_t>(staging.size()),
                                 std::memory_order_relaxed);
                             std::lock_guard<std::mutex> lock(publishMutex);
-                            chunkDeposits.emplace_back();
-                            chunkDeposits.back().assign(staging.begin(), staging.end());
+                            // One reused chunk slot per publishing worker, like
+                            // the source batches above.
+                            const std::size_t slot = state.scratchCausticChunksUsed++;
+                            if (slot == chunkDeposits.size())
+                            {
+                                chunkDeposits.emplace_back();
+                            }
+                            chunkDeposits[slot].assign(staging.begin(), staging.end());
                         }
                     });
             }
@@ -1104,11 +1085,13 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
         --state.causticsDecayFrames;
     }
 
-    // Stage the deposits per flat texel (the chunk lists overlap).
+    // Stage the deposits per flat texel (the chunk lists overlap). Only the
+    // chunks the frame's workers filled are read - the scratch's tail slots
+    // may still hold a previous, longer frame's data.
     state.scratchCausticTouched.clear();
-    for (const std::vector<CausticDeposit> &chunk : chunkDeposits)
+    for (std::size_t chunkIndex = 0; chunkIndex < state.scratchCausticChunksUsed; ++chunkIndex)
     {
-        for (const CausticDeposit &deposit : chunk)
+        for (const RcCausticDeposit &deposit : chunkDeposits[chunkIndex])
         {
             if (deposit.texel < state.totalCardTexels)
             {
@@ -1131,14 +1114,14 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
     std::size_t touchedCursor = 0;
     // Receiver flags recomputed by the walk below: a surface whose cards
     // hold any caustic state this frame is a receiver the gather samples.
-    for (GiSurface &surface : state.surfaces)
+    for (RcSurface &surface : state.registry.surfaces)
     {
         surface.causticReceiver = false;
     }
     for (std::uint32_t flatCard = 0; flatCard < state.cardRefs.size(); ++flatCard)
     {
-        const GiCardRef reference = state.cardRefs[flatCard];
-        GiCard &card = state.surfaces[reference.surface].cards[reference.card];
+        const RcCardRef reference = state.cardRefs[flatCard];
+        RcCard &card = state.registry.surfaces[reference.surface].cards[reference.card];
         const std::uint64_t texelBase = state.cardTexelBase(flatCard);
         const std::size_t texelCount = card.totalTexels();
         for (std::size_t texel = 0; texel < texelCount; ++texel)
@@ -1172,7 +1155,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
             card.causticRadiance[texel] = card.albedo[texel] * (inversePi * estimate);
             if (glm::dot(card.causticRadiance[texel], card.causticRadiance[texel]) > 1.0e-12f)
             {
-                state.surfaces[reference.surface].causticReceiver = true;
+                state.registry.surfaces[reference.surface].causticReceiver = true;
             }
         }
     }
@@ -1182,6 +1165,11 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
     {
         state.scratchCausticFrame[flatTexel] = glm::vec3(0.0f);
     }
+    // The commit walk changed caustic state (deposits and/or decay), so the
+    // read snapshot republishes with this frame's evaluate; a frame whose
+    // pass returned before the commit left the state untouched and the
+    // published snapshot stands.
+    state.causticsSnapshotDirty = true;
 }
 
 // The card-texel caustic read shared by the live-state sampler (the debug
@@ -1189,7 +1177,7 @@ void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler)
 // (sampleCausticsIrradiance): transform the query into the surface's local
 // space, walk the cards whose axis faces the query normal, gate by depth
 // layer, and bilinear-weight the caustic irradiance. Works over both card
-// storage types (GiCard and the snapshot's GiCausticCardSnapshot carry the
+// storage types (RcCard and the snapshot's RcCausticCardSnapshot carry the
 // same field names).
 template <typename Card>
 bool sampleCausticsCardsIrradiance(const glm::mat4 &inverseTransform, const glm::mat3 &linear,
@@ -1280,15 +1268,15 @@ bool sampleCausticsCardsIrradiance(const glm::mat4 &inverseTransform, const glm:
 }
 
 bool sampleSurfaceCausticsIrradiance(
-    const GiPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position, const glm::vec3 &normal,
+    const RcPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position, const glm::vec3 &normal,
     glm::vec3 &outIrradiance)
 {
     outIrradiance = glm::vec3(0.0f);
-    if (surfaceIndex >= state.surfaces.size())
+    if (surfaceIndex >= state.registry.surfaces.size())
     {
         return false;
     }
-    const GiSurface &surface = state.surfaces[surfaceIndex];
+    const RcSurface &surface = state.registry.surfaces[surfaceIndex];
     if (surface.cards.empty())
     {
         return false;
@@ -1303,26 +1291,26 @@ bool sampleSurfaceCausticsIrradiance(
         outIrradiance);
 }
 
-void buildCausticsSnapshot(const GiPipelineState &state, GiCausticsSnapshot &snapshot)
+void buildCausticsSnapshot(const RcPipelineState &state, RcCausticsSnapshot &snapshot)
 {
     snapshot.receivers.clear();
     snapshot.texelDepthTolerance = state.settings.texelDepthTolerance;
-    for (const GiSurface &surface : state.surfaces)
+    for (const RcSurface &surface : state.registry.surfaces)
     {
         if (!surface.causticReceiver || surface.opacity < 1.0f || surface.cards.empty())
         {
             continue;
         }
-        GiCausticSurfaceSnapshot receiver;
+        RcCausticSurfaceSnapshot receiver;
         receiver.inverseTransform = surface.inverseTransform;
         receiver.linear           = surface.linear;
         receiver.axisScale        = surface.axisScale;
         receiver.worldMin         = surface.worldMin;
         receiver.worldMax         = surface.worldMax;
         receiver.cards.reserve(surface.cards.size());
-        for (const GiCard &card : surface.cards)
+        for (const RcCard &card : surface.cards)
         {
-            GiCausticCardSnapshot cardSnapshot;
+            RcCausticCardSnapshot cardSnapshot;
             cardSnapshot.origin      = card.origin;
             cardSnapshot.axisW       = card.axisW;
             cardSnapshot.width       = card.width;
@@ -1342,7 +1330,7 @@ void buildCausticsSnapshot(const GiPipelineState &state, GiCausticsSnapshot &sna
 }
 
 bool sampleCausticsSurfaceIrradiance(
-    const GiCausticSurfaceSnapshot &surface, float texelDepthTolerance, const glm::vec3 &position,
+    const RcCausticSurfaceSnapshot &surface, float texelDepthTolerance, const glm::vec3 &position,
     const glm::vec3 &normal, glm::vec3 &outIrradiance)
 {
     return sampleCausticsCardsIrradiance(surface.inverseTransform,

@@ -101,10 +101,10 @@ void FrameInputs::pushProbeGrid(RenderBackend &backend, const radiance_cache::Ra
         if (!probeGridInitialized || probeGridVersion != version)
         {
             // The probe storage the Vulkan backend sizes is bounded by
-            // maxGiProbes; a grid that grew past the bound keeps its leading
+            // maxProbeGridProbes; a grid that grew past the bound keeps its leading
             // probes so the frame stays alive (the lattice walk treats
             // out-of-range probes as invalid and falls back to the ambient).
-            if (probeHeader.probeCount > maxGiProbes)
+            if (probeHeader.probeCount > maxProbeGridProbes)
             {
                 if (!gNotifiedProbeOverflow)
                 {
@@ -112,10 +112,10 @@ void FrameInputs::pushProbeGrid(RenderBackend &backend, const radiance_cache::Ra
                         "renderer module: radiance_cache probe grid holds %u probes; consuming the first %u (the Vulkan "
                         "probe storage bound)\n",
                         probeHeader.probeCount,
-                        maxGiProbes);
+                        maxProbeGridProbes);
                     gNotifiedProbeOverflow = true;
                 }
-                probeHeader.probeCount = maxGiProbes;
+                probeHeader.probeCount = maxProbeGridProbes;
             }
             try
             {
@@ -136,11 +136,11 @@ void FrameInputs::pushProbeGrid(RenderBackend &backend, const radiance_cache::Ra
                 : 0;
             // copyProbes publishes the provider's whole header on every
             // call, which would restore the unclamped probe count and leave
-            // the borrowed array (maxGiProbes entries) described as larger
+            // the borrowed array (maxProbeGridProbes entries) described as larger
             // than it is; the count goes back to what was actually copied so
             // the header and the array stay a consistent pair.
             probeHeader.probeCount = copied;
-            GiProbeGrid grid;
+            ProbeGrid grid;
             grid.header     = probeHeader;
             grid.probes     = probeScratch.data();
             grid.probeCount = copied;
@@ -159,7 +159,7 @@ void FrameInputs::pushProbeGrid(RenderBackend &backend, const radiance_cache::Ra
         // still published. Resetting the initialized marker lets a re-enable
         // re-push the provider's current data even when its version did not
         // change since.
-        backend.setProbeGrid(GiProbeGrid{});
+        backend.setProbeGrid(ProbeGrid{});
         probeGridInitialized  = false;
         probeGridLastEnabled = false;
     }

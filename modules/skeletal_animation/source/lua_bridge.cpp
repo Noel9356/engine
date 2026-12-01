@@ -41,6 +41,27 @@ void resultHandle(ScriptValue *out, std::uint32_t index, std::uint32_t handle)
     if (handle == 0) resultNil(out, index); else resultNumber(out, index, handle);
 }
 
+// Writes one joint's local transform (translation, rotation, scale) as 10
+// result numbers and returns the count written.
+std::uint32_t writePoseResult(const JointDescription &joint, ScriptValue *results)
+{
+    std::uint32_t index = 0;
+    for (float value : joint.translation)
+        resultNumber(results, index++, value);
+    for (float value : joint.rotation)
+        resultNumber(results, index++, value);
+    for (float value : joint.scale)
+        resultNumber(results, index++, value);
+    return index;
+}
+
+// Writes one column-major 4x4 matrix as 16 result numbers.
+void writeMatrixResult(const float *matrix, ScriptValue *results)
+{
+    for (std::uint32_t index = 0; index < 16; ++index)
+        resultNumber(results, index, matrix[index]);
+}
+
 bool allocateBuilderHandle(Bridge &bridge, std::uint32_t &out)
 {
     if (bridge.nextBuilder == 0 || bridge.nextBuilder > std::numeric_limits<std::uint32_t>::max())
@@ -240,8 +261,8 @@ bool outputPoseJoint(Bridge&b,AnimationPlayerHandle player,SkeletonHandle skelet
     thread_local std::vector<JointDescription> pose;pose.resize(jointCount);AnimationError error=AnimationError::None;
     const bool ok=b.animation->evaluatePlayer(b.animation->self,player,skeleton,pose.data(),jointCount,&error);
     if(!ok){resultNil(r,0);*outCount=1;return true;}
-    const JointDescription&v=pose[joint];std::uint32_t k=0;for(float x:v.translation)resultNumber(r,k++,x);for(float x:v.rotation)resultNumber(r,k++,x);for(float x:v.scale)resultNumber(r,k++,x);
-    *outCount=k;return cap>=k;
+    const JointDescription&v=pose[joint];const std::uint32_t written=writePoseResult(v,r);
+    *outCount=written;return cap>=written;
 }
 
 bool evaluateJoint(void*u,const ScriptValue*a,std::uint32_t n,ScriptValue*r,std::uint32_t c,std::uint32_t*o)
@@ -252,7 +273,7 @@ bool sampleJoint(void*u,const ScriptValue*a,std::uint32_t n,ScriptValue*r,std::u
     std::uint32_t clip=0,skeleton=0,joint=0;float time=0;bool looping=true;if(n!=5||c<10||!uint32Value(a,n,0,clip)||!uint32Value(a,n,1,skeleton)||!floatValue(a,n,2,time)||!boolean(a,n,3,looping)||!uint32Value(a,n,4,joint))return false;
     auto&b=*static_cast<Bridge*>(u);std::lock_guard apiLock(b.apiMutex);std::uint32_t jointCount=0;if(!b.animation->skeletonInfo(b.animation->self,skeleton,&jointCount)||joint>=jointCount){resultNil(r,0);*o=1;return true;}
     thread_local std::vector<JointDescription> pose;pose.resize(jointCount);AnimationError error=AnimationError::None;if(!b.animation->sampleClip(b.animation->self,clip,skeleton,time,looping,pose.data(),jointCount,&error)){resultNil(r,0);*o=1;return true;}
-    const auto&v=pose[joint];std::uint32_t k=0;for(float x:v.translation)resultNumber(r,k++,x);for(float x:v.rotation)resultNumber(r,k++,x);for(float x:v.scale)resultNumber(r,k++,x);*o=k;return true;
+    *o=writePoseResult(pose[joint],r);return true;
 }
 
 bool buildGlobalTransforms(void*u,const ScriptValue*a,std::uint32_t n,ScriptValue*r,std::uint32_t c,std::uint32_t*o)
@@ -262,7 +283,7 @@ bool buildGlobalTransforms(void*u,const ScriptValue*a,std::uint32_t n,ScriptValu
     thread_local std::vector<JointDescription> pose;thread_local std::vector<float> matrices;pose.resize(jointCount);matrices.resize(static_cast<std::size_t>(jointCount)*16);
     AnimationError error=AnimationError::None;if(!b.animation->evaluatePlayer(b.animation->self,player,skeleton,pose.data(),jointCount,&error)
         ||!b.animation->buildGlobalTransforms(b.animation->self,skeleton,pose.data(),matrices.data(),jointCount,&error)){resultNil(r,0);*o=1;return true;}
-    const float *matrix=matrices.data()+static_cast<std::size_t>(joint)*16;for(std::uint32_t i=0;i<16;++i)resultNumber(r,i,matrix[i]);*o=16;return true;
+    writeMatrixResult(matrices.data()+static_cast<std::size_t>(joint)*16,r);*o=16;return true;
 }
 
 bool extractRootMotion(void*u,const ScriptValue*a,std::uint32_t n,ScriptValue*r,std::uint32_t c,std::uint32_t*o)
@@ -416,8 +437,7 @@ bool inverseBindPose(void *userData, const ScriptValue *args, std::uint32_t coun
         return true;
     }
     const float *matrix = matrices.data() + static_cast<std::size_t>(joint) * 16;
-    for (std::uint32_t i = 0; i < 16; ++i)
-        resultNumber(results, i, matrix[i]);
+    writeMatrixResult(matrix, results);
     *outCount = 16;
     return true;
 }
@@ -456,8 +476,7 @@ bool skinningMatrix(void *userData, const ScriptValue *args, std::uint32_t count
         return true;
     }
     const float *matrix = matrices.data() + static_cast<std::size_t>(joint) * 16;
-    for (std::uint32_t i = 0; i < 16; ++i)
-        resultNumber(results, i, matrix[i]);
+    writeMatrixResult(matrix, results);
     *outCount = 16;
     return true;
 }

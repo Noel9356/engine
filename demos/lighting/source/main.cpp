@@ -410,6 +410,10 @@ int main(int argumentCount, char *arguments[])
         if (!scene->initialize(engine::executableDirectory() / "assets" / "textures"))
         {
             std::cerr << "demo_lighting: scene initialization failed\n";
+            // The scene pins module registrations; its lifetime must end
+            // before the renderer, the window and the host below tear those
+            // owners down (the same pinned order the frame-loop exits use).
+            scene.reset();
             cameraCapability.destroyCamera(cameraCapability.self, cameraHandle);
             renderCapability.destroyRenderer(renderCapability.self, rendererHandle);
             windowCapability.destroyWindow(windowCapability.self, windowHandle);
@@ -444,7 +448,7 @@ int main(int argumentCount, char *arguments[])
         renderer::DeviceProfile deviceProfile{};
         if (renderCapability.deviceProfile(renderCapability.self, rendererHandle, &deviceProfile))
         {
-            radiance_cache::GiProfile giProfile;
+            radiance_cache::RadianceProfile giProfile;
             if (giCapability.resolveProfile(giCapability.self, &deviceProfile, &giProfile))
             {
                 std::cout << "demo_lighting: GI budget - " << giProfile.captureTexelsPerFrame
@@ -557,6 +561,10 @@ int main(int argumentCount, char *arguments[])
         {
             std::cerr << "demo_lighting: frame graph compile failed (error " << static_cast<std::uint32_t>(graphError)
                       << ")\n";
+            // The scene pins module registrations; its lifetime must end
+            // before the renderer, the window and the host below tear those
+            // owners down (the same pinned order the frame-loop exits use).
+            scene.reset();
             cameraCapability.destroyCamera(cameraCapability.self, cameraHandle);
             renderCapability.destroyRenderer(renderCapability.self, rendererHandle);
             windowCapability.destroyWindow(windowCapability.self, windowHandle);
@@ -973,7 +981,7 @@ int main(int argumentCount, char *arguments[])
                 break;
             }
             scene->pushDynamicTransforms();
-            radiance_cache::GiError giError = radiance_cache::GiError::None;
+            radiance_cache::RadianceError giError = radiance_cache::RadianceError::None;
             giCapability.evaluate(giCapability.self, deltaSeconds, &giError);
             reflection_field::ReflectionError reflectionError = reflection_field::ReflectionError::None;
             reflectionCapability.evaluate(reflectionCapability.self, deltaSeconds, &reflectionError);
@@ -1030,7 +1038,7 @@ int main(int argumentCount, char *arguments[])
             ++fpsWindowFrames;
             if (options.statsEveryFrames != 0 && renderedFrame > 0 && renderedFrame % options.statsEveryFrames == 0)
             {
-                radiance_cache::GiStatistics giStatistics;
+                radiance_cache::RadianceStatistics giStatistics;
                 reflection_field::ReflectionStatistics reflectionStatistics;
                 const bool giValid         = giCapability.statistics(giCapability.self, &giStatistics);
                 const bool reflectionValid = reflectionCapability.statistics(reflectionCapability.self,

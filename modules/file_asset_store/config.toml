@@ -20,4 +20,3 @@ maximum_resident_memory_mb = 2048
 readahead_hint             = false
 root_directory             = ""
 verify_cooked_asset_hashes = false
-verify_loose_asset_hashes  = false

@@ -5,7 +5,8 @@
 // detail. The module decomposes into four cooperating pieces:
 //
 //   - InputActionsConfiguration: a plain aggregate of the cap values parsed
-//     from ParticipantContext, plus a free loader. Header-only.
+//     from ParticipantContext, plus a free loader. Struct header-only; the
+//     loader lives in configuration.cpp.
 //   - DeviceStateRegistry: per-device control snapshots, event ingestion,
 //     touch-contact lookup, per-frame delta reset.
 //   - ContextRegistry: contexts and their actions/bindings, handle allocation,
@@ -42,30 +43,6 @@ struct TouchState
     std::uint64_t sequence          = 0;
     bool         down               = false;
     bool         pressedThisFrame   = false;
-};
-
-// Identifies a control (kind + device + code) for consumption tracking. The
-// control kind is part of the key so the same device/code pair can be both
-// pressed-as-button and read-as-axis without aliasing.
-struct ControlKey
-{
-    InputControlKind control = InputControlKind::Key;
-    std::uint32_t    device  = 0;
-    std::uint32_t    code    = 0;
-    friend bool      operator==(const ControlKey &, const ControlKey &) = default;
-};
-
-// Fibonacci-style mixing hash for ControlKey. Adequate for the small sets the
-// per-frame consumption tracking produces; numbers chosen from the golden ratio.
-struct ControlKeyHash
-{
-    std::size_t operator()(const ControlKey &key) const noexcept
-    {
-        std::size_t value = static_cast<std::size_t>(key.control);
-        value             = value * 0x9e3779b1u + key.device;
-        value             = value * 0x9e3779b1u + key.code;
-        return value;
-    }
 };
 
 // True for controls whose raw value is analog (continuous in [-1, 1] or [0, 1])

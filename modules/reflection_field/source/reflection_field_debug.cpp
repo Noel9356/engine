@@ -56,7 +56,7 @@ bool rfComposeDebugView(RfPipelineState &state, TaskScheduler *scheduler, Reflec
                     {
                         const std::size_t index = y * viewWidth + x;
                         glm::vec3 color(0.0f);
-                        if (!rfIsBackground(state.gbufferDepth[index]))
+                        if (!isViewRasterBackground(state.gbufferDepth[index]))
                         {
                             if (state.gbufferUnlit[index] != 0u)
                             {
@@ -143,7 +143,7 @@ bool rfComposeDebugView(RfPipelineState &state, TaskScheduler *scheduler, Reflec
                     {
                         const std::size_t index = y * viewWidth + x;
                         glm::vec3 color(0.0f);
-                        if (!rfIsBackground(state.gbufferDepth[index]) && state.gbufferUnlit[index] == 0u
+                        if (!isViewRasterBackground(state.gbufferDepth[index]) && state.gbufferUnlit[index] == 0u
                             && state.gbufferRoughness[index] <= state.settings.roughMaxTrace)
                         {
                             // Brute-force the same estimator the per-frame

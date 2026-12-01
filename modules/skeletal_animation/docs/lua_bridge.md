@@ -8,7 +8,7 @@ The bridge is optional: without `script_runtime` the C++ `skeletal_animation` ca
 
 This section explains how the bridge attaches to script runtimes and what its shutdown clears.
 
-The module declares `optional_capabilities = ["script_runtime"]`. In `construct()` (source/skeletal_animation.cpp) it acquires the capability when present, fills the bridge context with the module's configured budgets (`maximum_joints`, `maximum_skeletons`, `maximum_clips`, `maximum_tracks_per_clip`, `maximum_keyframes_per_track`, `maximum_total_joints`, `maximum_total_keyframes`, `maximum_event_markers_per_clip`, `maximum_total_event_markers`), and registers `initializeSkeletalAnimationLuaRuntime` (source/lua_bridge.cpp) through `registerRuntimeInitializer`. script_runtime runs the initializer once per runtime — including runtimes created before registration.
+The module declares `optional_capabilities = ["script_runtime"]`. In `construct()` (source/skeletal_animation.cpp) it acquires the capability when present, fills the bridge context with the module's configured budgets (`maximum_joints`, `maximum_skeletons`, `maximum_clips`, `maximum_tracks_per_clip`, `maximum_keyframes_per_track`, `maximum_total_joints`, `maximum_total_keyframes`, `maximum_event_markers_per_clip`, `maximum_total_event_markers`; refreshed when a configuration reload changes the section), and registers `initializeSkeletalAnimationLuaRuntime` (source/lua_bridge.cpp) through `registerRuntimeInitializer`. script_runtime runs the initializer once per runtime — including runtimes created before registration.
 
 `stop()` also calls `shutdownSkeletalAnimationLuaBridge`, which drops all pending builders and resets the budget counters.
 

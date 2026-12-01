@@ -39,14 +39,14 @@ void setAssetState(AssetRecord &record, AssetState state, AssetError error) noex
 
 std::string AssetCache::canonicalPath(const char *path) const
 {
-    // A configured root that failed to resolve (rootConfigured without
-    // rootRestricted) rejects every request here: returning empty fails the
-    // request with InvalidPath in requestAsset, which is deliberately safer
-    // than skipping normalization and serving paths the operator asked to
-    // confine. The same empty result also covers null input and an
-    // unconfigured cache, so every caller must treat "" as rejection - never
-    // as "fall back to the raw path".
-    if (path == nullptr || config_ == nullptr || (config_->rootConfigured && !config_->rootRestricted))
+    // A configured root that failed to resolve (RootMode::Unresolved) rejects
+    // every request here: returning empty fails the request with InvalidPath
+    // in requestAsset, which is deliberately safer than skipping
+    // normalization and serving paths the operator asked to confine. The same
+    // empty result also covers null input and an unconfigured cache, so every
+    // caller must treat "" as rejection - never as "fall back to the raw
+    // path".
+    if (path == nullptr || config_ == nullptr || config_->rootMode == RootMode::Unresolved)
         return {};
     const auto *terminator = static_cast<const char *>(std::memchr(path, '\0', config_->maximumPathBytes + 1u));
     if (terminator == nullptr || terminator == path)
@@ -69,9 +69,9 @@ std::string AssetCache::canonicalPath(const char *path) const
     std::filesystem::path requested(input);
     // Without a restricted root, allow_absolute_paths = false serves only
     // relative requests (resolved against the process working directory).
-    if (!config_->rootRestricted && !config_->allowAbsolutePaths && requested.is_absolute())
+    if (config_->rootMode != RootMode::Restricted && !config_->allowAbsolutePaths && requested.is_absolute())
         return {};
-    if (config_->rootRestricted && !requested.is_absolute())
+    if (config_->rootMode == RootMode::Restricted && !requested.is_absolute())
         requested = config_->rootDirectory / requested;
     std::filesystem::path value = std::filesystem::weakly_canonical(requested, error);
     if (error)
@@ -79,7 +79,7 @@ std::string AssetCache::canonicalPath(const char *path) const
     if (error)
         return {};
     value = value.lexically_normal();
-    if (config_->rootRestricted)
+    if (config_->rootMode == RootMode::Restricted)
     {
         const std::filesystem::path relative = value.lexically_relative(config_->rootDirectory);
         if (relative.empty() || relative.is_absolute() || *relative.begin() == "..")

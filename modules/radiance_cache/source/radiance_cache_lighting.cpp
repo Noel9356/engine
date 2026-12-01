@@ -37,7 +37,7 @@ namespace radiance_cache
 // The receiving surface is NOT excluded: a mesh must be able to shadow
 // itself. Transparent surfaces soften the shadow by their (1 - opacity)
 // transmittance instead of blocking it (traceSceneTransmittance).
-float sunShadowTransmittance(const GiPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal)
+float sunShadowTransmittance(const RcPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal)
 {
     const glm::vec3 sunDirection = state.environment.sunDirection;
     // The bias grows with the grazing angle so grazing-lit surfaces keep
@@ -47,7 +47,7 @@ float sunShadowTransmittance(const GiPipelineState &state, const glm::vec3 &posi
     // texels.
     const float bias = state.settings.traceBias
         + state.settings.traceBias * (1.0f - std::fabs(glm::dot(normal, sunDirection)));
-    GiRay           ray{position + normal * bias, sunDirection, state.settings.maxTraceDistance};
+    SceneRay           ray{position + normal * bias, sunDirection, state.settings.maxTraceDistance};
     return traceSceneTransmittance(state, ray);
 }
 
@@ -56,11 +56,11 @@ float sunShadowTransmittance(const GiPipelineState &state, const glm::vec3 &posi
 // attenuation formulas (range fade (1 - (d/r)^2)^2 / d^2, smoothstep cone)
 // and hands back the shadow ray's direction and distance; shadow rays follow
 // lighting.point_light_shadows. Light directions and cone cosines come from
-// the snapshot's prepared array (see GiEnvironmentSnapshot), so the loop
+// the snapshot's prepared array (see RcEnvironmentSnapshot), so the loop
 // body is pure per-texel math.
-glm::vec3 directLightRadiance(const GiPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal)
+glm::vec3 directLightRadiance(const RcPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal)
 {
-    const GiEnvironmentSnapshot &environment = state.environment;
+    const RcEnvironmentSnapshot &environment = state.environment;
     glm::vec3                    sum(0.0f);
     if (!environment.hasDirectLights)
     {
@@ -68,7 +68,7 @@ glm::vec3 directLightRadiance(const GiPipelineState &state, const glm::vec3 &pos
     }
     const bool      shadows = state.settings.pointLightShadows;
     const glm::vec3 origin  = position + normal * state.settings.traceBias;
-    for (const GiEnvironmentSnapshot::PreparedDirectLight &light : environment.preparedLights)
+    for (const RcEnvironmentSnapshot::PreparedDirectLight &light : environment.preparedLights)
     {
         glm::vec3 direction(0.0f);
         float     distance = 0.0f;
@@ -85,7 +85,7 @@ glm::vec3 directLightRadiance(const GiPipelineState &state, const glm::vec3 &pos
         if (light.type == direct_lighting::DirectLightType::Directional)
         {
             const float transmittance
-                = traceSceneTransmittance(state, GiRay{origin, direction, state.settings.maxTraceDistance});
+                = traceSceneTransmittance(state, SceneRay{origin, direction, state.settings.maxTraceDistance});
             if (transmittance > 0.0f)
             {
                 sum += arrival * transmittance;
@@ -104,7 +104,7 @@ glm::vec3 directLightRadiance(const GiPipelineState &state, const glm::vec3 &pos
             continue;
         }
         const float transmittance
-            = traceSceneTransmittance(state, GiRay{origin, direction, distance - shadowMinimum});
+            = traceSceneTransmittance(state, SceneRay{origin, direction, distance - shadowMinimum});
         if (transmittance > 0.0f)
         {
             sum += arrival * transmittance;
@@ -126,7 +126,7 @@ namespace
 // relaxed pass runs only when the strict pass found no coverage, so grazing
 // silhouettes do not turn into black holes.
 template <bool WantAlbedo>
-bool sampleCardsPass(const GiSurface &surface, const glm::vec3 &localPosition, const glm::vec3 &localNormal,
+bool sampleCardsPass(const RcSurface &surface, const glm::vec3 &localPosition, const glm::vec3 &localNormal,
     bool includeIndirect, bool relaxed, float texelDepthTolerance, glm::vec3 &outRadiance, glm::vec3 &outAlbedo)
 {
     glm::vec3 radianceSum(0.0f);
@@ -139,7 +139,7 @@ bool sampleCardsPass(const GiSurface &surface, const glm::vec3 &localPosition, c
     // matching components directly: dot(v, e_i) is that component exactly, and
     // dot(v, -w) with w = +/-e_axis is -v_axis times the card's outward sign.
     // The arithmetic is identical to the dot products it replaces.
-    for (const GiCard &card : surface.cards)
+    for (const RcCard &card : surface.cards)
     {
         const std::uint32_t axis = card.axisIndex;
         const float        wSign = card.axisW[axis];
@@ -227,7 +227,7 @@ bool sampleCardsPass(const GiSurface &surface, const glm::vec3 &localPosition, c
 
 } // namespace
 
-void sampleSurfaceCacheLocal(const GiPipelineState &state, const GiSurface &surface, const glm::vec3 &localPosition,
+void sampleSurfaceCacheLocal(const RcPipelineState &state, const RcSurface &surface, const glm::vec3 &localPosition,
     const glm::vec3 &localNormal, bool includeIndirect, glm::vec3 &outRadiance)
 {
     outRadiance = glm::vec3(0.0f);
@@ -242,7 +242,7 @@ void sampleSurfaceCacheLocal(const GiPipelineState &state, const GiSurface &surf
     }
 }
 
-void sampleSurfaceAlbedoLocal(const GiPipelineState &state, const GiSurface &surface, const glm::vec3 &localPosition,
+void sampleSurfaceAlbedoLocal(const RcPipelineState &state, const RcSurface &surface, const glm::vec3 &localPosition,
     const glm::vec3 &localNormal, glm::vec3 &outAlbedo)
 {
     outAlbedo = glm::vec3(0.0f);
@@ -255,29 +255,29 @@ void sampleSurfaceAlbedoLocal(const GiPipelineState &state, const GiSurface &sur
     }
 }
 
-void sampleSurfaceCache(const GiPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position,
+void sampleSurfaceCache(const RcPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position,
     const glm::vec3 &normal, bool includeIndirect, glm::vec3 &outRadiance)
 {
     outRadiance = glm::vec3(0.0f);
-    if (surfaceIndex >= state.surfaces.size())
+    if (surfaceIndex >= state.registry.surfaces.size())
     {
         return;
     }
-    const GiSurface &surface = state.surfaces[surfaceIndex];
+    const RcSurface &surface = state.registry.surfaces[surfaceIndex];
     const glm::vec3  local   = glm::vec3(surface.inverseTransform * glm::vec4(position, 1.0f));
     const glm::vec3  localNormal = glm::normalize(glm::transpose(surface.linear) * normal);
     sampleSurfaceCacheLocal(state, surface, local, localNormal, includeIndirect, outRadiance);
 }
 
-void sampleSurfaceAlbedo(const GiPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position,
+void sampleSurfaceAlbedo(const RcPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position,
     const glm::vec3 &normal, glm::vec3 &outAlbedo)
 {
     outAlbedo = glm::vec3(0.0f);
-    if (surfaceIndex >= state.surfaces.size())
+    if (surfaceIndex >= state.registry.surfaces.size())
     {
         return;
     }
-    const GiSurface &surface = state.surfaces[surfaceIndex];
+    const RcSurface &surface = state.registry.surfaces[surfaceIndex];
     const glm::vec3  local   = glm::vec3(surface.inverseTransform * glm::vec4(position, 1.0f));
     const glm::vec3  localNormal = glm::normalize(glm::transpose(surface.linear) * normal);
     sampleSurfaceAlbedoLocal(state, surface, local, localNormal, outAlbedo);
@@ -285,20 +285,20 @@ void sampleSurfaceAlbedo(const GiPipelineState &state, std::uint32_t surfaceInde
 
 // Total radiance leaving a hit point: direct + indirect from the surface
 // cache. Back-face hits return nothing (Lumen's anti-leak rule).
-void radianceAtHit(const GiPipelineState &state, const GiShadingHit &hit, bool includeIndirect, glm::vec3 &outRadiance)
+void radianceAtHit(const RcPipelineState &state, const RcShadingHit &hit, bool includeIndirect, glm::vec3 &outRadiance)
 {
     outRadiance = glm::vec3(0.0f);
     if (hit.backface)
     {
         return;
     }
-    sampleSurfaceCacheLocal(state, state.surfaces[hit.surfaceIndex], hit.localPosition, hit.localNormal,
+    sampleSurfaceCacheLocal(state, state.registry.surfaces[hit.surfaceIndex], hit.localPosition, hit.localNormal,
         includeIndirect, outRadiance);
 }
 
 // ---- SH2 -----------------------------------------------------------------------
 
-// Projection onto the 9-coefficient basis in the GiProbe order. The stored
+// Projection onto the 9-coefficient basis in the RadianceProbe order. The stored
 // coefficient is c_lm * K_lm (K = the basis normalization constant): then the
 // cosine-lobe irradiance evaluation in capabilities.hpp / the renderer is the
 // plain polynomial Sum A_l * s_lm * f_lm(n) and a constant radiance L yields
@@ -369,7 +369,7 @@ void projectRadianceToSh2(
 
     // Irradiance along one normal for window weights (w1, w2) on bands 1-2.
     // sh2 stores coefficient-major RGB triplets: coefficient c, channel ch at
-    // sh2[c * 3 + ch], the GiProbe order.
+    // sh2[c * 3 + ch], the RadianceProbe order.
     const auto windowedIrradiance = [&](std::size_t index, float w1, float w2, const float *sh2, std::uint32_t channel)
     {
         const std::array<float, 9> &poly = deringTable.polynomials[index];
@@ -445,18 +445,18 @@ void projectRadianceToSh2(
 // consumer of the card (indirect gathers, probe rays, the reflection module's
 // hit lighting through its own copy of the same rule) sees the correctly
 // attenuated bounce without re-deriving it.
-inline glm::vec3 scatteredShare(const GiSurface &surface, const glm::vec3 &radiance)
+inline glm::vec3 scatteredShare(const RcSurface &surface, const glm::vec3 &radiance)
 {
     return surface.opacity >= 1.0f ? radiance : radiance * surface.opacity;
 }
 
-void gatherDirectLightingUnit(GiPipelineState &state, const GiTexelWork &unit)
+void gatherDirectLightingUnit(RcPipelineState &state, const RcTexelWork &unit)
 {
-    const GiEnvironmentSnapshot &environment = state.environment;
+    const RcEnvironmentSnapshot &environment = state.environment;
     const glm::vec3              sunRadiance = environment.sunRadiance();
     const bool                   hasSun      = sunRadiance.x + sunRadiance.y + sunRadiance.z > 0.0f;
-    GiCard &                     card        = state.card(unit.cardIndex);
-    const GiSurface &            surface     = state.cardSurface(unit.cardIndex);
+    RcCard &                     card        = state.card(unit.cardIndex);
+    const RcSurface &            surface     = state.cardSurface(unit.cardIndex);
     // Dark-environment fast path: with no sun and no direct lights the lit
     // radiance of every texel is exactly the emission term (the irradiance is
     // zero, so albedo / pi * E collapses to zero), and the world-space position
@@ -549,12 +549,12 @@ void gatherDirectLightingUnit(GiPipelineState &state, const GiTexelWork &unit)
 
 // ---- indirect lighting (the feedback loop) --------------------------------------
 
-void gatherIndirectLightingUnit(GiPipelineState &state, const GiTexelWork &unit, glm::vec3 *scratch)
+void gatherIndirectLightingUnit(RcPipelineState &state, const RcTexelWork &unit, glm::vec3 *scratch)
 {
     const std::uint32_t rayCount = std::max(state.settings.indirectRaysPerTexel, 1u);
     const float         history  = std::clamp(state.settings.indirectTemporalBlend, 0.0f, 0.999f);
-    GiCard &            card     = state.card(unit.cardIndex);
-    const GiSurface &   surface  = state.cardSurface(unit.cardIndex);
+    RcCard &            card     = state.card(unit.cardIndex);
+    const RcSurface &   surface  = state.cardSurface(unit.cardIndex);
     std::uint32_t       rays     = 0;
     // Incremental (x, y) cell like the direct pass: one division pair per
     // unit instead of per texel.
@@ -614,14 +614,14 @@ void gatherIndirectLightingUnit(GiPipelineState &state, const GiTexelWork &unit,
                 glm::vec3 rayDirection = direction;
                 for (std::uint32_t segment = 0; segment <= state.settings.maxTransmissionSegments; ++segment)
                 {
-                    const GiShadingHit hit = traceSceneShading(
-                        state, GiRay{rayOrigin, rayDirection, state.settings.maxTraceDistance});
+                    const RcShadingHit hit = traceSceneShading(
+                        state, SceneRay{rayOrigin, rayDirection, state.settings.maxTraceDistance});
                     if (!hit.hit)
                     {
                         gather += weight * state.environment.skyRadiance(rayDirection);
                         break;
                     }
-                    const GiSurface &surface = state.surfaces[hit.surfaceIndex];
+                    const RcSurface &surface = state.registry.surfaces[hit.surfaceIndex];
                     const float      opacity = glm::clamp(surface.opacity, 0.0f, 1.0f);
                     if (opacity >= 1.0f)
                     {
@@ -695,18 +695,18 @@ void gatherIndirectLightingUnit(GiPipelineState &state, const GiTexelWork &unit,
     state.indirectRaysThisFrame.fetch_add(rays, std::memory_order_relaxed);
 }
 
-void commitIndirectUnit(GiPipelineState &state, const GiTexelWork &unit, const glm::vec3 *scratch)
+void commitIndirectUnit(RcPipelineState &state, const RcTexelWork &unit, const glm::vec3 *scratch)
 {
-    GiCard &card = state.card(unit.cardIndex);
+    RcCard &card = state.card(unit.cardIndex);
     std::copy(scratch, scratch + (unit.texelEnd - unit.texelBegin), card.indirectRadiance.begin() + unit.texelBegin);
 }
 
 // ---- world-space radiance cache ------------------------------------------------
 
-void updateProbe(GiPipelineState &state, std::uint32_t levelIndex, std::uint32_t slot)
+void updateProbe(RcPipelineState &state, std::uint32_t levelIndex, std::uint32_t slot)
 {
-    GiProbeLevel &level = levelIndex == 0 ? state.level0 : state.level1;
-    GiProbeLevel::Probe &probe = level.probes[slot];
+    RcProbeLevel &level = levelIndex == 0 ? state.level0 : state.level1;
+    RcProbeLevel::Probe &probe = level.probes[slot];
     const std::size_t directionCount = state.probeDirections.size();
     if (probe.radiance.size() != directionCount)
     {
@@ -779,13 +779,13 @@ void updateProbe(GiPipelineState &state, std::uint32_t levelIndex, std::uint32_t
             float     traveled     = 0.0f;
             for (std::uint32_t segment = 0; segment <= state.settings.maxTransmissionSegments; ++segment)
             {
-                const GiShadingHit hit = traceSceneShading(state, GiRay{rayOrigin, rayDirection, rayTMax});
+                const RcShadingHit hit = traceSceneShading(state, SceneRay{rayOrigin, rayDirection, rayTMax});
                 if (!hit.hit)
                 {
                     value += weight * state.environment.skyRadiance(rayDirection);
                     break;
                 }
-                const GiSurface &surface = state.surfaces[hit.surfaceIndex];
+                const RcSurface &surface = state.registry.surfaces[hit.surfaceIndex];
                 const float      opacity = glm::clamp(surface.opacity, 0.0f, 1.0f);
                 if (opacity >= 1.0f)
                 {
@@ -976,7 +976,7 @@ struct LatticeCorners
 // float32 would cancel the fractional position away (the clipmap tracks
 // cells as exact integers for exactly this reason - the float remainder is
 // the only place the cancellation can appear).
-bool latticeCorners(const GiProbeLevel &level, const glm::vec3 &position, LatticeCorners &out)
+bool latticeCorners(const RcProbeLevel &level, const glm::vec3 &position, LatticeCorners &out)
 {
     const std::int32_t dim = static_cast<std::int32_t>(level.dimension());
     if (dim < 2 || level.probes.empty())
@@ -1027,7 +1027,7 @@ bool latticeCorners(const GiProbeLevel &level, const glm::vec3 &position, Lattic
 
 } // namespace
 
-bool worldCacheLevelRadiance(const GiPipelineState &state, const GiProbeLevel &level, const glm::vec3 &position,
+bool worldCacheLevelRadiance(const RcPipelineState &state, const RcProbeLevel &level, const glm::vec3 &position,
     const glm::vec3 &direction, glm::vec3 &outRadiance)
 {
     LatticeCorners corners;
@@ -1041,7 +1041,7 @@ bool worldCacheLevelRadiance(const GiPipelineState &state, const GiProbeLevel &l
     float               weightSum = 0.0f;
     for (std::uint32_t corner = 0; corner < 8; ++corner)
     {
-        const GiProbeLevel::Probe &probe = level.probes[corners.slots[corner]];
+        const RcProbeLevel::Probe &probe = level.probes[corners.slots[corner]];
         const float weight = corners.weights[corner] * probe.validity;
         if (weight <= 0.0f || probe.radiance.size() <= texel)
         {
@@ -1059,10 +1059,10 @@ bool worldCacheLevelRadiance(const GiPipelineState &state, const GiProbeLevel &l
 }
 
 bool worldCacheIrradiance(
-    const GiPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal, glm::vec3 &outIrradiance)
+    const RcPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal, glm::vec3 &outIrradiance)
 {
     const float normalArray[3] = {normal.x, normal.y, normal.z};
-    for (const GiProbeLevel *level : {&state.level0, &state.level1})
+    for (const RcProbeLevel *level : {&state.level0, &state.level1})
     {
         LatticeCorners corners;
         if (!latticeCorners(*level, position, corners))
@@ -1079,7 +1079,7 @@ bool worldCacheIrradiance(
         float     weightSum = 0.0f;
         for (std::uint32_t corner = 0; corner < 8; ++corner)
         {
-            const GiProbeLevel::Probe &probe = level->probes[corners.slots[corner]];
+            const RcProbeLevel::Probe &probe = level->probes[corners.slots[corner]];
             float weight = corners.weights[corner] * probe.validity;
             if (weight <= 0.0f)
             {

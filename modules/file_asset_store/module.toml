@@ -20,7 +20,6 @@ config_keys = [
     "file_asset_store.readahead_hint",
     "file_asset_store.root_directory",
     "file_asset_store.verify_cooked_asset_hashes",
-    "file_asset_store.verify_loose_asset_hashes",
 ]
 name        = "file_asset_store"
 provides    = ["file_asset_store"]

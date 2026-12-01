@@ -662,7 +662,7 @@ ENGINE_SHADING_INLINE void shadeRun4(const RunContext &context, const glm::vec3 
         // pbrShade's giGrid slot takes nullptr here (the run kernel carries
         // no probe grid - the caller already resolved the lane's sample into
         // giSample; the earlier form passed the GiAmbientSample* in the
-        // PreparedGiProbeGrid* slot, which never compiled and would have
+        // PreparedProbeGrid* slot, which never compiled and would have
         // reinterpreted the sample as a grid had it).
         outShaded[lane] = toneMapColor(pbrShade(shadingNormal,
             interpolatedPosition,

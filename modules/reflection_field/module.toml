@@ -30,15 +30,17 @@ config_keys           = [
     "reflection_field.skip_unchanged_frames",
     "reflection_field.temporal.change_sigma",
     "reflection_field.temporal.dynamic_strength_cap",
+    "reflection_field.temporal.max_update_stride",
     "reflection_field.temporal.neighborhood_clamp_sigma",
     "reflection_field.temporal.reprojection_depth_tolerance",
     "reflection_field.temporal.strength",
     "reflection_field.temporal.update_budget_milliseconds",
+    "reflection_field.temporal.update_stride_hold_frames",
     "reflection_field.trace.bias_m",
     "reflection_field.trace.lobe_alpha_floor",
-    "reflection_field.trace.transmission_lobe_alpha_floor",
     "reflection_field.trace.max_distance_m",
     "reflection_field.trace.max_transmission_segments",
+    "reflection_field.trace.transmission_lobe_alpha_floor",
 ]
 name                  = "reflection_field"
 optional_capabilities = ["pbr", "direct_lighting", "radiance_cache"]

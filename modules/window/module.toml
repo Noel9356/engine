@@ -15,6 +15,7 @@ config_keys = [
     "window.height",
     "window.maximized",
     "window.maximum_height",
+    "window.maximum_touch_contacts",
     "window.maximum_width",
     "window.minimum_height",
     "window.minimum_width",

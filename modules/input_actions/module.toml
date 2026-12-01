@@ -1,11 +1,13 @@
 config_keys           = [
     "input_actions.default_deadzone",
+    "input_actions.maximum_accumulated_delta",
     "input_actions.maximum_actions_per_context",
     "input_actions.maximum_bindings_per_action",
     "input_actions.maximum_contexts",
     "input_actions.maximum_controls_per_device",
     "input_actions.maximum_devices",
     "input_actions.maximum_frame_delta_seconds",
+    "input_actions.maximum_response_exponent",
     "input_actions.maximum_smoothing_seconds",
 ]
 name                  = "input_actions"

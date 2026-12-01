@@ -679,15 +679,16 @@ bool importGltfFile(const std::filesystem::path &path, ModelRecord &record, cons
     };
 
     // Depth-first scene walk with cycle detection; skinned meshes and
-    // EXT_mesh_gpu_instancing nodes are rejected as unsupported.
+    // EXT_mesh_gpu_instancing nodes are rejected as unsupported. The walk
+    // keeps its frontier in an explicit stack (not call recursion) so a
+    // pathological node chain cannot exhaust the thread stack; nodes are
+    // entered in the same order a recursive descent would use (node itself,
+    // then children in index order), and entering a node twice is a cycle,
+    // which fails the load exactly like any other unsupported structure.
     std::unordered_set<const cgltf_node *> visitedNodes;
-    const auto                             visitNode = [&](const auto &self, const cgltf_node *node) -> bool
+    const auto                             enterNode = [&](const cgltf_node *node) -> bool
     {
-        if (node == nullptr)
-        {
-            return false;
-        }
-        if (!visitedNodes.insert(node).second)
+        if (node == nullptr || !visitedNodes.insert(node).second)
         {
             return false;
         }
@@ -701,18 +702,43 @@ bool importGltfFile(const std::filesystem::path &path, ModelRecord &record, cons
         {
             return false;
         }
-        if (node->mesh != nullptr)
+        if (node->mesh != nullptr
+            && !importMesh(*node->mesh, nodeMatrix, node->name != nullptr ? node->name : ""))
         {
-            if (!importMesh(*node->mesh, nodeMatrix, node->name != nullptr ? node->name : ""))
-            {
-                return false;
-            }
+            return false;
         }
-        for (std::size_t child = 0; child < node->children_count; ++child)
+        return true;
+    };
+    struct WalkFrame
+    {
+        const cgltf_node *node      = nullptr;
+        std::size_t       nextChild = 0;
+    };
+    std::vector<WalkFrame> walkStack;
+    const auto             walkFrom = [&](const cgltf_node *root) -> bool
+    {
+        if (!enterNode(root))
         {
-            if (!self(self, node->children[child]))
+            return false;
+        }
+        walkStack.push_back(WalkFrame{root, 0});
+        while (!walkStack.empty())
+        {
+            WalkFrame      &frame = walkStack.back();
+            const cgltf_node *node = frame.node;
+            if (frame.nextChild < node->children_count)
             {
-                return false;
+                const cgltf_node *child = node->children[frame.nextChild];
+                ++frame.nextChild;
+                if (!enterNode(child))
+                {
+                    return false;
+                }
+                walkStack.push_back(WalkFrame{child, 0});
+            }
+            else
+            {
+                walkStack.pop_back();
             }
         }
         return true;
@@ -728,7 +754,7 @@ bool importGltfFile(const std::filesystem::path &path, ModelRecord &record, cons
     {
         for (std::size_t index = 0; index < scene->nodes_count; ++index)
         {
-            if (!visitNode(visitNode, scene->nodes[index]))
+            if (!walkFrom(scene->nodes[index]))
             {
                 reportError(error, ModelLoadError::ParseFailed);
                 return false;
@@ -739,7 +765,7 @@ bool importGltfFile(const std::filesystem::path &path, ModelRecord &record, cons
     {
         for (std::size_t index = 0; index < data->nodes_count; ++index)
         {
-            if (data->nodes[index].parent == nullptr && !visitNode(visitNode, &data->nodes[index]))
+            if (data->nodes[index].parent == nullptr && !walkFrom(&data->nodes[index]))
             {
                 reportError(error, ModelLoadError::ParseFailed);
                 return false;

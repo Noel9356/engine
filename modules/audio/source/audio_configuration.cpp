@@ -1,10 +1,13 @@
 // Implementation of the [audio] configuration parsing; see the header for
-// the struct and the reader contract.
+// the struct and the reader contract. Integer keys go through the shared
+// engine::util configuration readers, so the warning format and range
+// handling match every other engine module.
 
 #include "audio_configuration.hpp"
 #include "audio_backend.hpp"
 
 #include <engine/util/hardware_info.hpp>
+#include <engine/util/module_configuration.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -28,33 +31,11 @@ std::uint32_t maximumSupportedListenerCount() noexcept
 #endif
 }
 
-namespace
-{
-
-// Reads one non-negative integer key into destination; out-of-range values
-// warn and leave the destination untouched.
-void readNonNegativeInteger(const ParticipantContext &context, const char *key,
-    std::int64_t maximum, std::uint32_t &destination)
-{
-    if (const auto value = context.configurationIntegerInSection("audio", key);
-        value && *value >= 0 && *value <= maximum)
-    {
-        destination = static_cast<std::uint32_t>(*value);
-    }
-    else if (value)
-    {
-        std::fprintf(stderr,
-            "audio module: ignoring [audio] %s %lld; expected 0..%lld\n",
-            key,
-            (long long)*value,
-            (long long)maximum);
-    }
-}
-
-} // namespace
-
 AudioModuleConfiguration readAudioModuleConfiguration(const ParticipantContext &context)
 {
+    using engine::util::readBoundedIntegerKey;
+
+    std::string_view moduleLabel = "audio";
     AudioModuleConfiguration parsed;
     AudioConfiguration      &configuration = parsed.configuration;
 
@@ -78,6 +59,12 @@ AudioModuleConfiguration readAudioModuleConfiguration(const ParticipantContext &
         && *value <= static_cast<double>(std::numeric_limits<float>::max()))
     {
         configuration.masterVolume = static_cast<float>(*value);
+    }
+    else if (value && std::isfinite(*value) && *value < 0.0)
+    {
+        std::fprintf(stderr,
+            "audio module: ignoring [audio] master_volume %g; expected a non-negative value\n",
+            *value);
     }
     else if (value && std::isfinite(*value)
              && *value > static_cast<double>(std::numeric_limits<float>::max()))
@@ -129,15 +116,16 @@ AudioModuleConfiguration readAudioModuleConfiguration(const ParticipantContext &
 
     // A zero sample rate/channel count asks the selected playback device for
     // its native format. Device-less engines must set both explicitly.
-    readNonNegativeInteger(context, "sample_rate", std::numeric_limits<std::uint32_t>::max(),
-        configuration.sampleRate);
-    readNonNegativeInteger(context, "channels", 254, configuration.channels);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "sample_rate", 0,
+        std::numeric_limits<std::uint32_t>::max(), configuration.sampleRate);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "channels", 0, 254, configuration.channels);
 
     if (const auto value = context.configurationBooleanInSection("audio", "share_resources"); value)
     {
         configuration.sharedResources = *value;
     }
-    readNonNegativeInteger(context, "resource_manager_job_threads", 64, configuration.resourceManagerThreads);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "resource_manager_job_threads", 0, 64,
+        configuration.resourceManagerThreads);
 
     if (const auto value = context.configurationStringInSection("audio", "decoded_format"); value)
     {
@@ -150,35 +138,44 @@ AudioModuleConfiguration readAudioModuleConfiguration(const ParticipantContext &
             configuration.decodedFormatFloat32 = false;
         }
     }
-    readNonNegativeInteger(context, "decoded_channels", 32, configuration.decodedChannels);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "decoded_channels", 0, 32,
+        configuration.decodedChannels);
     if (const auto value = context.configurationIntegerInSection("audio", "decoded_sample_rate");
         value && *value >= 0 && (*value == 0 || (*value >= 8000 && *value <= 384000)))
     {
         configuration.decodedSampleRate = static_cast<std::uint32_t>(*value);
     }
-
-    const auto readCapacity = [&context](const char *key, std::uint32_t &target, std::uint32_t maximum)
+    else if (value)
     {
-        if (const auto value = context.configurationIntegerInSection("audio", key);
-            value && *value >= 0 && *value <= maximum)
-        {
-            target = static_cast<std::uint32_t>(*value);
-        }
-    };
-    readCapacity("initial_engine_capacity", configuration.initialEngineCapacity, 65536);
-    readCapacity("initial_sound_capacity", configuration.initialSoundCapacity, 1048576);
-    readCapacity("initial_bus_capacity", configuration.initialBusCapacity, 65536);
-    readCapacity("max_engines", configuration.maximumEngines, 1048576);
-    readCapacity("max_sounds_per_engine", configuration.maximumSoundsPerEngine, 1048576);
-    readCapacity("max_buses_per_engine", configuration.maximumBusesPerEngine, 65536);
-    readCapacity("period_size_in_frames", configuration.periodSizeInFrames,
-        std::numeric_limits<std::uint32_t>::max());
-    readCapacity("gain_smooth_time_in_frames", configuration.gainSmoothTimeInFrames,
-        std::numeric_limits<std::uint32_t>::max());
-    readCapacity("default_volume_smooth_time_in_frames", configuration.defaultVolumeSmoothTimeInFrames,
-        std::numeric_limits<std::uint32_t>::max());
-    readCapacity("pre_mix_stack_size_in_bytes", configuration.preMixStackSizeInBytes,
-        std::numeric_limits<std::uint32_t>::max());
+        std::fprintf(stderr,
+            "audio module: ignoring [audio] decoded_sample_rate %lld; expected 0 or 8000..384000\n",
+            static_cast<long long>(*value));
+    }
+
+    // Capacities and hard limits: zero capacities are unbounded (hard limits)
+    // or "miniaudio's default" (tuning fields); the ceilings sit well above
+    // every real deployment while rejecting nonsense. Out-of-range values
+    // warn and keep the default, like every other key.
+    readBoundedIntegerKey(context, moduleLabel, "audio", "initial_engine_capacity", 0, 65536,
+        configuration.initialEngineCapacity);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "initial_sound_capacity", 0, 1048576,
+        configuration.initialSoundCapacity);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "initial_bus_capacity", 0, 65536,
+        configuration.initialBusCapacity);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "max_engines", 0, 1048576,
+        configuration.maximumEngines);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "max_sounds_per_engine", 0, 1048576,
+        configuration.maximumSoundsPerEngine);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "max_buses_per_engine", 0, 65536,
+        configuration.maximumBusesPerEngine);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "period_size_in_frames", 0,
+        std::numeric_limits<std::uint32_t>::max(), configuration.periodSizeInFrames);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "gain_smooth_time_in_frames", 0,
+        std::numeric_limits<std::uint32_t>::max(), configuration.gainSmoothTimeInFrames);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "default_volume_smooth_time_in_frames", 0,
+        std::numeric_limits<std::uint32_t>::max(), configuration.defaultVolumeSmoothTimeInFrames);
+    readBoundedIntegerKey(context, moduleLabel, "audio", "pre_mix_stack_size_in_bytes", 0,
+        std::numeric_limits<std::uint32_t>::max(), configuration.preMixStackSizeInBytes);
 
     return parsed;
 }

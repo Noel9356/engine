@@ -31,8 +31,12 @@ max_texels_per_card_axis    = 128
 max_texels_per_surface      = 524288
 # Depth layers per card texel: each (x, y) texel keeps up to this many
 # front-facing hits, so a concave mesh (a room modelled as one mesh) keeps the
-# faces that sit behind a nearer one. 1 = the old single-layer capture.
+# faces that sit behind a nearer one. 1 = the single-layer capture.
 depth_layers                = 2
+# Layer-count bound the reader clamps depth_layers with: a texel never keeps
+# more than this many front-facing hits, so a large depth_layers value cannot
+# multiply the card-set memory past the per-surface budget.
+max_depth_layers            = 4
 # Card-texel depth acceptance base of the surface-cache reads (Lumen's
 # |texelDepth - hit| rule): a stored texel whose depth disagrees with the
 # query by more than the tolerance plus a slope term is rejected, so too
@@ -69,6 +73,11 @@ update_budget_milliseconds  = 0.0
 # always takes the fresh sample whole. Raised alongside the one-ray gather so
 # the sparser fresh samples are smoothed by the accumulation.
 indirect_temporal_blend     = 0.85
+# Indirect refreshes the static-frame skip waits for before freezing the
+# caches: the feedback loop adds one bounce per refresh, so this is the bounce
+# depth a frozen frame guarantees (the skip's convergence estimate takes the
+# largest of the per-stage windows, this one included).
+indirect_settle_passes      = 12
 
 [radiance_cache.trace]
 max_distance_m              = 50.0
@@ -120,6 +129,12 @@ clip_dimension              = 9
 # low-frequency patches on indirect-lit surfaces.
 screen_scale                = 8
 rays_per_probe              = 32
+# Directional map edge of one screen probe: the jittered placement samples and
+# stores its rays in a resolution^2 octahedral map (Lumen's fixed 8x8 screen
+# probe map is the default; a finer map costs a proportionally larger
+# persistent probe map and more strata updates, a coarser one trades
+# directional resolution for the same ray budget).
+screen_probe_resolution     = 8
 importance_sampling         = true
 screen_ray_distance_m       = 20.0
 temporal_blend              = 0.85

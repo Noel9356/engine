@@ -12,6 +12,7 @@
 #include <engine/window/capabilities.hpp>
 
 #include <engine/kernel/event_bus.hpp>
+#include <engine/util/module_error.hpp>
 #include "window_configuration.hpp"
 
 #if defined(ENGINE_WINDOW_BACKEND_GLFW)
@@ -136,14 +137,6 @@ private:
             .providedCapabilities = {"window", "window.vulkan", "window.glfw", "window.headless"}};
     }
 
-    static void reportError(WindowError *error, WindowError value)
-    {
-        if (error != nullptr)
-        {
-            *error = value;
-        }
-    }
-
     WindowRecord *recordFor(WindowHandle window)
     {
         const auto found = windows_.find(window);
@@ -247,13 +240,13 @@ private:
     {
         if (!ensureBackend())
         {
-            reportError(error, WindowError::BackendUnavailable);
+            util::setModuleError(error, WindowError::BackendUnavailable);
             return invalidWindow;
         }
 
         if (nextWindowId_ == invalidWindow)
         {
-            reportError(error, WindowError::CreationFailed);
+            util::setModuleError(error, WindowError::CreationFailed);
             return invalidWindow;
         }
 
@@ -264,29 +257,29 @@ private:
         }
         catch (const std::bad_alloc &)
         {
-            reportError(error, WindowError::CreationFailed);
+            util::setModuleError(error, WindowError::CreationFailed);
             return invalidWindow;
         }
         WindowRecord &record                   = *recordPointer;
         record                                 = WindowRecord{};
         record.id                              = nextWindowId_;
+
+        // Resolves the effective description: every field the caller left
+        // unset falls back to the configured default. The optional<bool>
+        // creation defaults only fill genuinely unset fields; the has-flag
+        // pairs and the size limits below follow the same rule.
         WindowDescription effectiveDescription = description;
-        if (configuration_.resizable.has_value() && !effectiveDescription.hasResizable)
+        const auto fillUnset = [](bool callerSet, auto &target, const auto &configuredDefault)
         {
-            effectiveDescription.resizable = *configuration_.resizable;
-        }
-        if (configuration_.visible.has_value() && !effectiveDescription.hasVisible)
-        {
-            effectiveDescription.visible = *configuration_.visible;
-        }
-        if (configuration_.decorated.has_value() && !effectiveDescription.hasDecorated)
-        {
-            effectiveDescription.decorated = *configuration_.decorated;
-        }
-        if (configuration_.floating.has_value() && !effectiveDescription.hasFloating)
-        {
-            effectiveDescription.floating = *configuration_.floating;
-        }
+            if (!callerSet && configuredDefault.has_value())
+            {
+                target = *configuredDefault;
+            }
+        };
+        fillUnset(effectiveDescription.hasResizable, effectiveDescription.resizable, configuration_.resizable);
+        fillUnset(effectiveDescription.hasVisible, effectiveDescription.visible, configuration_.visible);
+        fillUnset(effectiveDescription.hasDecorated, effectiveDescription.decorated, configuration_.decorated);
+        fillUnset(effectiveDescription.hasFloating, effectiveDescription.floating, configuration_.floating);
         if (configuration_.hasMaximized && !effectiveDescription.hasMaximized)
         {
             effectiveDescription.maximized    = configuration_.maximized;
@@ -310,22 +303,19 @@ private:
         }
         if (!effectiveDescription.ignoreConfiguredLimits)
         {
-            if (effectiveDescription.minimumWidth == 0)
+            // A zero limit means "caller did not set one"; the configured
+            // default fills it (and stays 0 when the configuration set none).
+            const auto fillEmptyLimit = [](std::uint32_t &target, std::uint32_t configuredDefault)
             {
-                effectiveDescription.minimumWidth = configuration_.minimumWidth;
-            }
-            if (effectiveDescription.minimumHeight == 0)
-            {
-                effectiveDescription.minimumHeight = configuration_.minimumHeight;
-            }
-            if (effectiveDescription.maximumWidth == 0)
-            {
-                effectiveDescription.maximumWidth = configuration_.maximumWidth;
-            }
-            if (effectiveDescription.maximumHeight == 0)
-            {
-                effectiveDescription.maximumHeight = configuration_.maximumHeight;
-            }
+                if (target == 0)
+                {
+                    target = configuredDefault;
+                }
+            };
+            fillEmptyLimit(effectiveDescription.minimumWidth, configuration_.minimumWidth);
+            fillEmptyLimit(effectiveDescription.minimumHeight, configuration_.minimumHeight);
+            fillEmptyLimit(effectiveDescription.maximumWidth, configuration_.maximumWidth);
+            fillEmptyLimit(effectiveDescription.maximumHeight, configuration_.maximumHeight);
         }
 
         record.width  = description.width != 0 ? description.width : configuration_.width;
@@ -337,7 +327,7 @@ private:
         catch (const std::bad_alloc &)
         {
             windows_.erase(nextWindowId_);
-            reportError(error, WindowError::CreationFailed);
+            util::setModuleError(error, WindowError::CreationFailed);
             return invalidWindow;
         }
         // Pure has-flag semantics: the caller's capacity is used only when
@@ -366,41 +356,26 @@ private:
                                     && effectiveDescription.minimumWidth > effectiveDescription.maximumWidth)
                                             || (effectiveDescription.maximumHeight != 0
                                     && effectiveDescription.minimumHeight > effectiveDescription.maximumHeight);
-        if (effectiveDescription.minimumWidth != 0)
-        {
-            record.width = std::max(record.width, effectiveDescription.minimumWidth);
-        }
-        if (effectiveDescription.maximumWidth != 0)
-        {
-            record.width = std::min(record.width, effectiveDescription.maximumWidth);
-        }
-        if (effectiveDescription.minimumHeight != 0)
-        {
-            record.height = std::max(record.height, effectiveDescription.minimumHeight);
-        }
-        if (effectiveDescription.maximumHeight != 0)
-        {
-            record.height = std::min(record.height, effectiveDescription.maximumHeight);
-        }
+        clampSizeToLimits(record, record.width, record.height);
         if (record.width == 0 || record.height == 0 || record.width > maximumDimension
             || record.height > maximumDimension
             || static_cast<std::size_t>(record.width) > maximumPixels / record.height || invalidLimits)
         {
             windows_.erase(nextWindowId_);
-            reportError(error, WindowError::CreationFailed);
+            util::setModuleError(error, WindowError::CreationFailed);
             return invalidWindow;
         }
 
         if (!activeBackend_->createWindow(record, effectiveDescription))
         {
             windows_.erase(nextWindowId_);
-            reportError(error, WindowError::CreationFailed);
+            util::setModuleError(error, WindowError::CreationFailed);
             return invalidWindow;
         }
 
         const WindowHandle id = record.id;
         ++nextWindowId_;
-        reportError(error, WindowError::None);
+        util::setModuleError(error, WindowError::None);
         return id;
     }
 
@@ -461,14 +436,7 @@ private:
         {
             return false;
         }
-        if (record->minimumWidth != 0)
-            width = std::max(width, record->minimumWidth);
-        if (record->minimumHeight != 0)
-            height = std::max(height, record->minimumHeight);
-        if (record->maximumWidth != 0)
-            width = std::min(width, record->maximumWidth);
-        if (record->maximumHeight != 0)
-            height = std::min(height, record->maximumHeight);
+        clampSizeToLimits(*record, width, height);
         return activeBackend_->setSize(*record, width, height);
     }
 
@@ -871,19 +839,19 @@ private:
         const WindowRecord *record = recordFor(window);
         if (record == nullptr || record->headlessRgba.empty())
         {
-            reportError(error, WindowError::Unsupported);
+            util::setModuleError(error, WindowError::Unsupported);
             return false;
         }
         if (filePath == nullptr)
         {
-            reportError(error, WindowError::CreationFailed);
+            util::setModuleError(error, WindowError::CreationFailed);
             return false;
         }
         const std::uint32_t width  = record->framebufferWidth;
         const std::uint32_t height = record->framebufferHeight;
         if (static_cast<std::size_t>(width) > std::numeric_limits<std::size_t>::max() / 4)
         {
-            reportError(error, WindowError::CreationFailed);
+            util::setModuleError(error, WindowError::CreationFailed);
             return false;
         }
         const std::size_t stride = static_cast<std::size_t>(width) * 4;
@@ -892,10 +860,10 @@ private:
             : util::writePpmRgba(filePath, width, height, record->headlessRgba.data(), stride, false, false);
         if (!written)
         {
-            reportError(error, WindowError::CreationFailed);
+            util::setModuleError(error, WindowError::CreationFailed);
             return false;
         }
-        reportError(error, WindowError::None);
+        util::setModuleError(error, WindowError::None);
         return true;
     }
 

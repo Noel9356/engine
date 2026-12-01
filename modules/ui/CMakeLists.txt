@@ -60,15 +60,11 @@ add_library(
     source/ui_fonts_style.cpp
 )
 
-target_compile_definitions(
-    engine_module_ui
-    PRIVATE ENGINE_UI_MODULE_VERSION="0.1.0"
-)
-
 target_link_libraries(
     engine_module_ui
     PRIVATE engine_kernel
             engine_ui_capabilities
+            engine_util_types
             Threads::Threads
 )
 

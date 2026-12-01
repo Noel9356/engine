@@ -100,11 +100,6 @@ add_library(
     source/backend/headless/headless_window_backend.cpp
 )
 
-target_compile_definitions(
-    engine_module_window
-    PRIVATE ENGINE_WINDOW_MODULE_VERSION="0.1.0"
-)
-
 option(
     ENGINE_WINDOW_HEADLESS_VULKAN
     "Headless window backend reports a Vulkan surface (VK_EXT_headless_surface)"

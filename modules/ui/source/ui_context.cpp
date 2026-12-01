@@ -28,6 +28,10 @@ namespace backend
 
 #if defined(ENGINE_UI_BACKEND_IMGUI)
 
+// Ini path pinned when save_window_layout is on and neither the context nor
+// the module configuration names a file; ImGui's own default name.
+constexpr const char *defaultIniFilename = "imgui.ini";
+
 UiContextRecord *findContext(UiModuleState &state, UiContextHandle handle) noexcept
 {
     const auto iterator = state.contexts.find(handle);
@@ -291,10 +295,10 @@ static bool resolveIniPolicy(UiContextRecord &record, const UiModuleState &state
     }
     else
     {
-        // save_window_layout=true and no explicit path: pin ImGui's default
-        // name ("imgui.ini") in the record, where it stays owned and alive
-        // for the context's lifetime.
-        record.iniFilenameStorage = "imgui.ini";
+        // save_window_layout=true and no explicit path: pin the default name
+        // in the record, where it stays owned and alive for the context's
+        // lifetime.
+        record.iniFilenameStorage = defaultIniFilename;
     }
 
     io.IniFilename = record.iniFilenameStorage.c_str();
@@ -307,19 +311,19 @@ static bool resolveIniPolicy(UiContextRecord &record, const UiModuleState &state
 // thread for all.
 UiContextHandle createContext(UiModuleState &state, const UiContextDescription *description, UiError *error)
 {
-    setError(error, UiError::None);
+    setModuleError(error, UiError::None);
 
     const std::thread::id currentThread = std::this_thread::get_id();
     if (state.hasOwnerThread && state.ownerThread != currentThread)
     {
-        setError(error, UiError::WrongThread);
+        setModuleError(error, UiError::WrongThread);
         return invalidUiContext;
     }
 
     UiContextDescription resolved{};
     if (!resolveContextDescription(description, resolved, state))
     {
-        setError(error, UiError::InvalidDescription);
+        setModuleError(error, UiError::InvalidDescription);
         return invalidUiContext;
     }
 
@@ -332,7 +336,7 @@ UiContextHandle createContext(UiModuleState &state, const UiContextDescription *
     const UiContextHandle handle = state.nextContext++;
     if (handle == invalidUiContext)
     {
-        setError(error, UiError::CreationFailed);
+        setModuleError(error, UiError::CreationFailed);
         return invalidUiContext;
     }
 
@@ -351,12 +355,12 @@ UiContextHandle createContext(UiModuleState &state, const UiContextDescription *
         // Allocation failures (an oversized reserve trips length_error, OOM
         // trips bad_alloc) must not escape the capability boundary; the
         // unique_ptr unwinds the half-built record.
-        setError(error, UiError::CreationFailed);
+        setModuleError(error, UiError::CreationFailed);
         return invalidUiContext;
     }
     if (record->native == nullptr)
     {
-        setError(error, UiError::CreationFailed);
+        setModuleError(error, UiError::CreationFailed);
         return invalidUiContext;
     }
     makeCurrent(*record);
@@ -393,7 +397,7 @@ UiContextHandle createContext(UiModuleState &state, const UiContextDescription *
     {
         // The map insert can throw; report it as a creation failure instead
         // of letting the exception cross the capability boundary.
-        setError(error, UiError::CreationFailed);
+        setModuleError(error, UiError::CreationFailed);
         return invalidUiContext;
     }
 
@@ -403,13 +407,13 @@ UiContextHandle createContext(UiModuleState &state, const UiContextDescription *
         (void)iterator;
         if (!inserted)
         {
-            setError(error, UiError::CreationFailed);
+            setModuleError(error, UiError::CreationFailed);
             return invalidUiContext;
         }
     }
     catch (...)
     {
-        setError(error, UiError::CreationFailed);
+        setModuleError(error, UiError::CreationFailed);
         return invalidUiContext;
     }
     state.ownerThread    = currentThread;
@@ -435,21 +439,21 @@ void destroyContext(UiModuleState &state, UiContextHandle handle)
 // clears the previous frame's draw data, and calls ImGui::NewFrame().
 bool beginFrame(UiModuleState &state, UiContextHandle handle, const UiFrameDescription *description, UiError *error)
 {
-    setError(error, UiError::None);
+    setModuleError(error, UiError::None);
     if (description == nullptr || !validFrameDescription(*description))
     {
-        setError(error, UiError::InvalidDescription);
+        setModuleError(error, UiError::InvalidDescription);
         return false;
     }
     UiContextRecord *record = findContext(state, handle);
     if (record == nullptr)
     {
-        setError(error, UiError::InvalidHandle);
+        setModuleError(error, UiError::InvalidHandle);
         return false;
     }
     if (record->frameActive)
     {
-        setError(error, UiError::FrameAlreadyActive);
+        setModuleError(error, UiError::FrameAlreadyActive);
         return false;
     }
     makeCurrent(*record);
@@ -465,7 +469,7 @@ bool beginFrame(UiModuleState &state, UiContextHandle handle, const UiFrameDescr
     // when the atlas cannot be built.
     if (!io.Fonts->IsBuilt() && !io.Fonts->Build())
     {
-        setError(error, UiError::CreationFailed);
+        setModuleError(error, UiError::CreationFailed);
         return false;
     }
     clearDrawData(*record);
@@ -479,16 +483,16 @@ bool beginFrame(UiModuleState &state, UiContextHandle handle, const UiFrameDescr
 // when a configured maximum was exceeded.
 bool endFrame(UiModuleState &state, UiContextHandle handle, UiError *error)
 {
-    setError(error, UiError::None);
+    setModuleError(error, UiError::None);
     UiContextRecord *record = findContext(state, handle);
     if (record == nullptr)
     {
-        setError(error, UiError::InvalidHandle);
+        setModuleError(error, UiError::InvalidHandle);
         return false;
     }
     if (!record->frameActive)
     {
-        setError(error, UiError::FrameNotActive);
+        setModuleError(error, UiError::FrameNotActive);
         return false;
     }
     makeCurrent(*record);
@@ -496,7 +500,7 @@ bool endFrame(UiModuleState &state, UiContextHandle handle, UiError *error)
     record->frameActive = false;
     if (!copyDrawData(*record))
     {
-        setError(error, UiError::CapacityExceeded);
+        setModuleError(error, UiError::CapacityExceeded);
         return false;
     }
     return true;

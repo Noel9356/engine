@@ -69,7 +69,8 @@ The table maps each file to its role in the pipeline.
 | `include/engine/input_actions/capabilities.hpp` | Public capability types: ABI constant, handles, event/control/action enums, description and state structs, and the function-pointer vtable. |
 | `source/input_actions.cpp` | The module entry point: `InputActionsModule` wires the cooperating pieces together, serializes capability calls with one mutex, binds the C capability vtable, and exports the module entry table. |
 | `source/internal.hpp` | Shared private declarations: `TouchState`, `DeviceState`, `ControlKey`, `ControlKeyHash`, and the analog/touch control classifiers used by the registry and the evaluator. |
-| `source/configuration.hpp` | Header-only `InputActionsConfiguration` aggregate plus the loader that reads `[input_actions]` keys from `ParticipantContext` with range validation. |
+| `source/configuration.hpp` | `InputActionsConfiguration` aggregate: the cap and shaping values with their built-in defaults. |
+| `source/configuration.cpp` | The loader that reads `[input_actions]` keys from `ParticipantContext` with range validation (shared readers, stderr warnings on invalid values). |
 | `source/device_state.hpp` / `source/device_state.cpp` | `DeviceStateRegistry`: per-device control snapshots, raw event ingestion, touch-contact lookup, per-frame delta reset. |
 | `source/context_registry.hpp` / `source/context_registry.cpp` | `ContextRegistry`: contexts, actions, bindings, handle allocation, ordered iteration, name-uniqueness tracking. |
 | `source/window_adapter.hpp` / `source/window_adapter.cpp` | `feedWindowEvent` translator from `window::WindowEvent` to `InputEvent`(s). |
@@ -115,7 +116,7 @@ Touch events maintain each contact's normalized position, per-frame delta, press
 
 ### Binding rules
 
-`bindAction` validates the control enum, finite scalars, deadzone in [-1, 1), exponent in (0, 8], and the per-type component rules.
+`bindAction` validates the control enum, finite scalars, deadzone in [-1, 1), exponent in (0, `maximum_response_exponent`], and the per-type component rules.
 
 Button actions accept only digital controls with component 0 (`TouchContact` is digital; touch position/delta/pressure, gamepad axes, and mouse position are analog). Axis1D requires component 0, and Axis2D accepts components 0 and 1.
 

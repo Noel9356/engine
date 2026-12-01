@@ -12,14 +12,6 @@ namespace engine::input_actions
 namespace internal
 {
 
-namespace
-{
-// Clamps the magnitude of an accumulated mouse delta/wheel value to keep a
-// runaway producer from producing NaNs via float overflow. The +/-1e6 bound
-// matches the documented cap.
-constexpr float kAccumulatorCap = 1.0e6f;
-} // namespace
-
 template <typename Map, typename Value>
 bool DeviceStateRegistry::upsertControl(DeviceState &device, Map &controls, std::uint32_t code, Value value)
 {
@@ -90,12 +82,14 @@ bool DeviceStateRegistry::feedEvent(const InputEvent &event)
         // axes are signed and trigger axes are unipolar [0, 1].
         return upsertControl(device, device.gamepadAxes, event.code, std::clamp(event.value, -1.0f, 1.0f));
     case InputEventKind::MouseDelta:
-        device.mouseDelta[0] = std::clamp(device.mouseDelta[0] + event.value, -kAccumulatorCap, kAccumulatorCap);
-        device.mouseDelta[1] = std::clamp(device.mouseDelta[1] + event.secondaryValue, -kAccumulatorCap, kAccumulatorCap);
+        // Accumulators clamp at the configured ceiling so a runaway producer
+        // cannot reach float overflow (which would produce NaNs).
+        device.mouseDelta[0] = accumulate(device.mouseDelta[0], event.value);
+        device.mouseDelta[1] = accumulate(device.mouseDelta[1], event.secondaryValue);
         return true;
     case InputEventKind::MouseWheel:
-        device.mouseWheel[0] = std::clamp(device.mouseWheel[0] + event.value, -kAccumulatorCap, kAccumulatorCap);
-        device.mouseWheel[1] = std::clamp(device.mouseWheel[1] + event.secondaryValue, -kAccumulatorCap, kAccumulatorCap);
+        device.mouseWheel[0] = accumulate(device.mouseWheel[0], event.value);
+        device.mouseWheel[1] = accumulate(device.mouseWheel[1], event.secondaryValue);
         return true;
     case InputEventKind::MousePosition:
         // Absolute cursor position; stored verbatim (caller-chosen units).
@@ -112,6 +106,13 @@ bool DeviceStateRegistry::feedEvent(const InputEvent &event)
         break;
     }
     return false;
+}
+
+// Adds one event sample to a per-frame accumulator, clamped to the
+// configured +/-maximum_accumulated_delta ceiling.
+float DeviceStateRegistry::accumulate(float accumulated, float sample) const
+{
+    return std::clamp(accumulated + sample, -config_.maximumAccumulatedDelta, config_.maximumAccumulatedDelta);
 }
 
 bool DeviceStateRegistry::handleTouch(DeviceState &device, const InputEvent &event)

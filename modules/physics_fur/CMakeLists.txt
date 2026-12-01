@@ -15,10 +15,6 @@ add_library(
     source/lod_bands.cpp
 )
 
-target_compile_definitions(
-    engine_module_physics_fur
-    PRIVATE ENGINE_PHYSICS_FUR_MODULE_VERSION="0.1.0"
-)
 
 target_link_libraries(
     engine_module_physics_fur

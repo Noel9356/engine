@@ -18,10 +18,6 @@ add_library(
     source/pbr.cpp
 )
 
-target_compile_definitions(
-    engine_module_pbr
-    PRIVATE ENGINE_PBR_MODULE_VERSION="0.1.0"
-)
 
 target_link_libraries(
     engine_module_pbr

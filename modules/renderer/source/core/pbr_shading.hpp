@@ -145,7 +145,7 @@ ENGINE_SHADING_INLINE glm::vec3 pbrShade(const glm::vec3 &normal, const glm::vec
     const glm::vec3 &cameraPosition, const glm::vec3 &lightDirection, const glm::vec3 &sunRadiance,
     const glm::vec3 &ambientSky, const glm::vec3 &ambientGround, const glm::vec3 &albedo, float metallic,
     float roughness, float ambientOcclusion, const PreparedDirectLight *directLights,
-    std::uint32_t directLightCount, const PreparedGiProbeGrid *giGrid = nullptr, [[maybe_unused]] float opacity = 1.0f,
+    std::uint32_t directLightCount, const PreparedProbeGrid *giGrid = nullptr, [[maybe_unused]] float opacity = 1.0f,
     float sheenFactor = 0.0f, const GiAmbientSample *giSample = nullptr, float envSpecularScale = 1.0f,
     glm::vec3 *outEnvSpecular = nullptr)
 {

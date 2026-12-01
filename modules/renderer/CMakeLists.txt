@@ -244,10 +244,6 @@ target_include_directories(
         "${CMAKE_CURRENT_SOURCE_DIR}/source/backend/vulkan"
 )
 
-target_compile_definitions(
-    engine_module_renderer
-    PRIVATE ENGINE_RENDERER_MODULE_VERSION="0.1.0"
-)
 
 if(CMAKE_CXX_COMPILER_ID
    MATCHES

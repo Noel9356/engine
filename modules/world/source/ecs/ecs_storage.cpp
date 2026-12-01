@@ -571,10 +571,6 @@ struct Storage::Impl
         }
     };
     std::unordered_map<std::vector<ComponentId>, std::uint32_t, ArchetypeSigHash> archetypeMap;
-
-    // Bumped on every structural change; not read anywhere yet (reserved for
-    // cache invalidation).
-    std::uint64_t                            structuralVersion = 0;
     std::unordered_map<QueryId, QueryRecord> queries;
     QueryId                                  nextQuery  = 1;
     std::uint32_t                            aliveCount = 0;
@@ -758,7 +754,6 @@ bool Storage::destroyEntity(Entity entity, StorageError *error)
     }
     Impl::EntityLocation &location = impl_->entities[slot];
     impl_->eraseAt(location.archetype, location.chunk, location.row);
-    ++impl_->structuralVersion;
     location.alive     = false;
     location.archetype = location.chunk = location.row = invalidIndex;
     if (location.generation == std::numeric_limits<std::uint32_t>::max())
@@ -846,7 +841,6 @@ bool Storage::addComponent(Entity entity, ComponentId component, const void *ini
             targetChunk,
             targetRow);
         impl_->eraseAt(location.archetype, location.chunk, location.row);
-        ++impl_->structuralVersion;
         location.archetype = targetIndex;
         location.chunk     = targetChunk;
         location.row       = targetRow;
@@ -908,7 +902,6 @@ bool Storage::removeComponent(Entity entity, ComponentId component, StorageError
             targetChunk,
             targetRow);
         impl_->eraseAt(location.archetype, location.chunk, location.row);
-        ++impl_->structuralVersion;
         location.archetype = targetIndex;
         location.chunk     = targetChunk;
         location.row       = targetRow;
@@ -1017,8 +1010,12 @@ QueryId Storage::createQuery(const QueryDescription &description, StorageError *
                 query.matches.push_back(std::move(match));
             }
         }
+        // Probe past retired ids the same way the world/command-buffer
+        // registries do: a wrapped-around id must never silently land on a
+        // live query. liveCount + 2 candidates guarantee a free one (at most
+        // liveCount are live and at most one is the invalid sentinel).
         QueryId id = invalidQuery;
-        for (std::size_t attempt = 0; attempt <= impl_->queries.size(); ++attempt)
+        for (std::size_t attempt = 0; attempt < impl_->queries.size() + 2u; ++attempt)
         {
             const QueryId candidate = impl_->nextQuery++;
             if (candidate != invalidQuery && !impl_->queries.contains(candidate))

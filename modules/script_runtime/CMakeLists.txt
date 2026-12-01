@@ -91,10 +91,6 @@ add_library(
     source/script_runtime.cpp
     source/lua_sandbox.cpp
 )
-target_compile_definitions(
-    engine_module_script_runtime
-    PRIVATE ENGINE_SCRIPT_RUNTIME_MODULE_VERSION="0.1.0"
-)
 target_link_libraries(
     engine_module_script_runtime
     PRIVATE engine_kernel

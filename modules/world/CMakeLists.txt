@@ -39,8 +39,6 @@ add_library(
 target_compile_definitions(
     engine_module_world
     PRIVATE ENGINE_WORLD_EMBEDDED=1
-            ENGINE_ECS_MODULE_VERSION="0.1.0"
-            ENGINE_ENTITY_WORLD_MODULE_VERSION="0.1.0"
 )
 target_link_libraries(
     engine_module_world

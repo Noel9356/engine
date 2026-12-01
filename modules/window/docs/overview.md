@@ -152,7 +152,7 @@ The tracked key set covers the letters, digits, arrows, modifiers, and the navig
 
 The platform host (for example, an Android or iOS application layer) submits one `TouchEventDescription` for each contact phase. Coordinates are normalized to [0, 1] relative to the window's drawable area, with the origin at the top-left; pressure is normalized to [0, 1].
 
-A `(device, touchId)` pair identifies a contact from `Began` until `Ended` or `Cancelled`. Each window tracks at most `maximumTouchContactsPerWindow` (256) active contacts; invalid values, duplicate begins, excess contacts, and moves/ends for unknown contacts are rejected.
+A `(device, touchId)` pair identifies a contact from `Began` until `Ended` or `Cancelled`. Each window tracks at most `window.maximum_touch_contacts` (256 by default) active contacts; invalid values, duplicate begins, excess contacts, and moves/ends for unknown contacts are rejected.
 
 Touch-move events for the same contact coalesce while preserving accumulated normalized deltas. The current desktop GLFW backend has no native touch callback; the same ingress is available to a mobile host.
 

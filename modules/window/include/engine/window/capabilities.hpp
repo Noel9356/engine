@@ -34,6 +34,8 @@ using WindowHandle = std::uint32_t;
 
 inline constexpr WindowHandle invalidWindow = 0;
 inline constexpr std::uint32_t invalidTouchId = 0xffffffffu;
+// Built-in per-window touch-contact ceiling; [window] maximum_touch_contacts
+// overrides it per window (see WindowLimits in the module backend).
 inline constexpr std::uint32_t maximumTouchContactsPerWindow = 256u;
 
 // Error codes for fallible calls. Unsupported marks operations the active

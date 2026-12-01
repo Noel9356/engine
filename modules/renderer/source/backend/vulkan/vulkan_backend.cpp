@@ -83,14 +83,14 @@ bool sameEnvironment(const pbr::PbrEnvironment &left, const pbr::PbrEnvironment 
         && left.toneMapping == right.toneMapping;
 }
 
-bool sameProbeGrid(const GiProbeGrid &grid, const ProbeGridUniformData &packed,
+bool sameProbeGrid(const ProbeGrid &grid, const ProbeGridUniformData &packed,
     const std::vector<float> &packedRecords)
 {
     if (!grid.valid())
     {
         return packed.level1Meta[3] == 0.0f && packedRecords.empty();
     }
-    const radiance_cache::GiProbeHeader &header = grid.header;
+    const radiance_cache::RadianceProbeHeader &header = grid.header;
     if (packed.centerSpacing[0] != header.gridCenter[0] || packed.centerSpacing[1] != header.gridCenter[1]
         || packed.centerSpacing[2] != header.gridCenter[2] || packed.centerSpacing[3] != header.level0Spacing
         || packed.level0Meta[0] != static_cast<float>(header.level0Dimensions[0])
@@ -101,14 +101,14 @@ bool sameProbeGrid(const GiProbeGrid &grid, const ProbeGridUniformData &packed,
         || packed.countMeta[1] != static_cast<float>(header.directionResolution)
         || packed.countMeta[2] != static_cast<float>(header.level0ProbeOffset)
         || packed.countMeta[3] != static_cast<float>(header.level1ProbeOffset)
-        || packedRecords.size() != static_cast<std::size_t>(grid.probeCount) * giProbeRecordFloats)
+        || packedRecords.size() != static_cast<std::size_t>(grid.probeCount) * probeGridRecordFloats)
     {
         return false;
     }
     for (std::uint32_t index = 0; index < grid.probeCount; ++index)
     {
-        const radiance_cache::GiProbe &probe = grid.probes[index];
-        const float                   *record = packedRecords.data() + static_cast<std::size_t>(index) * giProbeRecordFloats;
+        const radiance_cache::RadianceProbe &probe = grid.probes[index];
+        const float                   *record = packedRecords.data() + static_cast<std::size_t>(index) * probeGridRecordFloats;
         if (record[0] != probe.position[0] || record[1] != probe.position[1] || record[2] != probe.position[2]
             || record[3] != probe.validity)
         {
@@ -833,7 +833,7 @@ void VulkanBackend::setDirectLights(const direct_lighting::DirectLight *lights, 
 // validity, then the 27 SH2 floats plus one pad - the exact layout the
 // ProbeData block in shaders/mesh.frag walks). The per-slot probe storage
 // buffers are refreshed lazily at their next beginFrame.
-void VulkanBackend::setProbeGrid(const GiProbeGrid &grid)
+void VulkanBackend::setProbeGrid(const ProbeGrid &grid)
 {
     if (!probeGridDirty_ && sameProbeGrid(grid, packedProbeGrid_, packedProbeRecords_))
     {
@@ -844,7 +844,7 @@ void VulkanBackend::setProbeGrid(const GiProbeGrid &grid)
     packedProbeRecords_.clear();
     if (grid.valid())
     {
-        const radiance_cache::GiProbeHeader &header = grid.header;
+        const radiance_cache::RadianceProbeHeader &header = grid.header;
         // The shader consumes the header without the checks the CPU twin
         // runs (buildProbeLevels); giProbeHeaderUsable is that shared
         // predicate (all three dimensions of both levels >= 2, level 0
@@ -873,10 +873,10 @@ void VulkanBackend::setProbeGrid(const GiProbeGrid &grid)
         packedProbeGrid_.countMeta[2]     = static_cast<float>(header.level0ProbeOffset);
         packedProbeGrid_.countMeta[3]     = static_cast<float>(header.level1ProbeOffset);
 
-        packedProbeRecords_.reserve(static_cast<std::size_t>(grid.probeCount) * giProbeRecordFloats);
+        packedProbeRecords_.reserve(static_cast<std::size_t>(grid.probeCount) * probeGridRecordFloats);
         for (std::uint32_t index = 0; index < grid.probeCount; ++index)
         {
-            const radiance_cache::GiProbe &probe = grid.probes[index];
+            const radiance_cache::RadianceProbe &probe = grid.probes[index];
             packedProbeRecords_.push_back(probe.position[0]);
             packedProbeRecords_.push_back(probe.position[1]);
             packedProbeRecords_.push_back(probe.position[2]);

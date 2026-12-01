@@ -25,6 +25,7 @@
 #include <engine/kernel/task_scheduler.hpp>
 #include <engine/pbr/capabilities.hpp>
 #include <engine/renderer/device_profile.hpp>
+#include <engine/renderer/lighting_module_support.hpp>
 #include <engine/util/hardware_info.hpp>
 #include <engine/util/ppm.hpp>
 #include "radiance_cache_internal.hpp"
@@ -52,7 +53,7 @@ namespace
 {
 
 // Writes an error code through an optional out-parameter.
-void setError(GiError *output, GiError value)
+void setError(RadianceError *output, RadianceError value)
 {
     if (output != nullptr)
     {
@@ -71,7 +72,7 @@ glm::mat4 makeTransform(const float *columnMajor16)
 // all scale together, because the budget covers the WHOLE evaluate -
 // scaling only one stage leaves the fixed share (probes, gathers, captures)
 // unbounded and the budget meaningless.
-void applyGovernorToBudgets(GiPipelineState &state)
+void applyGovernorToBudgets(RcPipelineState &state)
 {
     if (state.settings.lightingUpdateBudgetMilliseconds <= 0.0 || state.governorScale >= 1.0)
     {
@@ -130,7 +131,7 @@ void applyGovernorToBudgets(GiPipelineState &state)
 // derives its scale from the host's logical processor count, which this
 // module queries once at construction.
 
-void applySettingsToState(const GiSettings &settings, GiPipelineState &state, float autoScale)
+void applySettingsToState(const RcSettings &settings, RcPipelineState &state, float autoScale)
 {
     state.settings = settings;
     const float scale = settings.quality == 0 ? autoScale : qualityScale(settings.quality, 0u);
@@ -226,9 +227,23 @@ public:
         }
         context_ = nullptr;
         std::lock_guard<std::mutex> lock(moduleMutex_);
-        state_.surfaces.clear();
-        surfaceIndexByHandle_.clear();
+        state_.registry.clear();
         state_.cardRefs.clear();
+        // The flat-texel prefix and the per-surface card bases follow the
+        // cleared flat card list, and the caustics scratch (transmitters,
+        // emission plan, staged deposits) is dropped with the rest.
+        state_.cardTexelOffsets.clear();
+        state_.totalCardTexels = 0;
+        state_.scratchCausticTransmitters.clear();
+        state_.scratchCausticEmissiveCards.clear();
+        state_.scratchCausticEmissivePrefix.clear();
+        state_.scratchCausticSources.clear();
+        state_.scratchCausticSourcePhotons.clear();
+        state_.scratchCausticConeLights.clear();
+        state_.scratchCausticChunks.clear();
+        state_.scratchCausticChunksUsed = 0;
+        state_.scratchCausticFrame.clear();
+        state_.scratchCausticTouched.clear();
         state_.tlas.clear();
         state_.tlasSurfaces.clear();
         state_.hasView          = false;
@@ -238,8 +253,8 @@ public:
         // snapshots published below report an empty cache instead of the
         // last lit frame under a bumped version. A restart rebuilds every
         // one of them from the configuration.
-        state_.level0                       = GiProbeLevel{};
-        state_.level1                       = GiProbeLevel{};
+        state_.level0                       = RcProbeLevel{};
+        state_.level1                       = RcProbeLevel{};
         state_.probeDirections.clear();
         state_.probeDirectionWeights.clear();
         state_.probeDirectionBasis.clear();
@@ -253,9 +268,10 @@ public:
         state_.screenProbeWidth         = 0;
         state_.screenProbeHeight        = 0;
         state_.gatherHasHistory         = false;
-        state_.sceneDirty               = true;
+        state_.staticFrames.sceneDirty               = true;
         state_.causticTransmittersDirty = true;
         state_.causticEmissiveCardsDirty = true;
+        state_.causticsSnapshotDirty     = true;
         publishSnapshotLocked();
         publishGatherSnapshotLocked();
         // The caustics read snapshot follows the same stop semantics as the
@@ -263,6 +279,7 @@ public:
         // sampling between stops sees no caustic state instead of the last
         // deposited frame's.
         publishCausticsSnapshotLocked();
+        state_.causticsSnapshotDirty = false;
     }
 
     void *capabilityPointerFor(const std::string &name) override
@@ -292,30 +309,30 @@ private:
     void assignCapabilityPointers()
     {
         capability_.self        = this;
-        capability_.createSurface = [](void *self, const GiSurfaceDescription *description, GiError *error)
+        capability_.createSurface = [](void *self, const RadianceSurfaceDescription *description, RadianceError *error)
         { return static_cast<RadianceCacheModule *>(self)->createSurfaceImpl(description, error); };
-        capability_.updateSurface = [](void *self, GiSurfaceHandle surface, const GiSurfaceDescription *description,
-                                      GiError *error)
+        capability_.updateSurface = [](void *self, RadianceSurfaceHandle surface, const RadianceSurfaceDescription *description,
+                                      RadianceError *error)
         { return static_cast<RadianceCacheModule *>(self)->updateSurfaceImpl(surface, description, error); };
-        capability_.updateSurfaceTransform = [](void *self, GiSurfaceHandle surface, const float *transform)
+        capability_.updateSurfaceTransform = [](void *self, RadianceSurfaceHandle surface, const float *transform)
         { return static_cast<RadianceCacheModule *>(self)->updateSurfaceTransformImpl(surface, transform); };
-        capability_.destroySurface = [](void *self, GiSurfaceHandle surface)
+        capability_.destroySurface = [](void *self, RadianceSurfaceHandle surface)
         { return static_cast<RadianceCacheModule *>(self)->destroySurfaceImpl(surface); };
         capability_.setView = [](void *self, const float *viewProjection, const float *cameraPosition)
         { return static_cast<RadianceCacheModule *>(self)->setViewImpl(viewProjection, cameraPosition); };
-        capability_.evaluate = [](void *self, double deltaSeconds, GiError *error)
+        capability_.evaluate = [](void *self, double deltaSeconds, RadianceError *error)
         { return static_cast<RadianceCacheModule *>(self)->evaluateImpl(deltaSeconds, error); };
         capability_.copyProbes = [](void                          *self,
-                                  GiProbe                        *output,
+                                  RadianceProbe                        *output,
                                   std::uint32_t                   capacity,
-                                  GiProbeHeader                  *outHeader,
+                                  RadianceProbeHeader                  *outHeader,
                                   std::uint64_t                  *outVersion)
         { return static_cast<RadianceCacheModule *>(self)->copyProbesImpl(output, capacity, outHeader, outVersion); };
-        capability_.statistics = [](void *self, GiStatistics *outStatistics)
+        capability_.statistics = [](void *self, RadianceStatistics *outStatistics)
         { return static_cast<RadianceCacheModule *>(self)->statisticsImpl(outStatistics); };
-        capability_.resolveProfile = [](void *self, const renderer::DeviceProfile *device, GiProfile *outProfile)
+        capability_.resolveProfile = [](void *self, const renderer::DeviceProfile *device, RadianceProfile *outProfile)
         { return static_cast<RadianceCacheModule *>(self)->resolveProfileImpl(device, outProfile); };
-        capability_.debugExport = [](void *self, GiDebugView view, const char *filePath, GiError *error)
+        capability_.debugExport = [](void *self, RadianceDebugView view, const char *filePath, RadianceError *error)
         { return static_cast<RadianceCacheModule *>(self)->debugExportImpl(view, filePath, error); };
         capability_.sampleCausticsIrradiance
             = [](void *self, const float *position, const float *normal, float *outIrradiance)
@@ -335,42 +352,18 @@ private:
 
     void readConfigurationLocked()
     {
-        GiSettings settings;
-        auto integer = [&](const char *key, std::int64_t fallback, std::int64_t minimum, std::int64_t maximum)
-        {
-            const auto value = context_->configurationIntegerInSection("radiance_cache", key);
-            if (!value.has_value() || *value < minimum || *value > maximum)
-            {
-                return fallback;
-            }
-            return *value;
-        };
-        auto floating = [&](const char *key, double fallback, double minimum, double maximum)
-        {
-            const auto value = context_->configurationFloatingInSection("radiance_cache", key);
-            if (!value.has_value() || !std::isfinite(*value) || *value < minimum || *value > maximum)
-            {
-                return fallback;
-            }
-            return *value;
-        };
-        auto boolean = [&](const char *key, bool fallback)
-        {
-            const auto value = context_->configurationBooleanInSection("radiance_cache", key);
-            return value.has_value() ? *value : fallback;
-        };
-        auto environmentVector = [&](const char *key, glm::vec3 fallback, bool nonNegative)
-        {
-            const auto values = context_->configurationFloatingArrayInSection("radiance_cache", key);
-            if (values.size() != 3 || !std::isfinite(values[0]) || !std::isfinite(values[1])
-                || !std::isfinite(values[2]) || (nonNegative && (values[0] < 0.0 || values[1] < 0.0
-                    || values[2] < 0.0)))
-            {
-                return fallback;
-            }
-            return glm::vec3(static_cast<float>(values[0]), static_cast<float>(values[1]),
-                static_cast<float>(values[2]));
-        };
+        RcSettings settings;
+        // The typed readers with the fallback / range contract come from the
+        // shared module-support kit (reflection_field reads its section through
+        // the same reader).
+        const lighting::ConfigSectionReader config{context_, "radiance_cache"};
+        const auto integer = [&config](const char *key, std::int64_t fallback, std::int64_t minimum,
+            std::int64_t maximum) { return config.integer(key, fallback, minimum, maximum); };
+        const auto floating = [&config](const char *key, double fallback, double minimum, double maximum)
+        { return config.floating(key, fallback, minimum, maximum); };
+        const auto boolean = [&config](const char *key, bool fallback) { return config.boolean(key, fallback); };
+        const auto environmentVector = [&config](const char *key, glm::vec3 fallback, bool nonNegative)
+        { return config.vector3(key, fallback, nonNegative); };
         settings.enabled                  = boolean("enabled", true);
         settings.skipUnchangedFrames      = boolean("skip_unchanged_frames", true);
         settings.quality                  = static_cast<std::uint32_t>(integer("quality", 3, 0, 4));
@@ -381,8 +374,13 @@ private:
         settings.texelsPerMeter           = static_cast<float>(floating("cards.texels_per_meter", 24.0, 1.0, 256.0));
         settings.maxTexelsPerCardAxis     = static_cast<std::uint32_t>(
             integer("cards.max_texels_per_card_axis", 128, 4, 512));
+        // The depth-layer bound is read before the layer count it clamps; its
+        // fallback matches config.toml and docs/configuration.md (the
+        // maxCardLayers constant is the hard range ceiling, not the default).
+        settings.cardDepthLayersMax       = static_cast<std::uint32_t>(
+            integer("cards.max_depth_layers", 4, 1, 8));
         settings.cardDepthLayers          = static_cast<std::uint32_t>(
-            integer("cards.depth_layers", 2, 1, static_cast<std::int64_t>(maxCardLayers)));
+            integer("cards.depth_layers", 2, 1, static_cast<std::int64_t>(settings.cardDepthLayersMax)));
         settings.maxTexelsPerSurface      = static_cast<std::uint64_t>(
             integer("cards.max_texels_per_surface", 524288, 4096, 8388608));
         settings.texelDepthTolerance     = static_cast<float>(
@@ -395,6 +393,8 @@ private:
             integer("lighting.indirect_texels_per_frame", 65536, 1024, 16777216));
         settings.indirectRaysPerTexel     = static_cast<std::uint32_t>(
             integer("lighting.indirect_rays_per_texel", 1, 1, 64));
+        settings.indirectSettlePasses     = static_cast<std::uint32_t>(
+            integer("lighting.indirect_settle_passes", 12, 1, 64));
         settings.sunShadows               = boolean("lighting.sun_shadows", true);
         settings.pointLightShadows        = boolean("lighting.point_light_shadows", false);
         settings.lightingUpdateSpeed      = static_cast<float>(floating("lighting.update_speed", 1.0, 0.05, 16.0));
@@ -433,6 +433,10 @@ private:
             static_cast<float>(floating("gather.screen_ray_distance_m", 20.0, 0.05, 64.0));
         settings.gatherScreenScale        = static_cast<std::uint32_t>(integer("gather.screen_scale", 8, 1, 64));
         settings.gatherRaysPerProbe       = static_cast<std::uint32_t>(integer("gather.rays_per_probe", 32, 1, 256));
+        settings.screenProbeResolution    = static_cast<std::uint32_t>(integer("gather.screen_probe_resolution",
+            defaultScreenProbeResolution,
+            static_cast<std::int64_t>(minProbeDirectionResolution),
+            static_cast<std::int64_t>(maxProbeDirectionResolution)));
         settings.gatherImportanceSampling = boolean("gather.importance_sampling", true);
         settings.gatherTemporalBlend      = static_cast<float>(floating("gather.temporal_blend", 0.85, 0.0, 0.99));
         settings.gatherProbeTemporalBlend = static_cast<float>(floating("gather.probe_temporal_blend", 0.9, 0.0, 0.99));
@@ -467,8 +471,7 @@ private:
         settings.debugIncludeAmbient      = boolean("debug.include_ambient", false);
         settings.continuousGather         = boolean("debug.continuous_gather", false);
         settings.exportGatherFrames       = static_cast<std::uint32_t>(integer("debug.export_gather_frames", 24, 1, 64));
-        settings.debugExportFieldPrefix =
-            context_->configurationStringInSection("radiance_cache", "debug.export_field_prefix").value_or("");
+        settings.debugExportFieldPrefix = config.text("debug.export_field_prefix", "");
         // Fallback environment (used when the optional pbr capability is
         // absent): the same defaults the renderer's built-in environment
         // carries, overridable so a headless consumer without pbr can still
@@ -508,17 +511,20 @@ private:
 
     // Settings that change capacity or layout (probe resolution, spacing,
     // card placement, debug resolution) rebuild the derived structures. Every
-    // structure whose inputs actually changed is rebuilt - the old code only
-    // built the probe levels once, so a live change of probes.direction_resolution
-    // left probe maps sized for the previous resolution.
+    // structure whose inputs actually changed is rebuilt, so a live change of
+    // probes.direction_resolution or gather.screen_probe_resolution rebuilds
+    // the direction tables and the maps sized for them.
     void rebuildPipelineAfterConfigChangeLocked()
     {
         applySettingsToState(settings_, state_, qualityScale(0u, processorCount_));
-        state_.registryCapacity = settings_.maxSurfaces;
+        state_.registry.capacity = settings_.maxSurfaces;
         const std::uint32_t resolution = std::max(settings_.probeDirectionResolution, 4u);
+        // The screen-probe map edge is structural too: the direction table and
+        // the persistent per-probe radiance maps are sized for it.
         const bool probesChanged = state_.probeDirections.empty() || resolution != builtDirectionResolution_
             || settings_.probeSpacing != builtProbeSpacing_ || settings_.probeLevel1SpacingFactor != builtLevel1Factor_
-            || settings_.probeClipDimension != builtProbeDimension_ || state_.level0.probes.empty();
+            || settings_.probeClipDimension != builtProbeDimension_ || state_.level0.probes.empty()
+            || settings_.screenProbeResolution != builtScreenProbeResolution_;
         if (probesChanged)
         {
             buildProbeDirectionTable(state_);
@@ -527,6 +533,7 @@ private:
             builtProbeSpacing_        = settings_.probeSpacing;
             builtLevel1Factor_        = settings_.probeLevel1SpacingFactor;
             builtProbeDimension_      = settings_.probeClipDimension;
+            builtScreenProbeResolution_ = settings_.screenProbeResolution;
             if (state_.hasView)
             {
                 snapProbeLevels(state_, state_.cameraPosition);
@@ -537,7 +544,7 @@ private:
         if (!(cardKey == builtCardKey_))
         {
             builtCardKey_ = cardKey;
-            for (GiSurface &surface : state_.surfaces)
+            for (RcSurface &surface : state_.registry.surfaces)
             {
                 placeSurfaceCards(state_.settings, surface);
             }
@@ -547,37 +554,36 @@ private:
         state_.screenProbeHeight = 0;
         state_.screenProbeRadiance.clear();
         state_.gatherHasHistory = false;
-        state_.sceneDirty       = true;
+        state_.staticFrames.sceneDirty       = true;
         state_.causticTransmittersDirty = true;
         state_.causticEmissiveCardsDirty = true;
+        // A card re-placement zeroed the receivers' caustic arrays, so the
+        // read snapshot must republish with the next evaluate.
+        state_.causticsSnapshotDirty = true;
         publishSnapshotLocked();
         publishGatherSnapshotLocked();
     }
 
     // ---- surface registry -----------------------------------------------------
 
-    // Handle -> index into state_.surfaces, maintained at every registry
+    // Handle -> index into state_.registry.surfaces, maintained at every registry
     // mutation under moduleMutex_. Dynamic surfaces re-look up their entry
     // every frame (updateSurfaceTransform), so the registry must answer in
     // O(1) at registry capacities in the tens of thousands, not scan the
     // vector. Destroy swaps the last surface into the hole (see
     // destroySurfaceImpl), which keeps the fix-up O(1) at the cost of a
     // registration order the consumers never observe - they hold handles.
-    std::uint32_t findSurfaceLocked(GiSurfaceHandle handle) const
+    std::uint32_t findSurfaceLocked(RadianceSurfaceHandle handle) const
     {
-        const auto found = surfaceIndexByHandle_.find(handle);
-        if (found == surfaceIndexByHandle_.end() || found->second >= state_.surfaces.size())
-        {
-            return 0xffffffffu;
-        }
-        return found->second;
+        return state_.registry.indexOf(handle);
     }
 
-    void applySurfaceDescriptionLocked(GiSurface &surface, const GiSurfaceDescription &description, GiError *error)
+    void applySurfaceDescriptionLocked(RcSurface &surface, const RadianceSurfaceDescription &description, RadianceError *error)
     {
-        GiSurfaceGeometry geometry;
-        buildSurfaceGeometry(geometry, description, settings_.maxTrianglesPerSurface, error);
-        if (error != nullptr && *error != GiError::None)
+        SceneSurfaceGeometry geometry;
+        buildSurfaceGeometry(geometry, description, settings_.maxTrianglesPerSurface,
+            RadianceError::InvalidDescription, error);
+        if (error != nullptr && *error != RadianceError::None)
         {
             return;
         }
@@ -593,9 +599,9 @@ private:
         surface.indexOfRefraction = std::clamp(
             std::isfinite(description.indexOfRefraction) ? description.indexOfRefraction : 1.5f, 1.0f, 64.0f);
         surface.flagBits = description.flagBits;
-        surface.excluded = (description.flagBits & giSurfaceFlagExcluded) != 0u;
-        surface.unlit    = (description.flagBits & giSurfaceFlagUnlit) != 0u;
-        surface.dynamic  = (description.flagBits & giSurfaceFlagDynamic) != 0u;
+        surface.excluded = (description.flagBits & radianceSurfaceFlagExcluded) != 0u;
+        surface.unlit    = (description.flagBits & radianceSurfaceFlagUnlit) != 0u;
+        surface.dynamic  = (description.flagBits & radianceSurfaceFlagDynamic) != 0u;
         surface.cards.clear();
         // A singular transform is rejected like any other malformed
         // description: the surface keeps the geometry it was built with and
@@ -604,7 +610,7 @@ private:
         {
             if (error != nullptr)
             {
-                *error = GiError::InvalidDescription;
+                *error = RadianceError::InvalidDescription;
             }
             return;
         }
@@ -614,18 +620,31 @@ private:
         placeSurfaceCards(state_.settings, surface);
     }
 
+    // The dirty flags every registry mutation shares (the flat card list's
+    // bookkeeping is the caller's job: the create path appends, every other
+    // path rebuilds).
+    void markRegistryChangedLocked()
+    {
+        state_.tlasDirty  = true;
+        state_.staticFrames.sceneDirty = true;
+        // Caustics source lists follow the registry (new transmitters, new
+        // emitters, changed emission), and the read snapshot's receiver set
+        // may have changed with it.
+        state_.causticTransmittersDirty = true;
+        state_.causticEmissiveCardsDirty = true;
+        state_.causticsSnapshotDirty = true;
+        ++state_.rasterSerial;
+        state_.causticsDecayFrames = std::max<std::uint32_t>(state_.causticsDecayFrames,
+            state_.settings.causticsDecayFrames);
+    }
+
+    // Registry mutations that can move or re-count cards anywhere in the
+    // flat list (update, destroy) rebuild it whole; configuration changes
+    // that re-place every surface's cards call rebuildCardRefs the same way.
     void registryChangedLocked()
     {
         rebuildCardRefs(state_);
-        state_.tlasDirty  = true;
-        state_.sceneDirty = true;
-        // Caustics source lists follow the registry (new transmitters, new
-        // emitters, changed emission).
-        state_.causticTransmittersDirty = true;
-        state_.causticEmissiveCardsDirty = true;
-        ++state_.gatherRasterSerial;
-        state_.causticsDecayFrames = std::max<std::uint32_t>(state_.causticsDecayFrames,
-            state_.settings.causticsDecayFrames);
+        markRegistryChangedLocked();
     }
 
     // Marks the probes around a changed world volume for a full retrace (the
@@ -646,52 +665,56 @@ private:
         markProbesNearVolume(state_, volumeMin, volumeMax);
     }
 
-    GiSurfaceHandle createSurfaceImpl(const GiSurfaceDescription *description, GiError *error)
+    RadianceSurfaceHandle createSurfaceImpl(const RadianceSurfaceDescription *description, RadianceError *error)
     {
         if (description == nullptr)
         {
-            setError(error, GiError::InvalidDescription);
-            return invalidGiSurface;
+            setError(error, RadianceError::InvalidDescription);
+            return invalidRadianceSurface;
         }
         std::lock_guard<std::mutex> lock(moduleMutex_);
         if (!validateDescription(*description))
         {
-            setError(error, GiError::InvalidDescription);
-            return invalidGiSurface;
+            setError(error, RadianceError::InvalidDescription);
+            return invalidRadianceSurface;
         }
-        if (state_.surfaces.size() >= state_.registryCapacity)
+        if (state_.registry.full() || state_.registry.nextHandle == static_cast<RadianceSurfaceHandle>(0xffffffffu))
         {
-            setError(error, GiError::CapacityReached);
-            return invalidGiSurface;
+            setError(error, RadianceError::CapacityReached);
+            return invalidRadianceSurface;
         }
-        if (state_.nextHandle == 0xffffffffu)
-        {
-            setError(error, GiError::CapacityReached);
-            return invalidGiSurface;
-        }
-        GiError   localError = GiError::None;
-        GiSurface surface;
-        surface.handle = state_.nextHandle;
+        RadianceError   localError = RadianceError::None;
+        RcSurface surface;
         applySurfaceDescriptionLocked(surface, *description, &localError);
-        if (localError != GiError::None)
+        if (localError != RadianceError::None)
         {
             setError(error, localError);
-            return invalidGiSurface;
+            return invalidRadianceSurface;
         }
-        // The handle is consumed only once the surface really exists.
-        const GiSurfaceHandle handle = state_.nextHandle++;
-        surfaceIndexByHandle_.emplace(handle, static_cast<std::uint32_t>(state_.surfaces.size()));
-        state_.surfaces.push_back(std::move(surface));
-        registryChangedLocked();
+        // The handle is consumed only once the surface really exists; a full
+        // registry or handle space reports CapacityReached.
+        const RadianceSurfaceHandle handle = state_.registry.append(std::move(surface));
+        if (handle == invalidRadianceSurface)
+        {
+            setError(error, RadianceError::CapacityReached);
+            return invalidRadianceSurface;
+        }
+        // A creation only extends the flat card list (the registry appends
+        // at the end, so the new cards are the tail block): the load-time
+        // path - thousands of registrations building a scene - touches only
+        // the new surface's cards instead of rebuilding the whole list per
+        // create.
+        appendSurfaceCardRefs(state_, static_cast<std::uint32_t>(state_.registry.surfaces.size() - 1u));
+        markRegistryChangedLocked();
         // A new surface lights its neighborhood: the probes around it retrace
         // from scratch so the world radiance cache picks it up immediately.
-        markDynamicRelightLocked(state_.surfaces.back().worldMin, state_.surfaces.back().worldMax,
-            state_.surfaces.back().worldMin, state_.surfaces.back().worldMax);
-        setError(error, GiError::None);
+        markDynamicRelightLocked(state_.registry.surfaces.back().worldMin, state_.registry.surfaces.back().worldMax,
+            state_.registry.surfaces.back().worldMin, state_.registry.surfaces.back().worldMax);
+        setError(error, RadianceError::None);
         return handle;
     }
 
-    bool validateDescription(const GiSurfaceDescription &description) const
+    bool validateDescription(const RadianceSurfaceDescription &description) const
     {
         if (description.vertexCount == 0 || description.indexCount < 3 || description.indexCount % 3 != 0)
         {
@@ -724,47 +747,47 @@ private:
         return true;
     }
 
-    bool updateSurfaceImpl(GiSurfaceHandle handle, const GiSurfaceDescription *description, GiError *error)
+    bool updateSurfaceImpl(RadianceSurfaceHandle handle, const RadianceSurfaceDescription *description, RadianceError *error)
     {
         if (description == nullptr)
         {
-            setError(error, GiError::InvalidDescription);
+            setError(error, RadianceError::InvalidDescription);
             return false;
         }
         std::lock_guard<std::mutex> lock(moduleMutex_);
         const std::uint32_t index = findSurfaceLocked(handle);
         if (index == 0xffffffffu)
         {
-            setError(error, GiError::InvalidHandle);
+            setError(error, RadianceError::InvalidHandle);
             return false;
         }
         if (!validateDescription(*description))
         {
-            setError(error, GiError::InvalidDescription);
+            setError(error, RadianceError::InvalidDescription);
             return false;
         }
         // Build into a copy so a rejected description leaves the live surface
         // untouched (the old code overwrote it half-way).
-        GiSurface replacement;
+        RcSurface replacement;
         replacement.handle = handle;
-        GiError localError = GiError::None;
-        const glm::vec3 oldMin = state_.surfaces[index].worldMin;
-        const glm::vec3 oldMax = state_.surfaces[index].worldMax;
+        RadianceError localError = RadianceError::None;
+        const glm::vec3 oldMin = state_.registry.surfaces[index].worldMin;
+        const glm::vec3 oldMax = state_.registry.surfaces[index].worldMax;
         applySurfaceDescriptionLocked(replacement, *description, &localError);
-        if (localError != GiError::None)
+        if (localError != RadianceError::None)
         {
             setError(error, localError);
             return false;
         }
-        state_.surfaces[index] = std::move(replacement);
+        state_.registry.surfaces[index] = std::move(replacement);
         registryChangedLocked();
         // A deformed surface relights the volume it covered and now covers.
-        markDynamicRelightLocked(oldMin, oldMax, state_.surfaces[index].worldMin, state_.surfaces[index].worldMax);
-        setError(error, GiError::None);
+        markDynamicRelightLocked(oldMin, oldMax, state_.registry.surfaces[index].worldMin, state_.registry.surfaces[index].worldMax);
+        setError(error, RadianceError::None);
         return true;
     }
 
-    bool updateSurfaceTransformImpl(GiSurfaceHandle handle, const float *transformColumnMajor16)
+    bool updateSurfaceTransformImpl(RadianceSurfaceHandle handle, const float *transformColumnMajor16)
     {
         if (transformColumnMajor16 == nullptr)
         {
@@ -783,7 +806,7 @@ private:
                 return false;
             }
         }
-        GiSurface &     surface   = state_.surfaces[index];
+        RcSurface &     surface   = state_.registry.surfaces[index];
         const glm::vec3 oldMin = surface.worldMin;
         const glm::vec3 oldMax = surface.worldMax;
         const glm::mat4 transform = makeTransform(transformColumnMajor16);
@@ -798,13 +821,17 @@ private:
             return false;
         }
         state_.tlasDirty  = true;
-        state_.sceneDirty = true;
+        state_.staticFrames.sceneDirty = true;
+        // A moved surface clears its cards' caustic deposits (their texels
+        // describe new world positions), so the read snapshot must carry the
+        // cleared state.
+        state_.causticsSnapshotDirty = true;
         // A moved surface relights the volume it swept through.
         markDynamicRelightLocked(oldMin, oldMax, surface.worldMin, surface.worldMax);
         return true;
     }
 
-    bool destroySurfaceImpl(GiSurfaceHandle handle)
+    bool destroySurfaceImpl(RadianceSurfaceHandle handle)
     {
         std::lock_guard<std::mutex> lock(moduleMutex_);
         const std::uint32_t index = findSurfaceLocked(handle);
@@ -814,18 +841,12 @@ private:
         }
         // A removed surface leaves its volume dark/changed: the probes around
         // it retrace from scratch.
-        const glm::vec3 oldMin = state_.surfaces[index].worldMin;
-        const glm::vec3 oldMax = state_.surfaces[index].worldMax;
-        // Swap-and-pop: the last surface moves into the hole and its map
-        // entry follows, so removal stays O(1) like the lookup (a middle
-        // erase would shift every later index and force an O(n) map walk).
-        surfaceIndexByHandle_.erase(handle);
-        if (index + 1u < state_.surfaces.size())
-        {
-            state_.surfaces[index] = std::move(state_.surfaces.back());
-            surfaceIndexByHandle_[state_.surfaces[index].handle] = index;
-        }
-        state_.surfaces.pop_back();
+        const glm::vec3 oldMin = state_.registry.surfaces[index].worldMin;
+        const glm::vec3 oldMax = state_.registry.surfaces[index].worldMax;
+        // Swap-and-pop removal through the shared registry: the last surface
+        // moves into the hole and its map entry follows, so removal stays
+        // O(1) like the lookup.
+        state_.registry.removeAt(index);
         registryChangedLocked();
         markDynamicRelightLocked(oldMin, oldMax, oldMin, oldMax);
         return true;
@@ -857,28 +878,12 @@ private:
         bool viewChanged = true;
         if (state_.hasView)
         {
-            viewChanged = false;
-            for (std::uint32_t column = 0; column < 4; ++column)
-            {
-                for (std::uint32_t row = 0; row < 4; ++row)
-                {
-                    if (state_.viewProjection[column][row] != viewProjectionColumnMajor16[column * 4 + row])
-                    {
-                        viewChanged = true;
-                    }
-                }
-            }
-            for (std::uint32_t axis = 0; axis < 3; ++axis)
-            {
-                if (state_.cameraPosition[axis] != cameraPosition3[axis])
-                {
-                    viewChanged = true;
-                }
-            }
+            viewChanged = !lighting::matrixEqualsColumnMajor(state_.viewProjection, viewProjectionColumnMajor16)
+                || state_.cameraPosition != glm::make_vec3(cameraPosition3);
         }
         if (viewChanged)
         {
-            state_.viewDirty = true;
+            state_.staticFrames.viewDirty = true;
         }
         state_.viewProjection  = glm::make_mat4(viewProjectionColumnMajor16);
         state_.cameraPosition  = glm::make_vec3(cameraPosition3);
@@ -893,55 +898,15 @@ private:
     // compare), which is the environment-change signal for the static-frame skip.
     bool snapshotEnvironmentLocked()
     {
-        GiEnvironmentSnapshot snapshot;
+        RcEnvironmentSnapshot snapshot;
         std::uint64_t         pbrVersion    = 0;
         std::uint64_t         lightsVersion = 0;
-        // Fallback environment first (used when the optional pbr capability is
-        // absent or its copy fails): the same defaults the renderer's built-in
-        // environment carries, overridable through the [radiance_cache.environment]
-        // keys so a headless consumer without pbr can still tune the sun and
-        // the hemispheric skylight.
-        snapshot.hasSun           = true;
-        snapshot.sunDirection     = glm::normalize(fallbackEnvironment_.sunDirection);
-        if (!std::isfinite(snapshot.sunDirection.x) || !std::isfinite(snapshot.sunDirection.y)
-            || !std::isfinite(snapshot.sunDirection.z))
-        {
-            // A zero (or degenerate) configured direction: fall back to the
-            // built-in default instead of a NaN direction.
-            snapshot.sunDirection = glm::normalize(glm::vec3(0.45f, 0.62f, 0.35f));
-        }
-        snapshot.sunColor        = fallbackEnvironment_.sunColor;
-        snapshot.sunIntensity    = fallbackEnvironment_.sunIntensity;
-        snapshot.sunEnabled      = fallbackEnvironment_.sunEnabled;
-        snapshot.ambientSky      = fallbackEnvironment_.ambientSky;
-        snapshot.ambientGround   = fallbackEnvironment_.ambientGround;
-        snapshot.ambientIntensity = fallbackEnvironment_.ambientIntensity;
-        pbrVersion = lighting::copyPbrEnvironment(pbrCapability_, snapshot);
-        if (directLightingCapability_ != nullptr && directLightingCapability_->copyLights != nullptr)
-        {
-            // The scratch is a member, not a local: steady-state evaluates
-            // stop hitting the allocator for the same worst-case light set.
-            directLightsScratch_.resize(direct_lighting::maxDirectLights);
-            const std::uint32_t count = directLightingCapability_->copyLights(directLightingCapability_->self,
-                directLightsScratch_.data(), static_cast<std::uint32_t>(directLightsScratch_.size()), &lightsVersion);
-            snapshot.directLights.assign(directLightsScratch_.begin(),
-                directLightsScratch_.begin() + std::min<std::size_t>(count, directLightsScratch_.size()));
-            snapshot.hasDirectLights = !snapshot.directLights.empty();
-        }
-        // Precompute the per-light constants the shading loop needs and drop
-        // inactive lights; the shared lighting::prepareLight fills the same
-        // structure reflection_field snapshots, so the two modules' direct
-        // terms stay identical.
-        snapshot.preparedLights.clear();
-        snapshot.preparedLights.reserve(snapshot.directLights.size());
-        for (const direct_lighting::DirectLight &light : snapshot.directLights)
-        {
-            GiEnvironmentSnapshot::PreparedDirectLight prepared;
-            if (lighting::prepareLight(light, prepared))
-            {
-                snapshot.preparedLights.push_back(prepared);
-            }
-        }
+        // The fallback environment, the pbr copy, and the direct lights (with
+        // the per-light constants precomputed and inactive lights dropped)
+        // come from the shared module-support kit, the same fill reflection_field
+        // snapshots - the two modules' environment terms stay identical.
+        lighting::snapshotEnvironmentInto(snapshot, fallbackEnvironment_, pbrCapability_,
+            directLightingCapability_, directLightsScratch_, pbrVersion, lightsVersion);
         snapshot.hasDirectLights = !snapshot.preparedLights.empty();
         const bool environmentChanged = !state_.environmentValid
             || pbrVersion != state_.environmentVersion || lightsVersion != state_.directLightsVersion;
@@ -959,18 +924,18 @@ private:
         return context_ != nullptr ? &context_->taskScheduler() : nullptr;
     }
 
-    bool evaluateImpl(double deltaSeconds, GiError *error)
+    bool evaluateImpl(double deltaSeconds, RadianceError *error)
     {
         (void) deltaSeconds;
         std::lock_guard<std::mutex> lock(moduleMutex_);
         if (!state_.hasView)
         {
-            setError(error, GiError::ViewNotSet);
+            setError(error, RadianceError::ViewNotSet);
             return false;
         }
         if (!settings_.enabled)
         {
-            setError(error, GiError::None);
+            setError(error, RadianceError::None);
             return true;
         }
         const auto startTime = std::chrono::steady_clock::now();
@@ -989,40 +954,40 @@ private:
         // (the pipeline derives that count from the budgets and the amount of
         // cached texels and probes), re-running would only re-blend the same
         // radiance with fresh rays. Return early - and keep the probe version
-        // so a renderer polling copyProbes skips its upload too.
-        const bool viewChanged  = state_.viewDirty;
-        const bool sceneChanged = state_.sceneDirty;
-        state_.viewDirty  = false;
-        state_.sceneDirty = false;
-        if (viewChanged || sceneChanged || environmentChanged)
-        {
-            state_.framesSinceDirty = 0;
-        }
-        if (settings_.skipUnchangedFrames && state_.hasPreviousView && !viewChanged && !sceneChanged
-            && !environmentChanged && state_.framesSinceDirty >= state_.convergenceFrames)
+        // so a renderer polling copyProbes skips its upload too. The skip
+        // contract (dirty-flag consumption, the clean-frame counter, the
+        // convergence window) lives in the shared tracker.
+        const bool viewChanged  = state_.staticFrames.viewDirty;
+        const bool sceneChanged = state_.staticFrames.sceneDirty;
+        state_.staticFrames.viewDirty  = false;
+        state_.staticFrames.sceneDirty = false;
+        if (state_.staticFrames.beginEvaluate(settings_.skipUnchangedFrames, viewChanged, sceneChanged,
+                environmentChanged))
         {
             state_.framesSkippedStatic.fetch_add(1, std::memory_order_relaxed);
             lastEvaluateMilliseconds_ = 0.0;
-            setError(error, GiError::None);
+            setError(error, RadianceError::None);
             return true;
         }
-        ++state_.framesSinceDirty;
 
         TaskScheduler *scheduler = schedulerLocked();
-        if (!runGiFrame(state_, scheduler))
+        if (!runRadianceFrame(state_, scheduler))
         {
             // A stage failed half-way: restart capture and lighting so no card
             // keeps a partially written state.
-            for (GiSurface &surface : state_.surfaces)
+            for (RcSurface &surface : state_.registry.surfaces)
             {
                 invalidateSurfaceCards(surface);
             }
-            state_.framesSinceDirty = 0;
-            state_.sceneDirty       = true;
-            setError(error, GiError::EvaluationFailed);
+            state_.staticFrames.framesSinceDirty = 0;
+            state_.staticFrames.sceneDirty       = true;
+            // The cleared cards' caustic state must reach the read snapshot
+            // with the next successful evaluate.
+            state_.causticsSnapshotDirty = true;
+            setError(error, RadianceError::EvaluationFailed);
             return false;
         }
-        state_.hasPreviousView = true;
+        state_.staticFrames.hasPreviousView = true;
         // The exported gather field (radiance_cache.gather): resolved every
         // evaluate once a consumer pushed a viewport, so its contact-scale
         // structure (short-range occlusion, caustic irradiance) reaches the
@@ -1039,7 +1004,7 @@ private:
             }
             catch (...)
             {
-                setError(error, GiError::EvaluationFailed);
+                setError(error, RadianceError::EvaluationFailed);
                 return false;
             }
             state_.totalRaysTraced.fetch_add(state_.gatherRaysThisFrame.load(std::memory_order_relaxed),
@@ -1047,7 +1012,18 @@ private:
         }
         publishSnapshotLocked();
         publishGatherSnapshotLocked();
-        publishCausticsSnapshotLocked();
+        // The caustics read snapshot republishes only when the frame (or a
+        // mutation before it) changed the deposited state - the photon pass
+        // and the registry/card mutators maintain the dirty flag: a frame
+        // whose pass changed nothing leaves the published state in place
+        // instead of re-copying the receivers' card arrays, and the read
+        // side keeps seeing the last deposited state exactly like
+        // copyProbes keeps the last published grid.
+        if (state_.causticsSnapshotDirty)
+        {
+            publishCausticsSnapshotLocked();
+            state_.causticsSnapshotDirty = false;
+        }
 
         const auto endTime = std::chrono::steady_clock::now();
         lastEvaluateMilliseconds_ =
@@ -1071,7 +1047,7 @@ private:
             state_.governorScale = std::clamp(state_.governorScale * step, 0.02, 1.0);
             applyGovernorToBudgets(state_);
         }
-        setError(error, GiError::None);
+        setError(error, RadianceError::None);
         return true;
     }
 
@@ -1085,24 +1061,32 @@ private:
     // new one is pre-reserved to its size and built.
     void publishSnapshotLocked()
     {
-        std::shared_ptr<GiProbeSnapshot> previous;
+        auto snapshot = std::make_shared<RcProbeSnapshot>();
         {
+            // The recycle check and the buffer move run under the snapshot
+            // mutex: copyProbes copies the published pointer under the same
+            // mutex, so a poll either already holds its own reference (the
+            // count is above one and the reserve path runs) or copies after
+            // this block and reads the drained previous object - an empty
+            // probes vector, the same clean zero-copy an unpublished state
+            // reports. Checking the count without the mutex would leave a
+            // window where a poll grabs the published pointer while this
+            // move-from is draining its vector.
             std::lock_guard<std::mutex> lock(snapshotMutex_);
-            previous = snapshot_;
-        }
-        auto snapshot = std::make_shared<GiProbeSnapshot>();
-        if (previous != nullptr && previous.use_count() == 1)
-        {
-            // Sole owner: reuse the buffer (buildProbeSnapshot clears and
-            // refills; the capacity survives), so steady-state publishing
-            // pays no allocation at all.
-            snapshot->probes = std::move(previous->probes);
-        }
-        else if (previous != nullptr)
-        {
-            // A renderer still holds the previous snapshot: keep it intact
-            // and only pre-reserve the new buffer to its size.
-            snapshot->probes.reserve(previous->probes.size());
+            const std::shared_ptr<RcProbeSnapshot> &previous = snapshot_;
+            if (previous != nullptr && previous.use_count() == 1)
+            {
+                // Sole owner: reuse the buffer (buildProbeSnapshot clears and
+                // refills; the capacity survives), so steady-state publishing
+                // pays no allocation at all.
+                snapshot->probes = std::move(previous->probes);
+            }
+            else if (previous != nullptr)
+            {
+                // A renderer still holds the previous snapshot: keep it intact
+                // and only pre-reserve the new buffer to its size.
+                snapshot->probes.reserve(previous->probes.size());
+            }
         }
         buildProbeSnapshot(state_, *snapshot);
         snapshot->version = probeVersion_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
@@ -1115,9 +1099,34 @@ private:
     // copyProbes reads the probe snapshot). A state without a resolved field
     // (no viewport pushed yet, or the very first frames) publishes an empty
     // snapshot so the copy side reports a clean zero instead of a stale view.
+    // The snapshot's field buffer is recycled from the previous snapshot when
+    // no other holder keeps it (the probe snapshot's pattern): steady-state
+    // publishing pays the fill, not the allocation.
     void publishGatherSnapshotLocked()
     {
-        auto snapshot = std::make_shared<GiGatherSnapshot>();
+        auto snapshot = std::make_shared<RcGatherSnapshot>();
+        {
+            // The recycle check and the buffer move run under the snapshot
+            // mutex (the probe snapshot's contract): copyIrradianceField
+            // copies the published pointer under the same mutex, so a poll
+            // either already holds its own reference (the reserve path runs)
+            // or copies after this block and reads the drained previous
+            // object - an empty field, the same clean zero an unpublished
+            // state reports.
+            std::lock_guard<std::mutex> lock(gatherSnapshotMutex_);
+            const std::shared_ptr<RcGatherSnapshot> &previous = gatherSnapshot_;
+            if (previous != nullptr && previous.use_count() == 1)
+            {
+                // Sole owner: reuse the field buffer (the fill below resizes
+                // and overwrites it), so steady-state publishing allocates
+                // nothing but the snapshot object.
+                snapshot->field = std::move(previous->field);
+            }
+            else if (previous != nullptr)
+            {
+                snapshot->field.reserve(previous->field.size());
+            }
+        }
         if (state_.viewWidth != 0 && state_.gatherFiltered.size()
             == static_cast<std::size_t>(state_.viewWidth) * state_.viewHeight)
         {
@@ -1197,7 +1206,7 @@ private:
     // evaluates sees the last deposited state, exactly like copyProbes.
     void publishCausticsSnapshotLocked()
     {
-        auto snapshot = std::make_shared<GiCausticsSnapshot>();
+        auto snapshot = std::make_shared<RcCausticsSnapshot>();
         buildCausticsSnapshot(state_, *snapshot);
         snapshot->version = probeVersion_.load(std::memory_order_acquire);
         std::lock_guard<std::mutex> lock(causticsSnapshotMutex_);
@@ -1217,7 +1226,7 @@ private:
         // a running evaluate holds for its whole frame), matching the
         // capability contract: callers between evaluates see the last
         // deposited state without waiting for the frame to finish.
-        std::shared_ptr<const GiCausticsSnapshot> snapshot;
+        std::shared_ptr<const RcCausticsSnapshot> snapshot;
         {
             std::lock_guard<std::mutex> lock(causticsSnapshotMutex_);
             snapshot = causticsSnapshot_;
@@ -1226,7 +1235,7 @@ private:
         {
             return false;
         }
-        for (const GiCausticSurfaceSnapshot &receiver : snapshot->receivers)
+        for (const RcCausticSurfaceSnapshot &receiver : snapshot->receivers)
         {
             // Bounds first (cheap reject); the card-texel read then confirms
             // the position actually lies on the receiver's surface.
@@ -1248,12 +1257,12 @@ private:
         return false;
     }
 
-    std::uint32_t copyProbesImpl(GiProbe *output, std::uint32_t capacity, GiProbeHeader *outHeader,
+    std::uint32_t copyProbesImpl(RadianceProbe *output, std::uint32_t capacity, RadianceProbeHeader *outHeader,
         std::uint64_t *outVersion) const
     {
         // Only the tiny snapshot mutex: a renderer polling every frame never
         // waits for a running evaluate().
-        std::shared_ptr<const GiProbeSnapshot> snapshot;
+        std::shared_ptr<const RcProbeSnapshot> snapshot;
         {
             std::lock_guard<std::mutex> lock(snapshotMutex_);
             snapshot = snapshot_;
@@ -1266,7 +1275,7 @@ private:
             }
             if (outHeader != nullptr)
             {
-                *outHeader = GiProbeHeader{};
+                *outHeader = RadianceProbeHeader{};
             }
             return 0;
         }
@@ -1310,7 +1319,7 @@ private:
     {
         // Only the gather snapshot mutex, the copyProbes contract: a renderer
         // polling every frame never waits for a running evaluate().
-        std::shared_ptr<const GiGatherSnapshot> snapshot;
+        std::shared_ptr<const RcGatherSnapshot> snapshot;
         {
             std::lock_guard<std::mutex> lock(gatherSnapshotMutex_);
             snapshot = gatherSnapshot_;
@@ -1345,7 +1354,7 @@ private:
         return static_cast<std::uint32_t>(copiedTexels);
     }
 
-    bool statisticsImpl(GiStatistics *outStatistics) const
+    bool statisticsImpl(RadianceStatistics *outStatistics) const
     {
         if (outStatistics == nullptr)
         {
@@ -1353,13 +1362,13 @@ private:
         }
         std::lock_guard<std::mutex> lock(moduleMutex_);
         outStatistics->frameIndex               = state_.frameIndex;
-        outStatistics->surfaces                 = static_cast<std::uint32_t>(state_.surfaces.size());
+        outStatistics->surfaces                 = static_cast<std::uint32_t>(state_.registry.surfaces.size());
         std::uint64_t triangles                 = 0;
         std::uint64_t cardTexels                = 0;
-        for (const GiSurface &surface : state_.surfaces)
+        for (const RcSurface &surface : state_.registry.surfaces)
         {
             triangles += surface.geometry.indices.size() / 3;
-            for (const GiCard &card : surface.cards)
+            for (const RcCard &card : surface.cards)
             {
                 cardTexels += card.totalTexels();
             }
@@ -1380,18 +1389,18 @@ private:
         return true;
     }
 
-    bool resolveProfileImpl(const renderer::DeviceProfile *device, GiProfile *outProfile) const
+    bool resolveProfileImpl(const renderer::DeviceProfile *device, RadianceProfile *outProfile) const
     {
         if (device == nullptr || outProfile == nullptr)
         {
             return false;
         }
         // The settings snapshot must not race a live configuration reload
-        // (onConfigurationReloaded swaps the whole GiSettings under the
+        // (onConfigurationReloaded swaps the whole RcSettings under the
         // module mutex), so take the same lock every other settings reader
         // holds; the entry is called rarely (device selection), never per
         // frame.
-        const GiSettings settings = [this]()
+        const RcSettings settings = [this]()
         {
             std::lock_guard<std::mutex> lock(moduleMutex_);
             return settings_;
@@ -1431,24 +1440,24 @@ private:
     // the current camera and, for the views that include the screen-space
     // gather, a few accumulation passes run first so the temporal filter has
     // converged (unless debug.continuous_gather keeps it warm every frame).
-    bool debugExportImpl(GiDebugView view, const char *filePath, GiError *error)
+    bool debugExportImpl(RadianceDebugView view, const char *filePath, RadianceError *error)
     {
         if (filePath == nullptr)
         {
-            setError(error, GiError::ExportFailed);
+            setError(error, RadianceError::ExportFailed);
             return false;
         }
         std::lock_guard<std::mutex> lock(moduleMutex_);
         if (!state_.hasView || !state_.environmentValid)
         {
-            setError(error, GiError::ViewNotSet);
+            setError(error, RadianceError::ViewNotSet);
             return false;
         }
         try
         {
             ensureSceneTlas(state_);
             TaskScheduler *scheduler = schedulerLocked();
-            const bool needsGather = view == GiDebugView::FinalImage || view == GiDebugView::GiOnly;
+            const bool needsGather = view == RadianceDebugView::FinalImage || view == RadianceDebugView::GiOnly;
             const std::uint32_t passes = needsGather
                 ? (settings_.continuousGather ? 1u : std::max(settings_.exportGatherFrames, 1u))
                 : 0u;
@@ -1457,7 +1466,7 @@ private:
         }
         catch (...)
         {
-            setError(error, GiError::ExportFailed);
+            setError(error, RadianceError::ExportFailed);
             return false;
         }
     }
@@ -1488,18 +1497,10 @@ private:
     SubscriptionToken reloadSubscription_ = 0;
 
     // Built-in environment used when the pbr capability is absent; fed from
-    // the [radiance_cache.environment] configuration keys.
-    struct FallbackEnvironment
-    {
-        glm::vec3 sunDirection{0.45f, 0.62f, 0.35f};
-        glm::vec3 sunColor{1.0f, 0.96f, 0.88f};
-        float     sunIntensity     = 3.0f;
-        bool      sunEnabled       = true;
-        glm::vec3 ambientSky{0.55f, 0.65f, 0.80f};
-        glm::vec3 ambientGround{0.35f, 0.30f, 0.25f};
-        float     ambientIntensity = 0.5f;
-    };
-    FallbackEnvironment fallbackEnvironment_;
+    // the [radiance_cache.environment] configuration keys (the shared
+    // module-support kit's FallbackEnvironment, the same defaults and
+    // fallback behavior reflection_field applies).
+    lighting::FallbackEnvironment fallbackEnvironment_;
     // Worst-case light buffer reused by the per-frame environment snapshot.
     std::vector<direct_lighting::DirectLight> directLightsScratch_;
     // Host shape queried once (the Auto quality preset derives its scale from
@@ -1507,11 +1508,10 @@ private:
     std::uint32_t processorCount_ = util::logicalProcessorCount();
 
     mutable std::mutex moduleMutex_;
-    GiSettings         settings_;
-    GiPipelineState    state_;
-    // Registry lookup side of state_.surfaces (see findSurfaceLocked).
-    std::unordered_map<GiSurfaceHandle, std::uint32_t> surfaceIndexByHandle_;
+    RcSettings         settings_;
+    RcPipelineState    state_;
     std::uint32_t      builtDirectionResolution_ = 0;
+    std::uint32_t      builtScreenProbeResolution_ = 0;
     float              builtProbeSpacing_        = 0.0f;
     float              builtLevel1Factor_        = 0.0f;
     std::uint32_t      builtProbeDimension_      = 0;
@@ -1519,15 +1519,15 @@ private:
     double             lastEvaluateMilliseconds_ = 0.0;
     std::atomic<std::uint64_t> probeVersion_{0};
     mutable std::mutex                     snapshotMutex_;
-    std::shared_ptr<GiProbeSnapshot> snapshot_;
+    std::shared_ptr<RcProbeSnapshot> snapshot_;
     // Gather-field snapshot (the copyIrradianceField read side), published
     // under its own snapshot mutex like the probe snapshot. The caustics
     // read snapshot (the sampleCausticsIrradiance read side) is published the
     // same way, so that entry never waits on a running evaluate.
     mutable std::mutex                     gatherSnapshotMutex_;
-    std::shared_ptr<GiGatherSnapshot> gatherSnapshot_;
+    std::shared_ptr<RcGatherSnapshot> gatherSnapshot_;
     mutable std::mutex                     causticsSnapshotMutex_;
-    std::shared_ptr<const GiCausticsSnapshot> causticsSnapshot_;
+    std::shared_ptr<const RcCausticsSnapshot> causticsSnapshot_;
 };
 
 } // namespace

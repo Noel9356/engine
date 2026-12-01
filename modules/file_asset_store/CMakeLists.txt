@@ -33,10 +33,6 @@ add_library(
     source/asset_loader.cpp
     source/file_asset_store.cpp
 )
-target_compile_definitions(
-    engine_module_file_asset_store
-    PRIVATE ENGINE_FILE_ASSET_STORE_MODULE_VERSION="0.1.0"
-)
 target_link_libraries(
     engine_module_file_asset_store
     PRIVATE engine_file_asset_store_capabilities

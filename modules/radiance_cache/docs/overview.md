@@ -27,7 +27,7 @@ Shading at every hit still goes through the card surface cache exactly like Lume
 
 **Lighting propagation.** Follows Lumen exactly: direct lighting is evaluated into card texels under a per-frame texel budget (Lumen: 1024x1024 texels per frame), and the indirect gather is run in texture space against a second budget (Lumen: 512x512 texels per frame), sampling current direct and previous indirect radiance. Untouched texels keep their cached value, which is Lumen's "Lumen Scene Lighting Update Speed" behavior.
 
-**The world-space radiance cache.** A two-level camera-centered clipmap of octahedral probes (Lumen uses higher directional resolution - 32x32 - for world probes than for screen probes - 8x8) with toroidal scrolling: crossing a lattice cell recycles one plane of probes. Probes update on a per-frame budget, re-tracing a rotating stratum of their direction map with hysteresis blending.
+**The world-space radiance cache.** A two-level camera-centered clipmap of octahedral probes (Lumen uses higher directional resolution - 32x32 - for world probes than for screen probes - 8x8 by default, both configurable) with toroidal scrolling: crossing a lattice cell recycles one plane of probes. Probes update on a per-frame budget, re-tracing a rotating stratum of their direction map with hysteresis blending.
 
 Screen-probe rays are shortened and resolve their remainder from the world cache, which is Lumen's integration rule.
 
@@ -51,7 +51,7 @@ The module provides the `radiance_cache` capability.
 
 | Entry | Purpose |
 | --- | --- |
-| `createSurface(self, desc, error)` | Registers one GI scene surface (borrowed geometry copied in; see `GiSurfaceDescription`). Returns a handle that is never reused; `0` means "none". |
+| `createSurface(self, desc, error)` | Registers one GI scene surface (borrowed geometry copied in; see `RadianceSurfaceDescription`). Returns a handle that is never reused; `0` means "none". |
 | `updateSurface(self, handle, desc, error)` | Replaces geometry/material/transform of a surface; rebuilds its cards. |
 | `updateSurfaceTransform(self, handle, transform)` | Fast per-frame transform path for `Dynamic` surfaces; a singular transform is refused and the previous one kept. |
 | `destroySurface(self, handle)` | Removes a surface and rebuilds the card list. |
@@ -83,8 +83,8 @@ This table maps each file of the module to its role.
 | --- | --- |
 | `module.toml` / `config.toml` | Module descriptor (capability + declared config keys) and the default `[radiance_cache]` section, including the fallback environment keys for consumers without the pbr capability. |
 | `include/engine/radiance_cache/capabilities.hpp` | Public POD types, function-pointer table, SH2 evaluation helpers. |
-| `source/radiance_cache.cpp` | Module class: manifest, capability binding, configuration + live reload, environment snapshot, the `evaluate` entry, static-frame skip, probe / gather / caustics snapshot publication, on-demand debug export, entry table. |
-| `source/radiance_cache_internal.hpp` | Shared pipeline state: settings, surfaces, cards, probe levels, screen gather buffers, statistics. |
+| `source/radiance_cache.cpp` | Module class: manifest, capability binding, configuration + live reload, environment snapshot, the `evaluate` entry, static-frame skip, probe / gather snapshot publication and the state-change-driven caustics snapshot publication, on-demand debug export, entry table. |
+| `source/radiance_cache_internal.hpp` | Shared pipeline state: settings, surfaces, cards, the per-surface card bookkeeping, caustics scratch, probe levels, screen gather buffers, statistics. |
 | `source/radiance_cache_scene.cpp` | Geometry ingestion/validation, per-surface and top-level BVHs, closest/any-hit tracing (the full world-space hit for the debug views and the lean local-space shading hit for the lighting passes), local-space card placement and layered capture, probe direction tables and toroidal clip levels. |
 | `source/radiance_cache_pipeline.cpp` | One amortized frame: capture / direct / caustics / indirect + probe planning (rotating cursors, priorities), parallel execution, commit, convergence estimate. |
 | `source/radiance_cache_lighting.cpp` | Surface cache sampling (the card lookup), direct lighting units, indirect propagation units (staged, then committed), world probe updates, SH2 projection. |
@@ -96,13 +96,13 @@ This table maps each file of the module to its role.
 
 This section follows one `evaluate` frame through its stages, from the surface cache to the exported probe grid.
 
-**Frame evaluation (`evaluate`).** One mutex guards the registry; `evaluate` snapshots the environment (pbr version probe + `copyLights`), checks the static-frame skip, then runs one amortized frame (`runGiFrame`): plan and run incremental capture, finalize captured cards, plan the direct / indirect / probe work, then
+**Frame evaluation (`evaluate`).** One mutex guards the registry; `evaluate` snapshots the environment (pbr version probe + `copyLights`), checks the static-frame skip, then runs one amortized frame (`runRadianceFrame`): plan and run incremental capture, finalize captured cards, plan the direct / indirect / probe work, then
 
 ```
 capture -> direct -> caustics -> ( indirect | probes ) -> commit indirect
 ```
 
-Each stage fans out over the scheduler with dynamic chunking, and `evaluate` blocks until it finishes. The indirect stage reads only the committed cache and writes staging buffers that are committed afterwards, so concurrent traces never see a half-updated cache and texels outside the budget keep their value. The probe grid is published as an immutable snapshot, so `copyProbes` never waits for a running `evaluate`.
+Each stage fans out over the scheduler with dynamic chunking, and `evaluate` blocks until it finishes. The indirect stage reads only the committed cache and writes staging buffers that are committed afterwards, so concurrent traces never see a half-updated cache and texels outside the budget keep their value. The probe grid is published as an immutable snapshot, so `copyProbes` never waits for a running `evaluate`. The caustics read snapshot follows the same immutable-snapshot contract with a state-change-driven cadence: the photon pass and the registry / card mutators mark the state's caustics dirty flag, and `evaluate` republishes the snapshot only for frames that changed the deposited state, so an idle pass leaves the published state as-is at zero re-copy cost.
 
 **Surface cache.** Each registered surface carries its geometry in local space plus a binned-SAH BVH. Its cards are axis-aligned face projections of the local bounds; capture casts ortho rays against the surface's own triangles (incremental and budgeted, nearest cards first) and stores albedo, local normal, and depth for up to `cards.depth_layers` front-facing hits per texel.
 
@@ -110,7 +110,7 @@ A card is captured once and again only when its surface changes; moving a surfac
 
 **Ray tracing.** A ray walks the top-level BVH over the surfaces and, per candidate, the surface's own BVH in its local space. The transform pieces the traversal needs (the upper 3x3 and the translation of the inverse) are cached with the surface instead of being re-derived from the matrix per ray.
 
-A surface whose transform is exactly the identity is traced directly in world space, so the common static-geometry case pays only slab tests and triangle intersections. The lighting passes and the screen gather trace through a lean closest-hit payload (`GiShadingHit`: local position, local normal, backface flag - exactly what the surface-cache shading reads), skipping the world-space normal chain; the debug views keep the full `GiHit`.
+A surface whose transform is exactly the identity is traced directly in world space, so the common static-geometry case pays only slab tests and triangle intersections. The lighting passes and the screen gather trace through a lean closest-hit payload (`RcShadingHit`: local position, local normal, backface flag - exactly what the surface-cache shading reads), skipping the world-space normal chain; the debug views keep the full `RcHit`.
 
 **Direct lighting.** Valid texels accumulate the sun (with shadow rays when `lighting.sun_shadows` is on; a mesh can shadow itself) and the direct-light snapshot using the same attenuation formulas as the renderer's shading (shadow rays with `lighting.point_light_shadows`), plus their emissive term.
 
@@ -166,7 +166,7 @@ A grazing probe is pushed out to the near-surface distance, and a probe in clear
 
 The SH2 coefficients are stored irradiance-ready (see the header) and de-ringed by per-band windowing (w_l = 1 / (1 + lambda * l * (l + 1)), lambda solved per channel so the cosine irradiance stays non-negative along the 26 principal directions), which keeps more of the directional response than a uniform band shrink. Probes are exported in logical lattice order regardless of the toroidal storage. `copyProbes` exposes the grid; the header describes both levels.
 
-**Screen-space final gather (debug view).** The module rasterizes its own GBuffer at the configured internal resolution, places jittered screen probes at `1/gather.screen_scale`, and traces `gather.rays_per_probe` directions per probe. The ray budget first rotates through every above-horizon texel of the probe's persistent 8x8 octahedral map (Lumen's screen probe directional resolution, coarser than the world probes' 32x32); only rays beyond full strata coverage are importance-selected from the previous radiance when `gather.importance_sampling` is on.
+**Screen-space final gather (debug view).** The module rasterizes its own GBuffer at the configured internal resolution, places jittered screen probes at `1/gather.screen_scale`, and traces `gather.rays_per_probe` directions per probe. The ray budget first rotates through every above-horizon texel of the probe's persistent octahedral map (`gather.screen_probe_resolution`, Lumen's screen probe directional resolution, coarser than the world probes' 32x32 by default); only rays beyond full strata coverage are importance-selected from the previous radiance when `gather.importance_sampling` is on.
 
 The map's history weight is the uncovered strata fraction, so it fills in across passes for small budgets and takes fresh samples each pass when the budget covers it; it resets when its probe moves to another surface or past the placement-distance threshold.
 
@@ -204,7 +204,7 @@ This section explains why the per-frame cost does not grow with scene size.
 
 The per-frame cost is independent of the scene's area: the probe lattice is a camera-centered clipmap (toroidally scrolled, a constant 9^3-per-level cell count), card capture, direct, indirect, and probe updates run under per-frame texel/probe budgets, and rays walk a top-level BVH whose cost is logarithmic in the registered surface count.
 
-Nothing streams and nothing rebuilds globally at world scale, so a scene of any extent - the module's contract covers planetary scales - advances at the same budgeted rate with no loading screens; the registry simply holds whatever set of surfaces the application has currently registered around the camera.
+Nothing streams and nothing rebuilds globally at world scale, so a scene of any extent - the module's contract covers planetary scales - advances at the same budgeted rate with no loading screens; the registry simply holds whatever set of surfaces the application has currently registered around the camera. Registering a surface costs its own ingestion and card placement plus a TLAS flag: the flat card bookkeeping extends incrementally on the create path (the new surface's cards append as the tail block), so building a scene of thousands of objects costs work proportional to each new object, not to the whole registry per registration.
 
 World-space positions travel as float32 through the capability ABI, so scenes whose extent exceeds roughly 10^7 units from the origin degrade vertex precision before they degrade the lighting amortization. Addressing that belongs to the engine's transform/world layer, not to this module.
 
@@ -212,9 +212,9 @@ World-space positions travel as float32 through the capability ABI, so scenes wh
 
 This section covers locking, snapshot publication, and handle lifetimes.
 
-- The module mutex serializes registry mutation, `setView`, `evaluate`, `debugExport` and `statistics`. `copyProbes` only takes a tiny snapshot mutex and returns the grid published by the last `evaluate`, so a renderer polling it never waits for a running evaluation.
+- The module mutex serializes registry mutation, `setView`, `evaluate`, `debugExport` and `statistics`. `copyProbes` only takes a tiny snapshot mutex and returns the grid published by the last `evaluate`, so a renderer polling it never waits for a running evaluation. `sampleCausticsIrradiance` reads its own snapshot under the same tiny-mutex contract, republished by the first `evaluate` after the deposited caustic state changed.
 - `evaluate` blocks the calling thread and runs stage chunks on scheduler workers; stage tasks write disjoint buffers and read only state frozen before the graph executes.
-- Surface handles are never reused and are refused once the 32-bit handle space would wrap. Card and probe buffers rebuild when their source data changes; `stop()` drops everything and bumps the probe version.
+- The probe and gather snapshots recycle their buffers when no other holder keeps the previous object (a renderer still holding one keeps it intact while the new one is rebuilt), so steady-state publication pays the fill, not the allocation. Surface handles are never reused and are refused once the 32-bit handle space would wrap. Card and probe buffers rebuild when their source data changes; `stop()` drops everything and bumps the probe version.
 
 ## Configuration
 
@@ -240,22 +240,22 @@ auto &gi = context.acquireCapability<radiance_cache::RadianceCacheCapability>();
 if (gi.abi != radiance_cache::radianceCacheCapabilityAbi)
     return; // ABI mismatch: skip rather than call through a stale struct
 
-radiance_cache::GiSurfaceDescription box{};
+radiance_cache::RadianceSurfaceDescription box{};
 box.positions = positions; box.positionStrideBytes = sizeof(float) * 3;
 box.indices   = indices;   box.indexCount = indexCount;
 box.opacity           = 1.0f;   // 1 = opaque; below 1 rays transmit through
 box.indexOfRefraction = 1.5f;   // glass medium for the refracted continuation
 box.flagBits  = radiance_cache::giSurfaceFlagDynamic;
-const radiance_cache::GiSurfaceHandle handle = gi.createSurface(gi.self, &box, &error);
+const radiance_cache::RadianceSurfaceHandle handle = gi.createSurface(gi.self, &box, &error);
 
 gi.setView(gi.self, glm::value_ptr(viewProjection), glm::value_ptr(cameraPosition));
 gi.evaluate(gi.self, deltaSeconds, &error);
 
 // Renderer-facing result: the world probe grid.
 std::uint64_t            version = 0;
-radiance_cache::GiProbeHeader  header{};
+radiance_cache::RadianceProbeHeader  header{};
 const std::uint32_t needed = gi.copyProbes(gi.self, nullptr, 0, &header, &version);
-std::vector<radiance_cache::GiProbe> probes(needed);
+std::vector<radiance_cache::RadianceProbe> probes(needed);
 gi.copyProbes(gi.self, probes.data(), static_cast<std::uint32_t>(probes.size()), &header, &version);
 ```
 

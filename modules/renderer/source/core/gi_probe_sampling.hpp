@@ -26,24 +26,24 @@ namespace engine
 namespace renderer
 {
 
-// Probes a GiProbeGrid holds at most (two 9^3 clip levels); the Vulkan probe
+// Probes a ProbeGrid holds at most (two 9^3 clip levels); the Vulkan probe
 // storage buffer is sized for this bound.
-inline constexpr std::uint32_t maxGiProbes = 2u * 9u * 9u * 9u;
+inline constexpr std::uint32_t maxProbeGridProbes = 2u * 9u * 9u * 9u;
 // Floats per probe in the packed storage-buffer/std430 record: 1x vec4
 // (position.xyz + validity) + 7x vec4 (the 27 SH2 floats plus one pad).
-inline constexpr std::uint32_t giProbeRecordVec4s = 8u;
+inline constexpr std::uint32_t probeGridRecordVec4s = 8u;
 // The same record measured in FLOATS - the unit the CPU-side packing and
 // verification actually count in (the Vulkan backend's setProbeGrid pushes
 // exactly this many floats per probe, and sameProbeGrid compares the packed
 // stream's size and record stride against it). Kept next to its vec4 twin so
 // the two units cannot drift apart again: the verification previously
 // compared against the vec4 count and could never match the packing.
-inline constexpr std::uint32_t giProbeRecordFloats = giProbeRecordVec4s * 4u;
+inline constexpr std::uint32_t probeGridRecordFloats = probeGridRecordVec4s * 4u;
 
 // One level of the exported probe cache: a regular dims^3 lattice anchored at
 // anchor with uniform spacing, index = x + dims.x * (y + dims.y * z), the
 // ordering copyProbes documents (z-major, level 0 first then level 1).
-struct GiProbeLevel
+struct ProbeGridLevel
 {
     glm::vec3     anchor{0.0f};
     glm::ivec3    dims{0};
@@ -52,26 +52,26 @@ struct GiProbeLevel
     // walk's tangent-plane factor multiplies by it once per corner, and a
     // per-corner division would dominate the walk's cost.
     float         inverseSpacing = 1.0f;
-    std::uint32_t offset  = 0; // first probe index inside GiProbeGrid::probes
+    std::uint32_t offset  = 0; // first probe index inside ProbeGrid::probes
 };
 
 // Snapshot of the radiance_cache world-space radiance cache borrowed by the
-// renderer: a GiProbeHeader plus the probe array behind it. Backends copy the
+// renderer: a RadianceProbeHeader plus the probe array behind it. Backends copy the
 // data synchronously inside setProbeGrid(), so the borrowed view only needs
 // to stay valid for that call. A null/empty snapshot means "no GI": the
 // shading model keeps its legacy hemispheric ambient (bit-identical to the
 // pre-hook behavior).
-struct GiProbeGrid
+struct ProbeGrid
 {
-    radiance_cache::GiProbeHeader  header{};
-    const radiance_cache::GiProbe *probes     = nullptr; // borrowed; header.probeCount entries
+    radiance_cache::RadianceProbeHeader  header{};
+    const radiance_cache::RadianceProbe *probes     = nullptr; // borrowed; header.probeCount entries
     std::uint32_t            probeCount = 0;
 
     // Precomputed level descriptors, filled once per snapshot by
     // buildProbeLevels(); giProbeLevelFor reads them instead of rebuilding
     // both structs for every shaded pixel.
-    GiProbeLevel level0{};
-    GiProbeLevel level1{};
+    ProbeGridLevel level0{};
+    ProbeGridLevel level1{};
     bool         levelsBuilt = false;
 
     bool valid() const
@@ -80,7 +80,7 @@ struct GiProbeGrid
     }
 };
 
-// Full validation of a provider-owned GiProbeHeader against the snapshot's
+// Full validation of a provider-owned RadianceProbeHeader against the snapshot's
 // real probe array: every consumer of the lattice walk (the CPU twin below,
 // the Vulkan upload's headerUsable gate) runs this one predicate so the two
 // backends accept exactly the same headers.
@@ -102,7 +102,7 @@ struct GiProbeGrid
 //   arithmetic of the index expression (signed overflow is undefined
 //   behaviour and, under the rasterizer unit's optimization flags, could
 //   legally delete the probeCount bounds check that follows it).
-inline bool giProbeHeaderUsable(const radiance_cache::GiProbeHeader &header, std::uint32_t probeCount)
+inline bool giProbeHeaderUsable(const radiance_cache::RadianceProbeHeader &header, std::uint32_t probeCount)
 {
     for (std::uint32_t axis = 0; axis < 3u; ++axis)
     {
@@ -128,9 +128,9 @@ inline bool giProbeHeaderUsable(const radiance_cache::GiProbeHeader &header, std
 // backends call this once per setProbeGrid so per-pixel shading can pick a
 // level without re-reading probe positions. levelsBuilt reports whether the
 // snapshot carries a usable pair of levels.
-inline bool buildProbeLevels(GiProbeGrid &grid)
+inline bool buildProbeLevels(ProbeGrid &grid)
 {
-    const radiance_cache::GiProbeHeader &header = grid.header;
+    const radiance_cache::RadianceProbeHeader &header = grid.header;
     grid.levelsBuilt                      = false;
     if (!grid.valid() || !giProbeHeaderUsable(header, grid.probeCount))
     {
@@ -161,23 +161,23 @@ inline bool buildProbeLevels(GiProbeGrid &grid)
 // snapshot (setProbeGrid time) so the pixel path spends its math on the
 // actual probe walk; the values are identical to the per-pixel derivations
 // they replaced.
-struct PreparedGiProbeGrid
+struct PreparedProbeGrid
 {
-    GiProbeLevel level0{};
-    GiProbeLevel level1{};
+    ProbeGridLevel level0{};
+    ProbeGridLevel level1{};
     glm::vec3    anchor0{0.0f};
     glm::vec3    extent0{0.0f};
     float        halfCell0 = 0.0f;
     // Borrowed from the owning backend copy (valid for the frame; see
-    // GiProbeGrid's borrowed-view contract).
-    const radiance_cache::GiProbe *probes     = nullptr;
+    // ProbeGrid's borrowed-view contract).
+    const radiance_cache::RadianceProbe *probes     = nullptr;
     std::uint32_t            probeCount = 0;
     bool                     valid      = false;
 };
 
-inline PreparedGiProbeGrid prepareGiProbeGrid(GiProbeGrid &grid)
+inline PreparedProbeGrid prepareProbeGrid(ProbeGrid &grid)
 {
-    PreparedGiProbeGrid prepared;
+    PreparedProbeGrid prepared;
     prepared.probes     = grid.probes;
     prepared.probeCount = grid.probeCount;
     if (buildProbeLevels(grid))
@@ -196,7 +196,7 @@ inline PreparedGiProbeGrid prepareGiProbeGrid(GiProbeGrid &grid)
 // half-cell-extended bounds, level 1 everywhere else (its trilinear lookup
 // clamps to the boundary probes, so distant geometry still receives the
 // coarse ambient). Returns false when the grid holds no usable levels.
-inline bool giProbeLevelFor(const PreparedGiProbeGrid &grid, const glm::vec3 &position, GiProbeLevel &outLevel)
+inline bool giProbeLevelFor(const PreparedProbeGrid &grid, const glm::vec3 &position, ProbeGridLevel &outLevel)
 {
     if (!grid.valid)
     {
@@ -253,7 +253,7 @@ inline Sh2Basis sh2BasisFor(const glm::vec3 &normal)
 // Cosine-lobed SH2 irradiance at one probe (the same convolution as
 // radiance_cache::evaluateProbeIrradiance; kept textually in sync because the GLSL
 // mirror in shaders/mesh.frag must match this CPU path like the rest of the
-// shading model). sh2 is 27 floats in the GiProbe [basis][channel] order; the
+// shading model). sh2 is 27 floats in the RadianceProbe [basis][channel] order; the
 // basis comes from sh2BasisFor so a shared normal evaluates its products once.
 //
 // The three color channels run as packed lanes of one vector each (the SH
@@ -292,12 +292,12 @@ ENGINE_SHADING_INLINE glm::vec3 giEvaluateSh2Irradiance(const float sh2[27], con
 // hemispheric ambient. The tangent-plane term comes from the shared
 // radiance_cache::probeTangentPlaneFactor, the exported-grid convention the
 // provider's world cache and reflection_field's hit lighting also apply.
-ENGINE_SHADING_INLINE bool giProbeGridIrradiance(const PreparedGiProbeGrid &grid, const glm::vec3 &position,
+ENGINE_SHADING_INLINE bool giProbeGridIrradiance(const PreparedProbeGrid &grid, const glm::vec3 &position,
     const glm::vec3 &normal, glm::vec3 &outIrradiance, float &outWeight)
 {
     outIrradiance = glm::vec3(0.0f);
     outWeight     = 0.0f;
-    GiProbeLevel  level;
+    ProbeGridLevel  level;
     if (!giProbeLevelFor(grid, position, level))
     {
         return false;
@@ -366,7 +366,7 @@ ENGINE_SHADING_INLINE bool giProbeGridIrradiance(const PreparedGiProbeGrid &grid
                 {
                     continue;
                 }
-                const radiance_cache::GiProbe &probe = grid.probes[probeIndex];
+                const radiance_cache::RadianceProbe &probe = grid.probes[probeIndex];
                 const float latticeWeight = (cornerX != 0 ? fraction.x : 1.0f - fraction.x)
                                           * (cornerY != 0 ? fraction.y : 1.0f - fraction.y)
                                           * (cornerZ != 0 ? fraction.z : 1.0f - fraction.z);

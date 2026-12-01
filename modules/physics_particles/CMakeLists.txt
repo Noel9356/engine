@@ -19,7 +19,6 @@ add_library(
 target_compile_definitions(
     engine_module_physics_particles
     PRIVATE ENGINE_PHYSICS_PARTICLES_EMBEDDED=1
-            ENGINE_PHYSICS_PARTICLES_MODULE_VERSION="0.1.0"
 )
 target_link_libraries(
     engine_module_physics_particles

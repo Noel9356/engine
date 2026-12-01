@@ -482,7 +482,7 @@ public:
     // SH2 irradiance). An empty snapshot keeps the legacy hemispheric
     // ambient. The prepared view (level descriptors + bounds constants) is
     // rebuilt here so per-pixel shading reads ready-made constants.
-    void setProbeGrid(const GiProbeGrid &grid) override
+    void setProbeGrid(const ProbeGrid &grid) override
     {
         // The documented invalid snapshot is {nullptr, 0}; a non-zero count
         // with a null pointer is an upstream contract violation and is
@@ -498,7 +498,7 @@ public:
         // keep-previous semantics) instead of throwing std::bad_alloc through
         // the renderer capability boundary into the application's frame
         // loop.
-        std::vector<radiance_cache::GiProbe> incoming;
+        std::vector<radiance_cache::RadianceProbe> incoming;
         try
         {
             incoming.assign(grid.probes, grid.probes + grid.probeCount);
@@ -508,7 +508,7 @@ public:
             return;
         }
         probeGridProbes_ = std::move(incoming);
-        GiProbeGrid copied;
+        ProbeGrid copied;
         copied.header     = grid.header;
         copied.probeCount = grid.probeCount;
         copied.probes     = probeGridProbes_.empty() ? nullptr : probeGridProbes_.data();
@@ -516,7 +516,7 @@ public:
         // Prepared once per snapshot: the level descriptors and the level-0
         // bounds-test constants, so per-pixel shading stops rebuilding them
         // for every shaded sample.
-        preparedProbeGrid_ = prepareGiProbeGrid(probeGrid_);
+        preparedProbeGrid_ = prepareProbeGrid(probeGrid_);
     }
 
     // Copies the borrowed reflection_field field; the rasterizer's pixel
@@ -1110,9 +1110,9 @@ private:
     // radiance_cache probe-grid hook: owned probe copy plus the prepared view
     // passed to pbrShade. Kept valid between frames; setProbeGrid replaces
     // both wholesale.
-    GiProbeGrid                     probeGrid_{};
-    PreparedGiProbeGrid             preparedProbeGrid_{};
-    std::vector<radiance_cache::GiProbe> probeGridProbes_;  
+    ProbeGrid                     probeGrid_{};
+    PreparedProbeGrid             preparedProbeGrid_{};
+    std::vector<radiance_cache::RadianceProbe> probeGridProbes_;  
 
     // reflection_field field hook: owned radiance copy plus the borrowed view
     // the pixel path samples. Kept valid between frames; setReflectionField

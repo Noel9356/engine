@@ -84,10 +84,6 @@ target_include_directories(
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source/internal"
 )
 
-target_compile_definitions(
-    engine_module_models
-    PRIVATE ENGINE_MODELS_MODULE_VERSION="0.1.0"
-)
 
 target_link_libraries(
     engine_module_models

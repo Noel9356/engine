@@ -231,6 +231,23 @@ std::unique_ptr<VulkanDeviceContext> VulkanDeviceContext::create(window::WindowH
         return nullptr;
     }
 
+    // Declare the highest instance version the loader supports: the backend
+    // calls core-1.3 commands (vkCmdBeginRendering on the dynamic-rendering
+    // path) through their exported trampolines, and a driver's
+    // vkGetDeviceProcAddr only fills the dispatch slots of commands at or
+    // below the instance's requested apiVersion - a 1.0 instance leaves those
+    // slots null (an immediate segfault at the first warm-up frame on
+    // llvmpipe, and undefined behavior everywhere else). A 1.0 loader that
+    // predates vkEnumerateInstanceVersion keeps the historical 1.0 request.
+    std::uint32_t instanceApiVersion = VK_API_VERSION_1_0;
+    {
+        auto enumerateInstanceVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+            vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+        if (enumerateInstanceVersion != nullptr && enumerateInstanceVersion(&instanceApiVersion) != VK_SUCCESS)
+        {
+            instanceApiVersion = VK_API_VERSION_1_0;
+        }
+    }
     const VkApplicationInfo applicationInfo{
         .sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pNext              = nullptr,
@@ -238,7 +255,7 @@ std::unique_ptr<VulkanDeviceContext> VulkanDeviceContext::create(window::WindowH
         .applicationVersion = VK_MAKE_API_VERSION(0, 0, 1, 0),
         .pEngineName        = "engine",
         .engineVersion      = VK_MAKE_API_VERSION(0, 0, 1, 0),
-        .apiVersion         = VK_API_VERSION_1_0,
+        .apiVersion         = instanceApiVersion,
     };
 
     std::vector<const char *> enabledExtensions(instanceExtensions, instanceExtensions + extensionCount);

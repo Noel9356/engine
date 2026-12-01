@@ -127,7 +127,7 @@ bool ContextRegistry::bindAction(
     ActionRecord  *action  = context != nullptr ? findAction(*context, actionHandle) : nullptr;
     if (action == nullptr || binding.component > 1 || !std::isfinite(binding.scale) || !std::isfinite(binding.deadzone)
         || binding.deadzone < -1.0f || binding.deadzone >= 1.0f || !std::isfinite(binding.responseExponent)
-        || binding.responseExponent <= 0.0f || binding.responseExponent > 8.0f
+        || binding.responseExponent <= 0.0f || binding.responseExponent > config_.maximumResponseExponent
         || static_cast<std::uint32_t>(binding.control) > static_cast<std::uint32_t>(InputControlKind::MousePositionY))
         return false;
     if (action->bindings.size() >= config_.maximumBindingsPerAction)

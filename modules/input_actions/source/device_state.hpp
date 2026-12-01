@@ -35,7 +35,8 @@ struct DeviceState
     std::unordered_map<std::uint32_t, TouchState> touches;
     std::uint64_t touchSequence = 0;
     std::size_t   controlCount  = 0;
-    // Accumulated [x, y] since the last frame, clamped to +/-1e6.
+    // Accumulated [x, y] since the last frame, clamped to the configured
+    // +/-maximum_accumulated_delta ceiling.
     float mouseDelta[2]   = {0.0f, 0.0f};
     float mouseWheel[2]   = {0.0f, 0.0f};
     // Most recently reported absolute cursor position, [0, 1] when produced by
@@ -114,6 +115,10 @@ private:
     // hit on a brand-new code.
     template <typename Map, typename Value>
     bool upsertControl(DeviceState &device, Map &controls, std::uint32_t code, Value value);
+
+    // Adds one event sample to a per-frame accumulator, clamped to the
+    // configured +/-maximum_accumulated_delta ceiling.
+    float accumulate(float accumulated, float sample) const;
 
     bool handleTouch(DeviceState &device, const InputEvent &event);
 

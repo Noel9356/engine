@@ -28,6 +28,9 @@
 #include <engine/pbr/capabilities.hpp>
 #include <engine/renderer/lighting_cpu_pipeline.hpp>
 #include <engine/renderer/lighting_ray_core.hpp>
+#include <engine/renderer/lighting_module_support.hpp>
+#include <engine/renderer/lighting_scene_core.hpp>
+#include <engine/renderer/lighting_view_raster.hpp>
 
 #include <exception>
 #include <glm/ext/matrix_float3x3.hpp>
@@ -57,19 +60,25 @@ inline constexpr std::uint32_t noSurface = 0xffffffffu;
 // exactly on the camera axis). Consumers read the lattice extent from the
 // exported probe header, so a configured dimension flows to every walker.
 inline constexpr std::uint32_t probeGridDimension = 9;
-inline constexpr std::uint32_t maxCardLayers      = 4;
+// Default screen-probe direction map edge (gather.screen_probe_resolution;
+// Lumen's fixed 8x8 screen probe map is the default, not a bound).
+inline constexpr std::uint32_t defaultScreenProbeResolution = 8;
 // Octahedral map resolution bounds of the world probes (the documented
 // config range; the exporter stores the resolution in the probe header).
 inline constexpr std::uint32_t minProbeDirectionResolution = 4;
 inline constexpr std::uint32_t maxProbeDirectionResolution = 64;
-// Screen probes keep Lumen's fixed 8x8 directional map.
-inline constexpr std::uint32_t screenProbeResolution       = 8;
+// Depth-layer bounds of one card texel (cards.max_depth_layers is the
+// documented config bound; capture stores settings.cardDepthLayers).
+inline constexpr std::uint32_t maxCardLayers = 8;
 
 // ---- small shared helpers ----------------------------------------------------
 
 // The RNG, sampling frames, and intersection kernels are shared with
 // reflection_field through engine/renderer/lighting_ray_core.hpp so both
-// modules draw from the same distributions and accept the same hits.
+// modules draw from the same distributions and accept the same hits. The
+// scene core (geometry ingestion, BVH build, transform derivation, TLAS,
+// traversal) and the view raster are shared the same way through
+// lighting_scene_core.hpp / lighting_view_raster.hpp.
 using engine::lighting::kPi;
 using engine::lighting::hashSeed;
 using engine::lighting::randomFloat;
@@ -84,6 +93,15 @@ using engine::lighting::toneMapColor;
 using engine::lighting::toByte;
 using engine::lighting::gammaEncode;
 using engine::lighting::storePixel;
+using engine::lighting::buildSurfaceGeometry;
+using engine::lighting::buildSurfaceBvh;
+using engine::lighting::buildSceneTlas;
+using engine::lighting::localShadingAt;
+using engine::lighting::traceSurfaces;
+using engine::lighting::applySurfaceTransform;
+using engine::lighting::traverseSurfaceGeometry;
+using engine::lighting::SceneSurfaceHit;
+using engine::lighting::SceneLocalShading;
 
 // Octahedral mapping (unit sphere <-> [-1, 1]^2). decode/encode are exact
 // inverses of each other; every consumer of probe maps goes through these two
@@ -133,7 +151,7 @@ inline std::uint32_t octahedralTexelIndex(const glm::vec3 &direction, std::uint3
 // Every configurable [radiance_cache] value; filled by the module from
 // configuration and refreshed on live reload. The defaults below match
 // config.toml and docs/configuration.md. See docs/configuration.md.
-struct GiSettings
+struct RcSettings
 {
     bool          enabled                    = true;
     // Static-frame skip: when camera, scene, and environment are all
@@ -151,6 +169,11 @@ struct GiSettings
     // lowers the texel density until the set fits, bounding the per-surface
     // memory a single registered mesh can claim (cards.max_texels_per_surface).
     std::uint64_t maxTexelsPerSurface        = 524288;
+    // Depth-layer bound the reader clamps cards.depth_layers with (see
+    // cards.max_depth_layers): a texel keeps up to this many front-facing
+    // hits. The default matches config.toml and docs/configuration.md;
+    // maxCardLayers is the hard documented range ceiling.
+    std::uint32_t cardDepthLayersMax         = 4;
     // Card-texel depth acceptance base of the surface-cache reads (Lumen's
     // |texelDepth - hit| rule; see cards.texel_depth_tolerance): a stored texel
     // whose depth disagrees with the query by more than the tolerance plus a
@@ -161,6 +184,11 @@ struct GiSettings
     std::uint64_t directTexelsPerFrame       = 65536;
     std::uint64_t indirectTexelsPerFrame     = 65536;
     std::uint32_t indirectRaysPerTexel       = 1;
+    // Indirect refreshes the static-frame skip waits for before freezing the
+    // caches (lighting.indirect_settle_passes): the feedback loop adds one
+    // bounce per refresh, so this is the bounce depth a frozen frame
+    // guarantees.
+    std::uint32_t indirectSettlePasses       = 12;
     bool          sunShadows                 = true;
     bool          pointLightShadows          = false;
     float         lightingUpdateSpeed        = 1.0f;
@@ -211,6 +239,11 @@ struct GiSettings
     float         screenRayDistance          = 20.0f;
     std::uint32_t gatherScreenScale          = 8;
     std::uint32_t gatherRaysPerProbe         = 32;
+    // Directional map edge of one screen probe (see
+    // gather.screen_probe_resolution): the jittered placement samples and
+    // stores its rays in a resolution^2 octahedral map; a fresh probe
+    // traces every direction once.
+    std::uint32_t screenProbeResolution      = defaultScreenProbeResolution;
     bool          gatherImportanceSampling   = true;
     float         gatherTemporalBlend        = 0.85f;
     // Per-probe accumulation weight (see gather.probe_temporal_blend): the
@@ -287,7 +320,7 @@ struct GiSettings
 // `layers` front-facing hits ordered by depth, so concave meshes (a room
 // modelled as one mesh) keep faces that sit behind a nearer one. Per-texel
 // arrays hold layers * texelWidth * texelHeight entries, layer-major.
-struct GiCard
+struct RcCard
 {
     glm::vec3     origin{0.0f};
     glm::vec3     axisU{1.0f, 0.0f, 0.0f};
@@ -345,67 +378,25 @@ struct GiCard
 };
 
 // ---- geometry ----------------------------------------------------------------------
+//
+// The triangle storage, BVH node, top-level node, ray, and view-raster vertex
+// layouts are the shared scene core (engine/renderer/lighting_scene_core.hpp /
+// lighting_view_raster.hpp): a probe ray and a reflection ray accept the same
+// hits, so both registries trace one definition of them.
+using engine::lighting::ScenePackedTriangle;
+using engine::lighting::SceneSurfaceGeometry;
+using engine::lighting::SceneTlasNode;
+using engine::lighting::SceneRay;
+using engine::lighting::ViewClipVertex;
+using engine::lighting::ViewScreenVertex;
+using engine::lighting::ViewScreenTriangle;
+using engine::lighting::viewRasterBackgroundDepth;
+using engine::lighting::isViewRasterBackground;
 
-// Triangle stored in BVH leaf order for cache-friendly traversal: the vertex
-// and its two edges (Moller-Trumbore) plus the source triangle index.
-struct GiPackedTriangle
+struct RcSurface
 {
-    glm::vec3     v0{0.0f};
-    glm::vec3     edge1{0.0f};
-    glm::vec3     edge2{0.0f};
-    std::uint32_t triangle = 0;
-};
-
-// Triangle soup in local space plus its BVH. Traces transform the ray into
-// local space, so dynamic surfaces only update their transform.
-struct GiSurfaceGeometry
-{
-    std::vector<glm::vec3>    positions;
-    std::vector<glm::vec3>    normals;   // smooth vertex normals in local space
-    std::vector<glm::vec3>    colors;    // vertex colors (white when absent)
-    std::vector<std::uint32_t> indices;
-
-    // Interior nodes: leftOrFirst = left child node index (right is left+1),
-    // count = 0. Leaves: leftOrFirst = first entry in `packed`, count > 0.
-    struct BvhNode
-    {
-        glm::vec3      boundsMin{0.0f};
-        glm::vec3      boundsMax{0.0f};
-        std::uint32_t  leftOrFirst = 0;
-        std::uint32_t  count       = 0;
-    };
-    std::vector<BvhNode>          bvh;
-    std::vector<GiPackedTriangle> packed;
-    glm::vec3                     boundsMin{0.0f};
-    glm::vec3                     boundsMax{0.0f};
-};
-
-struct GatherClipVertex
-{
-    glm::vec4 clip{0.0f};
-    glm::vec3 world{0.0f};
-    glm::vec3 bary{0.0f};
-};
-
-struct GatherScreenVertex
-{
-    glm::vec2 pixel{0.0f};
-    float     inverseW = 0.0f;
-    glm::vec3 world{0.0f};
-    glm::vec3 bary{0.0f};
-};
-
-struct GatherScreenTriangle
-{
-    GatherScreenVertex vertex[3];
-    std::uint32_t surface  = 0;
-    std::uint32_t triangle = 0;
-};
-
-struct GiSurface
-{
-    GiSurfaceHandle   handle = invalidGiSurface;
-    GiSurfaceGeometry geometry;
+    RadianceSurfaceHandle   handle = invalidRadianceSurface;
+    SceneSurfaceGeometry geometry;
     glm::mat4         transform{1.0f};
     glm::mat4         inverseTransform{1.0f};
     glm::mat3         linear{1.0f};       // upper 3x3 of transform
@@ -426,7 +417,7 @@ struct GiSurface
     glm::vec3         axisScale{1.0f};    // world length of each local axis
     glm::vec3         albedo{1.0f};
     glm::vec3         emissive{0.0f};
-    // Transmission pair (see GiSurfaceDescription): gather, probe, and
+    // Transmission pair (see RadianceSurfaceDescription): gather, probe, and
     // shadow rays transmit through surfaces with opacity below 1.
     float             opacity      = 1.0f;
     float             indexOfRefraction = 1.5f;
@@ -434,7 +425,7 @@ struct GiSurface
     // (opacity below 1): the direct, gather, and probe rays then treat it
     // as a stopper so its focused share is counted exactly once - by the
     // photon deposits. Maintained with the caustics transmitter list at
-    // frame-plan time (see runGiFrame).
+    // frame-plan time (see runRadianceFrame).
     bool              causticTransmitter = false;
     // The photon pass deposited (or holds) caustic state on this surface's
     // cards: the gather's full-res pass samples the caustic irradiance only
@@ -447,30 +438,27 @@ struct GiSurface
     bool              dynamic      = false;
     glm::vec3         worldMin{0.0f};
     glm::vec3         worldMax{0.0f};
-    std::vector<GiCard> cards;            // local-space cards of this surface
+    // Flat card index of this surface's first card in RcPipelineState's
+    // cardRefs list (the cards of one surface occupy a contiguous block;
+    // maintained by rebuildCardRefs / appendSurfaceCardRefs): per-surface
+    // card walks - the caustics photon deposits - jump straight to the
+    // landing surface's cards instead of scanning the whole flat list.
+    std::uint32_t     firstFlatCard = 0;
+    std::vector<RcCard> cards;            // local-space cards of this surface
 
-    // Gather-view raster caches (the reflection field's pattern): the
-    // surface's projected screen triangles are rebuilt only when the gather
-    // raster serial changes (view / registry / field size) or the surface's
-    // exact transform changes; the world positions follow the transform
-    // alone, the clip positions the transform and the view.
-    std::uint64_t              gatherRasterSerial = 0;
-    std::uint64_t              gatherTransformBits = 0;
-    std::vector<glm::vec3>     gatherWorldPositions;
-    std::vector<glm::vec4>     gatherClipPositions;
-};
-
-// Top-level acceleration structure over the surfaces' world bounds.
-struct GiTlasNode
-{
-    glm::vec3     boundsMin{0.0f};
-    glm::vec3     boundsMax{0.0f};
-    std::uint32_t leftOrFirst = 0;
-    std::uint32_t count       = 0;
+    // View-raster caches (the shared view raster's contract): the surface's
+    // projected screen triangles are rebuilt only when the raster serial
+    // changes (view / registry / field size) or the surface's transform was
+    // updated (the update retires the cache); the world positions follow the
+    // transform alone, the clip positions the transform and the view.
+    std::uint64_t              rasterBuiltSerial = 0;
+    bool                       rasterWorldDirty  = true;
+    std::vector<glm::vec3>     rasterWorldPositions;
+    std::vector<glm::vec4>     rasterClipPositions;
 };
 
 // Snapshot of the pbr environment + direct lights taken each evaluate().
-struct GiEnvironmentSnapshot : engine::lighting::EnvironmentCore
+struct RcEnvironmentSnapshot : engine::lighting::EnvironmentCore
 {
     // Direct light with the per-light constants the shading loop needs,
     // shared with reflection_field through engine/renderer/lighting_ray_core.hpp
@@ -483,19 +471,10 @@ struct GiEnvironmentSnapshot : engine::lighting::EnvironmentCore
     using PreparedDirectLight = engine::lighting::PreparedLight;
 
     bool      hasDirectLights  = false;
-    std::vector<direct_lighting::DirectLight> directLights;
-    std::vector<PreparedDirectLight>          preparedLights;
+    std::vector<PreparedDirectLight> preparedLights;
 };
 
-// World-space ray with normalized direction; hits reference the surface array.
-struct GiRay
-{
-    glm::vec3 origin{0.0f};
-    glm::vec3 direction{0.0f, 0.0f, -1.0f};
-    float     tMax = std::numeric_limits<float>::max();
-};
-
-struct GiHit
+struct RcHit
 {
     bool          hit          = false;
     // True when the ray struck the back of the surface (both the smooth and
@@ -512,7 +491,7 @@ struct GiHit
     glm::vec3     localNormal{0.0f, 1.0f, 0.0f};     // local smooth normal
 };
 
-struct GiPipelineState;
+struct RcPipelineState;
 
 // Ray-primitive core shared by every stage. Implemented in
 // radiance_cache_scene.cpp; parallel stages call these freely (all inputs are
@@ -522,11 +501,11 @@ struct GiPipelineState;
 // shading (radianceAtHit) reads only the hit's local-space position, its
 // local normal, and the backface flag, so the gather, the probe updates, and
 // the screen-space final gather trace through this cheaper hit instead of
-// the full GiHit: the world-space normal chain (two normal-matrix products,
+// the full RcHit: the world-space normal chain (two normal-matrix products,
 // three normalizations, and the geometric-normal orientation fix-up per
 // hit) never runs on those rays. The debug views keep the full traceScene.
 // t is the world-space hit distance (the probe relocation rules need it).
-struct GiShadingHit
+struct RcShadingHit
 {
     bool          hit          = false;
     bool          backface     = false;
@@ -537,23 +516,23 @@ struct GiShadingHit
 };
 
 // Closest hit against every non-excluded surface, carrying only the fields
-// the surface-cache shading needs (see GiShadingHit).
-GiShadingHit traceSceneShading(const GiPipelineState &state, const GiRay &ray);
+// the surface-cache shading needs (see RcShadingHit).
+RcShadingHit traceSceneShading(const RcPipelineState &state, const SceneRay &ray);
 // Transmittance (0..1) of a shadow ray through the scene: transparent
 // surfaces multiply the remaining light by (1 - opacity) per covering hit
 // instead of blocking it; the first opaque surface (or an exhausted
 // transmission budget) blocks.
-float traceSceneTransmittance(const GiPipelineState &state, const GiRay &ray);
+float traceSceneTransmittance(const RcPipelineState &state, const SceneRay &ray);
 
 // Closest-hit trace against every non-excluded surface; tMax limits the ray.
-GiHit traceScene(const GiPipelineState &state, const GiRay &ray);
+RcHit traceScene(const RcPipelineState &state, const SceneRay &ray);
 
 // ---- probes ------------------------------------------------------------------------
 
-struct GiProbeSnapshot
+struct RcProbeSnapshot
 {
-    GiProbeHeader          header{};
-    std::vector<GiProbe>   probes;
+    RadianceProbeHeader          header{};
+    std::vector<RadianceProbe>   probes;
     std::uint64_t          version = 0;
 };
 
@@ -563,7 +542,7 @@ struct GiProbeSnapshot
 // side and evaluation publish under the same separate snapshot mutex the
 // probe snapshot uses, so a renderer polling every frame never waits for a
 // running evaluate().
-struct GiGatherSnapshot
+struct RcGatherSnapshot
 {
     RadianceGatherHeader   header{};
     std::vector<float>     field;
@@ -574,7 +553,7 @@ struct GiGatherSnapshot
 // slot is its integer lattice cell modulo the dimension, so crossing a cell
 // only recycles the one plane of probes entering the box instead of
 // invalidating every probe (the old "re-anchor everything" behavior).
-struct GiProbeLevel
+struct RcProbeLevel
 {
     struct Probe
     {
@@ -586,7 +565,7 @@ struct GiProbeLevel
         // only the ray origin; the exported lattice stays regular.
         glm::vec3              offset{0.0f};
         std::vector<glm::vec3> radiance;         // octahedral map (directionResolution^2)
-        std::array<float, 27>  sh2{};            // 9 x 3, basis order of GiProbe
+        std::array<float, 27>  sh2{};            // 9 x 3, basis order of RadianceProbe
         float                  validity   = 0.0f;
         std::uint64_t          lastUpdate = 0;
         std::uint32_t          phase      = 0;   // rotating ray stratum
@@ -619,15 +598,15 @@ struct GiProbeLevel
 
 // ---- pipeline state ---------------------------------------------------------------
 
-struct GiCardRef
+struct RcCardRef
 {
     std::uint32_t surface = 0;
     std::uint32_t card    = 0;
 };
 
 // One amortized work unit: a contiguous texel range of one card (flat card
-// index into GiPipelineState::cardRefs).
-struct GiTexelWork
+// index into RcPipelineState::cardRefs).
+struct RcTexelWork
 {
     std::uint32_t cardIndex  = 0;
     std::uint32_t texelBegin = 0;
@@ -636,7 +615,7 @@ struct GiTexelWork
 
 // Priority key ordering cards into the lighting budgets: stale cards first,
 // then nearer ones.
-struct GiCardOrderKey
+struct RcCardOrderKey
 {
     std::uint64_t ageFrames;
     float         cameraDistance;
@@ -644,18 +623,60 @@ struct GiCardOrderKey
 };
 
 // One probe update queued for the frame.
-struct GiProbeItem
+struct RcProbeItem
 {
     std::uint32_t level;
     std::uint32_t slot;
 };
 
+// ---- caustics scratch types -------------------------------------------------------
+//
+// The staged deposit and the emission source of the photon pass live here
+// (not in the pass's translation unit) because both are the persistent
+// scratch members of the pipeline state below, reused across frames.
+
+// One staged photon deposit: the flat texel (across every card) the photon
+// landed on and the irradiance it contributed to this frame's estimate.
+struct RcCausticDeposit
+{
+    std::uint64_t texel = 0;
+    glm::vec3     irradiance{0.0f};
+};
+
+// One emission source of the caustics photon frame: a parallel beam (the sun
+// or a registry directional light) or a cone (a registry point or spot light
+// aimed at a transmitter), each with its per-photon flux and the
+// emission-plane axes the differential offsets use.
+struct RcEmissionSource
+{
+    enum class Kind : std::uint8_t
+    {
+        Beam,
+        Cone
+    };
+    Kind          kind = Kind::Beam;
+    glm::vec3     origin{0.0f};       // Beam: emission-plane center; Cone: light position
+    glm::vec3     direction{0.0f, 0.0f, 1.0f}; // Beam: beam direction; Cone: transmitter center
+    glm::vec3     axisU{1.0f, 0.0f, 0.0f};     // Beam only: emission-plane axes
+    glm::vec3     axisV{0.0f, 1.0f, 0.0f};
+    // Beam only: the emission rectangle's half extents along axisU/axisV.
+    // The rectangle fits the transmitter's projected bounds per axis (a
+    // square pad wastes up to half the beam's photons on empty space beside
+    // an elongated sheet - a pool's projection is roughly twice as long as
+    // wide), while the per-photon cell areas stay uniform (the flux
+    // normalization divides by the rectangle's own area).
+    float         halfExtentU = 0.0f;
+    float         halfExtentV = 0.0f;
+    float         cosMax = 1.0f;              // Cone only: cone half-angle cosine
+    glm::vec3     fluxPerPhoton{0.0f};
+};
+
 // The whole pipeline state owned by the module instance. Mutators (surface
 // registry, setView, evaluate, config) hold the module mutex; stage tasks
 // touch disjoint buffers and read only state frozen before they run.
-struct GiPipelineState
+struct RcPipelineState
 {
-    GiSettings settings;
+    RcSettings settings;
 
     // Adaptive budget governor (settings.lightingUpdateBudgetMilliseconds):
     // the ceilings are the quality/update_speed-scaled budgets
@@ -672,20 +693,20 @@ struct GiPipelineState
     double        governorScale         = 1.0;
     double        governorMeasuredMs    = 0.0;
 
-    // Registry (mirrors the module's registry under the module mutex).
-    std::vector<GiSurface>   surfaces;
-    std::vector<GiCardRef>   cardRefs;        // flat view over every surface's cards
+    // Registry (mirrors the module's registry under the module mutex; the
+    // handle map, capacity, and swap-and-pop removal live in the shared
+    // SurfaceRegistry).
+    lighting::SurfaceRegistry<RcSurface, RadianceSurfaceHandle, invalidRadianceSurface> registry;
+    std::vector<RcCardRef>   cardRefs;        // flat view over every surface's cards
     // Flat-texel prefix over cardRefs (rebuilt with cardRefs): cardTexelOffsets
     // holds card i's first texel index and totalCardTexels the grand total,
     // so the caustics staging buffers index texels across cards directly.
     std::vector<std::uint64_t> cardTexelOffsets;
     std::uint64_t              totalCardTexels = 0;
-    std::uint32_t            registryCapacity = 256;
-    GiSurfaceHandle          nextHandle       = 1;
     std::uint64_t            frameIndex       = 0;
 
     // Top-level BVH over the non-excluded surfaces (rebuilt lazily).
-    std::vector<GiTlasNode>    tlas;
+    std::vector<SceneTlasNode>    tlas;
     std::vector<std::uint32_t> tlasSurfaces;
     bool                       tlasDirty = true;
 
@@ -693,37 +714,32 @@ struct GiPipelineState
     bool      hasView   = false;
     glm::mat4 viewProjection{1.0f};
     glm::vec3 cameraPosition{0.0f};
-    // Static-frame skip change detection: setView marks viewDirty when the
-    // passed matrices differ from the previous call, surface mutators mark
-    // sceneDirty, and evaluate() consumes both. framesSinceDirty counts
-    // consecutive non-dirty evaluates; convergenceFrames is how many such
-    // frames the caches need to settle (derived from the budgets and the
-    // amount of cached texels / probes).
-    bool          viewDirty  = true;
-    bool          sceneDirty = true;
-    bool          hasPreviousView = false;
-    std::uint32_t framesSinceDirty = 0;
-    std::uint32_t convergenceFrames = 0;
-    GiEnvironmentSnapshot environment;
+    // Static-frame skip change detection (the shared tracker): setView marks
+    // the view dirty when the passed matrices differ from the previous call,
+    // surface mutators mark the scene dirty, and evaluate() consumes both.
+    // convergenceFrames is how many clean frames the caches need to settle
+    // (derived from the budgets and the amount of cached texels / probes).
+    lighting::StaticFrameTracker staticFrames;
+    RcEnvironmentSnapshot environment;
     bool        environmentValid = false;
     std::uint64_t environmentVersion = 0;
     std::uint64_t directLightsVersion = 0;
 
-    // Gather-view raster caches: `gatherRasterSerial` retires every
-    // per-surface projected-triangle cache when the view, the registry, or
-    // the field size changes (the reflection field's rasterSerial pattern).
-    std::uint64_t                          gatherRasterSerial = 1;
-    std::uint32_t                          gatherRasterWidth  = 0;
-    std::uint32_t                          gatherRasterHeight = 0;
-    glm::mat4                              gatherRasterViewProjection{1.0f};
-    bool                                   gatherRasterViewValid = false;
-    std::vector<std::vector<GatherScreenTriangle>> gatherRasterTriangles;
-    std::vector<GatherScreenTriangle>      gatherRasterConcat;
-    std::vector<std::vector<std::uint32_t>> gatherRasterBins;
+    // View-raster caches (the shared view raster's contract): `rasterSerial`
+    // retires every per-surface projected-triangle cache when the view, the
+    // registry, or the field size changes.
+    std::uint64_t                          rasterSerial = 1;
+    std::uint32_t                          rasterFieldWidth  = 0;
+    std::uint32_t                          rasterFieldHeight = 0;
+    glm::mat4                              rasterViewProjection{1.0f};
+    bool                                   rasterViewValid = false;
+    std::vector<std::vector<ViewScreenTriangle>> rasterTriangles;
+    std::vector<ViewScreenTriangle>      rasterConcat;
+    std::vector<std::vector<std::uint32_t>> rasterBins;
 
     // World-space radiance cache: two camera-centered clip levels.
-    GiProbeLevel level0;
-    GiProbeLevel level1;
+    RcProbeLevel level0;
+    RcProbeLevel level1;
 
     // Octahedral direction tables: the world cache uses
     // directionResolution^2 directions (Lumen's 32x32 world probes); screen
@@ -815,23 +831,34 @@ struct GiPipelineState
     // allocator. Task stages read disjoint entries; no stage runs while a
     // later stage rebuilds one of these lists.
     std::vector<std::uint32_t>  scratchPendingCards;
-    std::vector<GiTexelWork>    scratchCaptureWork;
+    std::vector<RcTexelWork>    scratchCaptureWork;
     std::vector<std::uint32_t>  scratchFinishingCards;
-    std::vector<GiCardOrderKey> scratchDirectKeys;
-    std::vector<GiCardOrderKey> scratchIndirectKeys;
-    std::vector<GiTexelWork>    scratchDirectWork;
-    std::vector<GiTexelWork>    scratchIndirectWork;
+    std::vector<RcCardOrderKey> scratchDirectKeys;
+    std::vector<RcCardOrderKey> scratchIndirectKeys;
+    std::vector<RcTexelWork>    scratchDirectWork;
+    std::vector<RcTexelWork>    scratchIndirectWork;
     std::vector<std::size_t>    scratchOffsets;
     std::vector<glm::vec3>      scratchRadiance;   // indirect gather output, committed after the stage
-    std::vector<GiProbeItem>    scratchProbeItems;
+    std::vector<RcProbeItem>    scratchProbeItems;
     std::vector<std::uint8_t>   scratchTaken;      // probe refresh dedup flags (zeroed per level)
-    // Caustics scratch (see radiance_cache_caustics.cpp): transmitters and the
-    // per-frame deposit staging, reused across frames.
+    // Caustics scratch (see radiance_cache_caustics.cpp): transmitters, the
+    // emission plan, and the per-frame deposit staging, reused across frames.
     std::vector<std::uint32_t>  scratchCausticTransmitters;
     std::vector<std::uint32_t>  scratchCausticEmissiveCards; // flat card indices with emission
     std::vector<glm::vec3>      scratchCausticFrame;        // per-flat-texel frame energy estimate
     std::vector<std::uint64_t>  scratchCausticTouched;      // flat texel indices deposited this frame
     std::vector<float>          scratchCausticBeamAreas;    // per-transmitter projected areas (beam assignment)
+    std::vector<RcEmissionSource> scratchCausticSources;     // per-frame emission sources
+    std::vector<std::uint32_t>  scratchCausticSourcePhotons; // per-source photon counts
+    std::vector<std::uint32_t>  scratchCausticConeLights;    // in-range point/spot light indices
+    // Cumulative plane-texel prefix over scratchCausticEmissiveCards (size
+    // cards + 1): the emissive photon stratum resolves its texel cursor to an
+    // emitter card through it instead of walking the card list per photon.
+    std::vector<std::uint64_t>  scratchCausticEmissivePrefix;
+    // Per-worker deposit staging of the frame (scratchCausticChunksUsed of
+    // them carry data); the inner vectors keep their capacities across frames.
+    std::vector<std::vector<RcCausticDeposit>> scratchCausticChunks;
+    std::size_t                 scratchCausticChunksUsed = 0;
     // Caustics pass bookkeeping: the emitter-card list and transmitter list
     // rebuild when the registry changes; causticsDecayFrames keeps the
     // decay/commit pass alive this many frames after the last deposit (a
@@ -840,20 +867,26 @@ struct GiPipelineState
     std::uint32_t               causticsDecayFrames     = 0;
     bool                        causticTransmittersDirty = true;
     bool                        causticEmissiveCardsDirty = true;
+    // The caustics read snapshot (the sampleCausticsIrradiance side) republishes
+    // only when this is set - runCausticsPass marks it on any frame that
+    // changed the deposited state, and the registry/card mutators mark it
+    // because a republished receiver list or cleared deposit must reach the
+    // read side. evaluate() consumes it after the frame's photon commit.
+    bool                        causticsSnapshotDirty = true;
 
-    GiCard &card(std::uint32_t flatIndex)
+    RcCard &card(std::uint32_t flatIndex)
     {
-        const GiCardRef reference = cardRefs[flatIndex];
-        return surfaces[reference.surface].cards[reference.card];
+        const RcCardRef reference = cardRefs[flatIndex];
+        return registry.surfaces[reference.surface].cards[reference.card];
     }
-    const GiCard &card(std::uint32_t flatIndex) const
+    const RcCard &card(std::uint32_t flatIndex) const
     {
-        const GiCardRef reference = cardRefs[flatIndex];
-        return surfaces[reference.surface].cards[reference.card];
+        const RcCardRef reference = cardRefs[flatIndex];
+        return registry.surfaces[reference.surface].cards[reference.card];
     }
-    const GiSurface &cardSurface(std::uint32_t flatIndex) const
+    const RcSurface &cardSurface(std::uint32_t flatIndex) const
     {
-        return surfaces[cardRefs[flatIndex].surface];
+        return registry.surfaces[cardRefs[flatIndex].surface];
     }
     // First flat-texel index of one flat card index (0 when the offsets are
     // not built yet).
@@ -867,31 +900,41 @@ struct GiPipelineState
 // shared with reflection_field through engine/renderer/lighting_cpu_pipeline.hpp.
 
 // ---- scene.cpp -------------------------------------------------------------------
+//
+// Geometry ingestion, the per-surface BVH, the transform derivation, the
+// world bounds, the TLAS build, and the BVH/TLAS traversal are the shared
+// scene core (engine/renderer/lighting_scene_core.hpp), imported below; the
+// declarations here are the module's own scene pieces.
 
-void buildSurfaceGeometry(GiSurfaceGeometry &geometry, const GiSurfaceDescription &description,
-    std::uint64_t maxTriangles, GiError *error);
-void buildSurfaceBvh(GiSurfaceGeometry &geometry);
-void updateSurfaceWorldBounds(GiSurface &surface);
 // Rebuilds the card set of one surface (drops its captured data).
-void placeSurfaceCards(const GiSettings &settings, GiSurface &surface);
+void placeSurfaceCards(const RcSettings &settings, RcSurface &surface);
 // Restarts capture + lighting of every card of one surface.
-void invalidateSurfaceCards(GiSurface &surface);
-void rebuildCardRefs(GiPipelineState &state);
-void ensureSceneTlas(GiPipelineState &state);
-void buildProbeDirectionTable(GiPipelineState &state);
+void invalidateSurfaceCards(RcSurface &surface);
+// Rebuilds the whole flat card list (and each surface's firstFlatCard plus
+// the flat-texel prefix). Used by the mutation paths that can move or
+// re-count cards anywhere in the list (update, destroy, configuration).
+void rebuildCardRefs(RcPipelineState &state);
+// Appends one newly registered surface's cards to the flat card list (the
+// registry appends surfaces at the end, so the new cards are the tail
+// block) and sets its firstFlatCard. The load-time path - thousands of
+// registrations building a scene - touches only the new surface's cards
+// instead of rebuilding the whole list per create.
+void appendSurfaceCardRefs(RcPipelineState &state, std::uint32_t surfaceIndex);
+void ensureSceneTlas(RcPipelineState &state);
+void buildProbeDirectionTable(RcPipelineState &state);
 // (Re)allocates both probe levels from the current settings.
-void buildProbeLevels(GiPipelineState &state);
+void buildProbeLevels(RcPipelineState &state);
 // Scrolls both clip levels to the camera, recycling only the probes whose
 // lattice cell changed.
-void snapProbeLevels(GiPipelineState &state, const glm::vec3 &cameraPosition);
-void buildProbeSnapshot(const GiPipelineState &state, GiProbeSnapshot &snapshot);
+void snapProbeLevels(RcPipelineState &state, const glm::vec3 &cameraPosition);
+void buildProbeSnapshot(const RcPipelineState &state, RcProbeSnapshot &snapshot);
 
 // Captures xy texels [texelBegin, texelEnd) of one card (all layers).
-void captureCardTexels(const GiSurface &surface, GiCard &card, std::uint32_t texelBegin, std::uint32_t texelEnd);
+void captureCardTexels(const RcSurface &surface, RcCard &card, std::uint32_t texelBegin, std::uint32_t texelEnd);
 // Local-space lit point of one layered card texel; the (x, y) plane cell is
 // passed in because the lighting loops track it incrementally (the flat
 // index still selects the depth layer, so the caller hands both over).
-glm::vec3 cardTexelLocalPositionXY(const GiCard &card, std::uint32_t x, std::uint32_t y, std::size_t texel);
+glm::vec3 cardTexelLocalPositionXY(const RcCard &card, std::uint32_t x, std::uint32_t y, std::size_t texel);
 
 // ---- caustics.cpp --------------------------------------------------------------------
 
@@ -899,7 +942,7 @@ glm::vec3 cardTexelLocalPositionXY(const GiCard &card, std::uint32_t x, std::uin
 // causticTransmitter flags the direct / gather / probe rays read); called at
 // frame-plan time while the pipeline state is exclusive, so the pass that
 // runs later in the same frame and the direct stage that runs earlier agree.
-void rebuildCausticsTransmitters(GiPipelineState &state);
+void rebuildCausticsTransmitters(RcPipelineState &state);
 
 // Runs one amortized caustics photon pass (see radiance_cache_caustics.cpp): spawns
 // photon differentials from the sun, the direct lights, and emissive card
@@ -907,27 +950,33 @@ void rebuildCausticsTransmitters(GiPipelineState &state);
 // total-internal-reflection rules the gather rays use, and deposits the focused
 // flux into the receivers' card texels as caustic irradiance. Mutates only the
 // caustic arrays of the cards; deposits are staged per worker and blended in
-// a single-threaded commit.
-void runCausticsPass(GiPipelineState &state, TaskScheduler *scheduler);
+// a single-threaded commit. A frame whose pass changed any caustic state
+// (deposits or decay) marks the state's causticsSnapshotDirty flag, which is
+// what triggers the read snapshot's next publication.
+void runCausticsPass(RcPipelineState &state, TaskScheduler *scheduler);
 // Reads the deposited caustic irradiance of one surface at a world-space
 // point (the FinalImage debug view's direct term composes it); returns false
 // when no card texel covers the point.
 bool sampleSurfaceCausticsIrradiance(
-    const GiPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position, const glm::vec3 &normal,
+    const RcPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position, const glm::vec3 &normal,
     glm::vec3 &outIrradiance);
 
 // ---- caustics read snapshot ----------------------------------------------------------
 
 // The read side of sampleCausticsIrradiance never waits on a running
 // evaluate (the capability contract), so the sampler cannot walk the live
-// pipeline state: evaluate publishes an immutable caustics snapshot after the
-// photon commit, and the sampler reads it under its own tiny mutex exactly
-// like copyProbes reads the probe snapshot. The snapshot carries, per
+// pipeline state: evaluate publishes an immutable caustics snapshot when the
+// frame (or a mutation before it) changed the deposited state - the
+// causticsSnapshotDirty flag the photon pass's commit walk and the
+// registry/card mutators set - and the sampler reads it under its own tiny
+// mutex exactly like copyProbes reads the probe snapshot; a frame whose
+// pass changed nothing leaves the published state as-is instead of
+// re-copying the receivers' card arrays. The snapshot carries, per
 // receiver surface, the transform data and the per-card fields the sampler
 // reads, with only the caustics-relevant texel arrays (depthTexels and
 // causticIrradiance) copied - the lighting arrays stay behind the module
 // mutex with the rest of the state.
-struct GiCausticCardSnapshot
+struct RcCausticCardSnapshot
 {
     glm::vec3     origin{0.0f};
     glm::vec3     axisW{0.0f, 0.0f, 1.0f};
@@ -949,19 +998,19 @@ struct GiCausticCardSnapshot
     }
 };
 
-struct GiCausticSurfaceSnapshot
+struct RcCausticSurfaceSnapshot
 {
     glm::mat4 inverseTransform{1.0f};
     glm::mat3 linear{1.0f};
     glm::vec3 axisScale{1.0f};
     glm::vec3 worldMin{0.0f};
     glm::vec3 worldMax{0.0f};
-    std::vector<GiCausticCardSnapshot> cards;
+    std::vector<RcCausticCardSnapshot> cards;
 };
 
-struct GiCausticsSnapshot
+struct RcCausticsSnapshot
 {
-    std::vector<GiCausticSurfaceSnapshot> receivers;
+    std::vector<RcCausticSurfaceSnapshot> receivers;
     std::uint64_t                         version = 0;
     // Card-texel depth acceptance the snapshot sampler gates with (copied
     // from the settings at publish time, so the read side never touches the
@@ -972,31 +1021,36 @@ struct GiCausticsSnapshot
 // Copies the caustic-relevant state of every receiver surface (opacity >= 1,
 // causticReceiver flag set) into the snapshot; called with the module mutex
 // held after the frame's photon commit, so the copy sees settled state.
-void buildCausticsSnapshot(const GiPipelineState &state, GiCausticsSnapshot &snapshot);
+void buildCausticsSnapshot(const RcPipelineState &state, RcCausticsSnapshot &snapshot);
 
 // The snapshot twin of sampleSurfaceCausticsIrradiance: the same card-texel
 // bilinear, depth-gated read over the published receiver data.
 bool sampleCausticsSurfaceIrradiance(
-    const GiCausticSurfaceSnapshot &surface, float texelDepthTolerance, const glm::vec3 &position,
+    const RcCausticSurfaceSnapshot &surface, float texelDepthTolerance, const glm::vec3 &position,
     const glm::vec3 &normal, glm::vec3 &outIrradiance);
 
 // ---- pipeline.cpp ------------------------------------------------------------------
 
 // Runs one amortized GI frame: capture, direct, indirect + probe stages.
 // Blocks until the stages finish. Returns false when a stage failed.
-bool runGiFrame(GiPipelineState &state, TaskScheduler *scheduler);
+bool runRadianceFrame(RcPipelineState &state, TaskScheduler *scheduler);
 
 // Applies one model transform to a surface and refreshes the derived
-// matrices/bounds. Returns false (leaving the surface untouched) when the
-// transform is singular - its inverse or normal matrix is not finite.
-bool updateSurfaceTransform(GiSurface &surface, const glm::mat4 &transform);
+// matrices/bounds (the shared scene core's applySurfaceTransform), then
+// invalidates the surface's cached lighting: the cards are local-space, so a
+// moved surface keeps its captured data while the cached direct/indirect
+// radiance turns stale (new shadows, new light angles), and the caustic
+// deposits describe world-space landings that no longer match. Returns false
+// (leaving the surface untouched) when the transform is singular - its
+// inverse or normal matrix is not finite.
+bool updateSurfaceTransform(RcSurface &surface, const glm::mat4 &transform);
 
 // Dynamic relight marking: every probe of both levels whose lattice position
 // lies inside the given world volume re-traces from scratch on its next update
 // (fresh probes are served first by the planning pass), so a moved, deformed,
 // created, or destroyed surface refreshes the world radiance cache around it
 // instead of waiting out the rotating stratum cycle.
-void markProbesNearVolume(GiPipelineState &state, const glm::vec3 &minBounds, const glm::vec3 &maxBounds);
+void markProbesNearVolume(RcPipelineState &state, const glm::vec3 &minBounds, const glm::vec3 &maxBounds);
 
 // ---- gather.cpp ---------------------------------------------------------------------
 
@@ -1005,57 +1059,57 @@ void markProbesNearVolume(GiPipelineState &state, const glm::vec3 &minBounds, co
 // temporal accumulation converges. The GBuffer resolution is the pushed
 // gather viewport divided by gather.field_scale when a consumer set one,
 // else the fixed debug internal size.
-void runGatherPasses(GiPipelineState &state, TaskScheduler *scheduler, std::uint32_t gatherPasses);
+void runGatherPasses(RcPipelineState &state, TaskScheduler *scheduler, std::uint32_t gatherPasses);
 void composeDebugView(
-    GiPipelineState &state, TaskScheduler *scheduler, GiDebugView view, std::vector<std::uint8_t> &outRgb);
-void referencePathTrace(GiPipelineState &state, TaskScheduler *scheduler, std::vector<std::uint8_t> &outRgb);
+    RcPipelineState &state, TaskScheduler *scheduler, RadianceDebugView view, std::vector<std::uint8_t> &outRgb);
+void referencePathTrace(RcPipelineState &state, TaskScheduler *scheduler, std::vector<std::uint8_t> &outRgb);
 bool exportDebugView(
-    GiPipelineState &state, TaskScheduler *scheduler, GiDebugView view, const char *filePath, GiError *error);
+    RcPipelineState &state, TaskScheduler *scheduler, RadianceDebugView view, const char *filePath, RadianceError *error);
 
 // ---- lighting.cpp ------------------------------------------------------------------
 
-// Projects a radiance array onto the 9-coefficient SH2 basis (GiProbe order,
+// Projects a radiance array onto the 9-coefficient SH2 basis (RadianceProbe order,
 // pre-multiplied by the basis normalization constants so evaluateSh2Irradiance
 // is a plain polynomial) using per-direction solid-angle weights and the
 // per-direction basis table that buildProbeDirectionTable fills, then
 // suppresses ringing so the irradiance never goes negative.
 void projectRadianceToSh2(
     const float *basis, const glm::vec3 *radiance, const float *weights, std::size_t count, float *outSh2);
-glm::vec3 directLightRadiance(const GiPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal);
+glm::vec3 directLightRadiance(const RcPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal);
 // Shadow transmittance toward the sun (0..1): transparent surfaces soften
 // the shadow by their (1 - opacity) share instead of blocking it.
-float sunShadowTransmittance(const GiPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal);
+float sunShadowTransmittance(const RcPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal);
 
 // Surface cache lookups at a point given in the surface's LOCAL space.
-void sampleSurfaceCacheLocal(const GiPipelineState &state, const GiSurface &surface, const glm::vec3 &localPosition,
+void sampleSurfaceCacheLocal(const RcPipelineState &state, const RcSurface &surface, const glm::vec3 &localPosition,
     const glm::vec3 &localNormal, bool includeIndirect, glm::vec3 &outRadiance);
-void sampleSurfaceAlbedoLocal(const GiPipelineState &state, const GiSurface &surface, const glm::vec3 &localPosition,
+void sampleSurfaceAlbedoLocal(const RcPipelineState &state, const RcSurface &surface, const glm::vec3 &localPosition,
     const glm::vec3 &localNormal, glm::vec3 &outAlbedo);
 // World-space convenience wrappers (debug views).
-void sampleSurfaceCache(const GiPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position,
+void sampleSurfaceCache(const RcPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position,
     const glm::vec3 &normal, bool includeIndirect, glm::vec3 &outRadiance);
-void sampleSurfaceAlbedo(const GiPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position,
+void sampleSurfaceAlbedo(const RcPipelineState &state, std::uint32_t surfaceIndex, const glm::vec3 &position,
     const glm::vec3 &normal, glm::vec3 &outAlbedo);
-void radianceAtHit(const GiPipelineState &state, const GiShadingHit &hit, bool includeIndirect, glm::vec3 &outRadiance);
+void radianceAtHit(const RcPipelineState &state, const RcShadingHit &hit, bool includeIndirect, glm::vec3 &outRadiance);
 
-void gatherDirectLightingUnit(GiPipelineState &state, const GiTexelWork &unit);
+void gatherDirectLightingUnit(RcPipelineState &state, const RcTexelWork &unit);
 // Writes the new indirect radiance of the unit's texels into `scratch`
 // (one entry per texel of the unit); commitIndirectUnit copies it over the
 // cache after every stage task finished, so concurrent traces never observe a
 // half-updated cache.
-void gatherIndirectLightingUnit(GiPipelineState &state, const GiTexelWork &unit, glm::vec3 *scratch);
-void commitIndirectUnit(GiPipelineState &state, const GiTexelWork &unit, const glm::vec3 *scratch);
-void updateProbe(GiPipelineState &state, std::uint32_t levelIndex, std::uint32_t slot);
+void gatherIndirectLightingUnit(RcPipelineState &state, const RcTexelWork &unit, glm::vec3 *scratch);
+void commitIndirectUnit(RcPipelineState &state, const RcTexelWork &unit, const glm::vec3 *scratch);
+void updateProbe(RcPipelineState &state, std::uint32_t levelIndex, std::uint32_t slot);
 
 // Trilinear interpolation of the world radiance cache at a world position:
 // returns false when the position lies outside the level or no probe around
 // it holds valid data.
-bool worldCacheLevelRadiance(const GiPipelineState &state, const GiProbeLevel &level, const glm::vec3 &position,
+bool worldCacheLevelRadiance(const RcPipelineState &state, const RcProbeLevel &level, const glm::vec3 &position,
     const glm::vec3 &direction, glm::vec3 &outRadiance);
 // SH2 irradiance of the world cache at a position/normal; levels are tried
 // from the finest to the coarsest. Returns false when no level covers it.
 bool worldCacheIrradiance(
-    const GiPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal, glm::vec3 &outIrradiance);
+    const RcPipelineState &state, const glm::vec3 &position, const glm::vec3 &normal, glm::vec3 &outIrradiance);
 
 } // namespace radiance_cache
 } // namespace engine

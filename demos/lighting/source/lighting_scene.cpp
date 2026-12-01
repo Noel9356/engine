@@ -26,10 +26,10 @@ namespace
 
 using engine::direct_lighting::DirectLightDescription;
 using engine::direct_lighting::DirectLightType;
-using engine::radiance_cache::GiSurfaceDescription;
-using engine::radiance_cache::giSurfaceFlagDynamic;
-using engine::radiance_cache::GiError;
-using engine::radiance_cache::invalidGiSurface;
+using engine::radiance_cache::RadianceSurfaceDescription;
+using engine::radiance_cache::radianceSurfaceFlagDynamic;
+using engine::radiance_cache::RadianceError;
+using engine::radiance_cache::invalidRadianceSurface;
 using engine::radiance_cache::RadianceCacheCapability;
 using engine::reflection_field::reflectionSurfaceFlagDynamic;
 using engine::reflection_field::ReflectionError;
@@ -488,7 +488,7 @@ LightingScene::~LightingScene()
 {
     for (Instance &instance : instances_)
     {
-        if (giCapability_ != nullptr && instance.giSurface != invalidGiSurface)
+        if (giCapability_ != nullptr && instance.giSurface != invalidRadianceSurface)
         {
             giCapability_->destroySurface(giCapability_->self, instance.giSurface);
         }
@@ -500,7 +500,7 @@ LightingScene::~LightingScene()
     }
     for (ShowcasePiece &piece : showcasePieces_)
     {
-        if (giCapability_ != nullptr && piece.giSurface != invalidGiSurface)
+        if (giCapability_ != nullptr && piece.giSurface != invalidRadianceSurface)
         {
             giCapability_->destroySurface(giCapability_->self, piece.giSurface);
         }
@@ -522,7 +522,7 @@ LightingScene::~LightingScene()
     }
     if (giCapability_ != nullptr)
     {
-        for (engine::radiance_cache::GiSurfaceHandle surface : groundGiSurfaces_)
+        for (engine::radiance_cache::RadianceSurfaceHandle surface : groundGiSurfaces_)
         {
             giCapability_->destroySurface(giCapability_->self, surface);
         }
@@ -1850,7 +1850,7 @@ bool LightingScene::buildShowcase()
 bool LightingScene::registerBorrowedGeometry(const std::vector<glm::vec3> &positions,
     const std::vector<glm::vec3> &normals, const std::vector<glm::vec3> &colors,
     const std::vector<std::uint32_t> &indices, const glm::mat4 &transform, const SurfaceFacts &facts,
-    engine::radiance_cache::GiSurfaceHandle &outGiSurface,
+    engine::radiance_cache::RadianceSurfaceHandle &outGiSurface,
     engine::reflection_field::ReflectionSurfaceHandle &outReflectionSurface)
 {
     // One shared registration path for every borrowed-geometry surface (the
@@ -1863,7 +1863,7 @@ bool LightingScene::registerBorrowedGeometry(const std::vector<glm::vec3> &posit
     }
     if (giCapability_ != nullptr)
     {
-        GiSurfaceDescription description;
+        RadianceSurfaceDescription description;
         description.positions           = &positions[0].x;
         description.positionStrideBytes = sizeof(glm::vec3);
         description.normals             = &normals[0].x;
@@ -1883,10 +1883,10 @@ bool LightingScene::registerBorrowedGeometry(const std::vector<glm::vec3> &posit
         description.emissiveIntensity = facts.emissiveIntensity;
         description.opacity            = facts.opacity;
         description.indexOfRefraction  = facts.indexOfRefraction;
-        description.flagBits           = facts.dynamic ? giSurfaceFlagDynamic : 0u;
-        GiError error = GiError::None;
+        description.flagBits           = facts.dynamic ? radianceSurfaceFlagDynamic : 0u;
+        RadianceError error = RadianceError::None;
         outGiSurface = giCapability_->createSurface(giCapability_->self, &description, &error);
-        if (outGiSurface == invalidGiSurface)
+        if (outGiSurface == invalidRadianceSurface)
         {
             std::fprintf(stderr, "demo_lighting: GI registration failed (error %u)\n",
                 static_cast<std::uint32_t>(error));
@@ -2023,7 +2023,7 @@ bool LightingScene::registerSurfaces()
             {
                 continue;
             }
-            engine::radiance_cache::GiSurfaceHandle             giHandle = invalidGiSurface;
+            engine::radiance_cache::RadianceSurfaceHandle             giHandle = invalidRadianceSurface;
             engine::reflection_field::ReflectionSurfaceHandle   reflectionHandle
                 = engine::reflection_field::invalidReflectionSurface;
             if (!registerBorrowedGeometry(positions, normals, colors, quadrantIndices,
@@ -2097,7 +2097,7 @@ bool LightingScene::registerSurfaces()
             {&poolCurbGeometry_, 0u}, {&poolFloorGeometry_, 1u}, {&poolWaterGeometry_, 2u}};
         for (const ShowcaseMeshEntry &mesh : meshes)
         {
-            engine::radiance_cache::GiSurfaceHandle           giHandle = invalidGiSurface;
+            engine::radiance_cache::RadianceSurfaceHandle           giHandle = invalidRadianceSurface;
             engine::reflection_field::ReflectionSurfaceHandle reflectionHandle
                 = engine::reflection_field::invalidReflectionSurface;
             if (!registerBorrowedGeometry(mesh.geometry->positions, mesh.geometry->normals, mesh.geometry->colors,
@@ -2247,7 +2247,7 @@ void LightingScene::pushDynamicTransforms()
             continue;
         }
         const glm::mat4 &transform = instance.dynamicTransform;
-        if (giCapability_ != nullptr && instance.giSurface != invalidGiSurface)
+        if (giCapability_ != nullptr && instance.giSurface != invalidRadianceSurface)
         {
             giCapability_->updateSurfaceTransform(giCapability_->self, instance.giSurface, &transform[0][0]);
         }
@@ -2332,9 +2332,9 @@ void LightingScene::updateWater(double simSeconds)
     // is the pool placement captured at registration time - identical to
     // what registerBorrowedGeometry composed.
     const glm::mat4 poolTransform = composeTransform(showcasePoolCenter_, 0.0f, 1.0f);
-    if (refreshRegistries && giCapability_ != nullptr && poolWaterGiSurface_ != invalidGiSurface)
+    if (refreshRegistries && giCapability_ != nullptr && poolWaterGiSurface_ != invalidRadianceSurface)
     {
-        GiSurfaceDescription description;
+        RadianceSurfaceDescription description;
         description.positions           = &poolWaterGeometry_.positions[0].x;
         description.positionStrideBytes = sizeof(glm::vec3);
         description.normals             = &poolWaterGeometry_.normals[0].x;
@@ -2350,8 +2350,8 @@ void LightingScene::updateWater(double simSeconds)
         description.albedoColor[2] = showcaseMaterials_[2u].baseColor[2];
         description.opacity         = showcaseMaterials_[2u].opacity;
         description.indexOfRefraction = showcaseMaterials_[2u].indexOfRefraction;
-        description.flagBits         = giSurfaceFlagDynamic;
-        GiError error = GiError::None;
+        description.flagBits         = radianceSurfaceFlagDynamic;
+        RadianceError error = RadianceError::None;
         giCapability_->updateSurface(giCapability_->self, poolWaterGiSurface_, &description, &error);
     }
     if (refreshRegistries && reflectionCapability_ != nullptr
@@ -2577,7 +2577,7 @@ std::uint32_t LightingScene::selfTest()
     }
     for (const Instance &instance : instances_)
     {
-        if (giCapability_ != nullptr && instance.giSurface == invalidGiSurface)
+        if (giCapability_ != nullptr && instance.giSurface == invalidRadianceSurface)
         {
             ++failures;
             break;
@@ -2606,7 +2606,7 @@ std::uint32_t LightingScene::selfTest()
         }
         for (const ShowcasePiece &piece : showcasePieces_)
         {
-            if (giCapability_ != nullptr && piece.giSurface == invalidGiSurface)
+            if (giCapability_ != nullptr && piece.giSurface == invalidRadianceSurface)
             {
                 ++failures;
                 break;

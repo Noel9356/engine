@@ -93,7 +93,7 @@ public:
     void setCamera(const CameraMatrices &newCamera) override;
     void setEnvironment(const pbr::PbrEnvironment &environment) override;
     void setDirectLights(const direct_lighting::DirectLight *lights, std::uint32_t count) override;
-    void setProbeGrid(const GiProbeGrid &grid) override;
+    void setProbeGrid(const ProbeGrid &grid) override;
     // The reflection_field field composite runs in the software rasterizer
     // (see docs/backends.md); this side keeps the interface complete and the
     // snapshot counts zero so renderer.cpp's version polling stays uniform.
@@ -392,7 +392,7 @@ private:
     ProbeGridUniformData packedProbeGrid_{};
     std::uint64_t        probeGridRevision_    = 0;
     bool                 probeGridDirty_       = false;
-    std::vector<float>   packedProbeRecords_{}; // giProbeRecordFloats floats per probe
+    std::vector<float>   packedProbeRecords_{}; // probeGridRecordFloats floats per probe
 
     // reflection_field hook: setReflectionField copies the borrowed snapshot
     // into pendingReflectionField_ and bumps pendingFieldRevision_ (the copy

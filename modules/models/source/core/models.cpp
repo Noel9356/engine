@@ -23,12 +23,14 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <initializer_list>
 #include <limits>
 #include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace engine
@@ -48,6 +50,9 @@ using detail::normalizedRotation;
 using detail::reportError;
 
 constexpr std::size_t maximumModelPathLength = 16384;
+// Cap on caller-supplied material search paths in load options (module
+// configuration reads the string as given).
+constexpr std::size_t maximumMaterialSearchPathBytes = 4096;
 
 std::size_t boundedStringLength(const char *value, std::size_t maximum) noexcept
 {
@@ -61,6 +66,53 @@ std::size_t boundedStringLength(const char *value, std::size_t maximum) noexcept
         ++length;
     }
     return length;
+}
+
+// Reads a float-array key into `target` under the transform keys' shared
+// validation: arrays shorter than `componentCount` are ignored entirely,
+// each kept component must be finite and within the shared transform
+// magnitude, and a component that fails the check is skipped while the
+// remaining components still apply.
+void readFloatComponents(ParticipantContext &context, const char *key, std::size_t componentCount, float *target)
+{
+    const std::vector<double> components = context.configurationFloatingArrayInSection("models", key);
+    if (components.size() < componentCount)
+    {
+        return;
+    }
+    for (std::size_t component = 0; component < componentCount; ++component)
+    {
+        if (std::isfinite(components[component]) && std::abs(components[component]) <= maximumTransformMagnitude)
+        {
+            target[component] = static_cast<float>(components[component]);
+        }
+    }
+}
+
+// Applies a boolean key when present; absence keeps the current value.
+void readBooleanInto(ParticipantContext &context, const char *key, bool &target)
+{
+    if (const auto value = context.configurationBooleanInSection("models", key))
+    {
+        target = *value;
+    }
+}
+
+// Matches a stored name against a name/value table. Returns the matching
+// entry's value, or nothing when the name is unknown; callers decide whether
+// an unknown name stays silent or prints a diagnostic.
+template <typename Enum>
+std::optional<Enum> enumFromName(const std::string &stored,
+    std::initializer_list<std::pair<const char *, Enum>> values)
+{
+    for (const auto &entry : values)
+    {
+        if (stored == entry.first)
+        {
+            return entry.second;
+        }
+    }
+    return std::nullopt;
 }
 
 // Module implementation. Owns every loaded model (handle -> record), the
@@ -134,65 +186,17 @@ private:
         // models.search_paths: directories probed in order for relative model paths.
         searchPaths_ = context.configurationStringArrayInSection("models", "search_paths");
 
-        // models.scale: per-axis factor; each kept component must be finite, |v| <= 1e12.
-        const std::vector<double> scale = context.configurationFloatingArrayInSection("models", "scale");
-        if (scale.size() >= 3)
-        {
-            for (std::size_t axis = 0; axis < 3; ++axis)
-            {
-                if (std::isfinite(scale[axis]) && std::abs(scale[axis]) <= maximumTransformMagnitude)
-                {
-                    defaultOptions_.scale[axis] = static_cast<float>(scale[axis]);
-                }
-            }
-        }
-        // models.translation: post-transform offset; same per-component validation.
-        const std::vector<double> translation = context.configurationFloatingArrayInSection("models", "translation");
-        if (translation.size() >= 3)
-        {
-            for (std::size_t axis = 0; axis < 3; ++axis)
-            {
-                if (std::isfinite(translation[axis]) && std::abs(translation[axis]) <= maximumTransformMagnitude)
-                {
-                    defaultOptions_.translation[axis] = static_cast<float>(translation[axis]);
-                }
-            }
-        }
-        // models.pivot: point positions are rotated/scaled around; same validation.
-        const std::vector<double> pivot = context.configurationFloatingArrayInSection("models", "pivot");
-        if (pivot.size() >= 3)
-        {
-            for (std::size_t axis = 0; axis < 3; ++axis)
-            {
-                if (std::isfinite(pivot[axis]) && std::abs(pivot[axis]) <= maximumTransformMagnitude)
-                {
-                    defaultOptions_.pivot[axis] = static_cast<float>(pivot[axis]);
-                }
-            }
-        }
-        // models.uv_scale / uv_offset: 2-component UV transform, validated like scale.
-        const std::vector<double> uvScale = context.configurationFloatingArrayInSection("models", "uv_scale");
-        if (uvScale.size() >= 2)
-        {
-            for (std::size_t axis = 0; axis < 2; ++axis)
-            {
-                if (std::isfinite(uvScale[axis]) && std::abs(uvScale[axis]) <= maximumTransformMagnitude)
-                {
-                    defaultOptions_.uvScale[axis] = static_cast<float>(uvScale[axis]);
-                }
-            }
-        }
-        const std::vector<double> uvOffset = context.configurationFloatingArrayInSection("models", "uv_offset");
-        if (uvOffset.size() >= 2)
-        {
-            for (std::size_t axis = 0; axis < 2; ++axis)
-            {
-                if (std::isfinite(uvOffset[axis]) && std::abs(uvOffset[axis]) <= maximumTransformMagnitude)
-                {
-                    defaultOptions_.uvOffset[axis] = static_cast<float>(uvOffset[axis]);
-                }
-            }
-        }
+        // Transform keys share one validation: per-component finite values
+        // bounded by the shared transform magnitude, shorter arrays ignored.
+        // models.scale: per-axis factor applied with the rotation.
+        readFloatComponents(context, "scale", 3, defaultOptions_.scale);
+        // models.translation: post-transform offset.
+        readFloatComponents(context, "translation", 3, defaultOptions_.translation);
+        // models.pivot: point positions are rotated/scaled around.
+        readFloatComponents(context, "pivot", 3, defaultOptions_.pivot);
+        // models.uv_scale / uv_offset: 2-component UV transform.
+        readFloatComponents(context, "uv_scale", 2, defaultOptions_.uvScale);
+        readFloatComponents(context, "uv_offset", 2, defaultOptions_.uvOffset);
         // models.rotation: unit quaternion (x y z w). Rejected as a whole unless all
         // four components are finite and the length exceeds 1e-8, then normalized.
         const std::vector<double> rotation = context.configurationFloatingArrayInSection("models", "rotation");
@@ -209,24 +213,17 @@ private:
             }
         }
         // models.normal_mode: preserve_smooth_missing | preserve | smooth | flat.
-        const std::optional<std::string> normalMode = context.configurationStringInSection("models", "normal_mode");
-        if (normalMode.has_value())
+        // Unknown names announce themselves and keep the default.
+        if (const auto normalMode = context.configurationStringInSection("models", "normal_mode"))
         {
-            if (*normalMode == "preserve_smooth_missing")
+            const auto mode = enumFromName<ModelNormalMode>(*normalMode,
+                {{"preserve_smooth_missing", ModelNormalMode::PreserveOrGenerateSmooth},
+                    {"preserve", ModelNormalMode::PreserveOnly},
+                    {"smooth", ModelNormalMode::GenerateSmooth},
+                    {"flat", ModelNormalMode::GenerateFlat}});
+            if (mode.has_value())
             {
-                defaultOptions_.normalMode = ModelNormalMode::PreserveOrGenerateSmooth;
-            }
-            else if (*normalMode == "preserve")
-            {
-                defaultOptions_.normalMode = ModelNormalMode::PreserveOnly;
-            }
-            else if (*normalMode == "smooth")
-            {
-                defaultOptions_.normalMode = ModelNormalMode::GenerateSmooth;
-            }
-            else if (*normalMode == "flat")
-            {
-                defaultOptions_.normalMode = ModelNormalMode::GenerateFlat;
+                defaultOptions_.normalMode = *mode;
             }
             else
             {
@@ -237,26 +234,11 @@ private:
         }
         // The remaining boolean keys keep their built-in default when absent;
         // no value validation is needed beyond presence.
-        if (const auto value = context.configurationBooleanInSection("models", "flip_texture_v"))
-        {
-            defaultOptions_.flipTextureV = *value;
-        }
-        if (const auto value = context.configurationBooleanInSection("models", "import_vertex_colors"))
-        {
-            defaultOptions_.importVertexColors = *value;
-        }
-        if (const auto value = context.configurationBooleanInSection("models", "weld_vertices"))
-        {
-            defaultOptions_.weldVertices = *value;
-        }
-        if (const auto value = context.configurationBooleanInSection("models", "import_materials"))
-        {
-            defaultOptions_.importMaterials = *value;
-        }
-        if (const auto value = context.configurationBooleanInSection("models", "optimize_mesh"))
-        {
-            defaultOptions_.optimizeMesh = *value;
-        }
+        readBooleanInto(context, "flip_texture_v", defaultOptions_.flipTextureV);
+        readBooleanInto(context, "import_vertex_colors", defaultOptions_.importVertexColors);
+        readBooleanInto(context, "weld_vertices", defaultOptions_.weldVertices);
+        readBooleanInto(context, "import_materials", defaultOptions_.importMaterials);
+        readBooleanInto(context, "optimize_mesh", defaultOptions_.optimizeMesh);
         // Optimization pass switches default to true even when the key is absent.
         optimizationOptions_.vertexCache
             = context.configurationBooleanInSection("models", "optimize_vertex_cache").value_or(true);
@@ -315,49 +297,31 @@ private:
                     "models module: ignoring [models] simplify_target_error; expected a finite value in 0.0..1.0\n");
             }
         }
-        // models.format: auto | obj | stl | ply | off | gltf | glb. Unknown names are
-        // silently ignored, leaving "auto" (importer chosen from the extension).
+        // models.format: auto | obj | stl | ply | off | gltf | glb. Unknown names
+        // are silently ignored, leaving "auto" (importer chosen from the extension).
         if (const auto value = context.configurationStringInSection("models", "format"))
         {
-            if (*value == "obj")
+            if (const auto format = enumFromName<ModelFormat>(*value,
+                    {{"auto", ModelFormat::Auto},
+                        {"obj", ModelFormat::Obj},
+                        {"stl", ModelFormat::Stl},
+                        {"ply", ModelFormat::Ply},
+                        {"off", ModelFormat::Off},
+                        {"gltf", ModelFormat::Gltf},
+                        {"glb", ModelFormat::Gltf}}))
             {
-                defaultOptions_.format = ModelFormat::Obj;
-            }
-            else if (*value == "stl")
-            {
-                defaultOptions_.format = ModelFormat::Stl;
-            }
-            else if (*value == "ply")
-            {
-                defaultOptions_.format = ModelFormat::Ply;
-            }
-            else if (*value == "off")
-            {
-                defaultOptions_.format = ModelFormat::Off;
-            }
-            else if (*value == "gltf" || *value == "glb")
-            {
-                defaultOptions_.format = ModelFormat::Gltf;
-            }
-            else if (*value == "auto")
-            {
-                defaultOptions_.format = ModelFormat::Auto;
+                defaultOptions_.format = *format;
             }
         }
         // models.winding_mode: automatic | preserve | reverse; unknown names ignored.
         if (const auto value = context.configurationStringInSection("models", "winding_mode"))
         {
-            if (*value == "automatic")
+            if (const auto windingMode = enumFromName<ModelWindingMode>(*value,
+                    {{"automatic", ModelWindingMode::Automatic},
+                        {"preserve", ModelWindingMode::Preserve},
+                        {"reverse", ModelWindingMode::Reverse}}))
             {
-                defaultOptions_.windingMode = ModelWindingMode::Automatic;
-            }
-            else if (*value == "preserve")
-            {
-                defaultOptions_.windingMode = ModelWindingMode::Preserve;
-            }
-            else if (*value == "reverse")
-            {
-                defaultOptions_.windingMode = ModelWindingMode::Reverse;
+                defaultOptions_.windingMode = *windingMode;
             }
         }
         if (const auto value = context.configurationStringInSection("models", "material_search_path"))
@@ -512,43 +476,39 @@ private:
                                            : (extension == ".off" || extension == ".coff") ? ModelFormat::Off
                                            : (extension == ".gltf" || extension == ".glb") ? ModelFormat::Gltf
                                                                                            : ModelFormat::Auto);
-        if (format == ModelFormat::Obj)
+        switch (format)
         {
+        case ModelFormat::Obj:
             if (!detail::importObjFile(*resolved, record, selectedOptions, transform, materialSearchPath_, error))
             {
                 return invalidModel;
             }
-        }
-        else if (format == ModelFormat::Stl)
-        {
+            break;
+        case ModelFormat::Stl:
             if (!detail::importStlFile(*resolved, record, selectedOptions, transform, error))
             {
                 return invalidModel;
             }
-        }
-        else if (format == ModelFormat::Ply)
-        {
+            break;
+        case ModelFormat::Ply:
             if (!detail::importPlyFile(*resolved, record, selectedOptions, transform, error))
             {
                 return invalidModel;
             }
-        }
-        else if (format == ModelFormat::Off)
-        {
+            break;
+        case ModelFormat::Off:
             if (!detail::importOffFile(*resolved, record, selectedOptions, transform, error))
             {
                 return invalidModel;
             }
-        }
-        else if (format == ModelFormat::Gltf)
-        {
+            break;
+        case ModelFormat::Gltf:
             if (!detail::importGltfFile(*resolved, record, selectedOptions, transform, error))
             {
                 return invalidModel;
             }
-        }
-        else
-        {
+            break;
+        default:
             std::fprintf(stderr,
                 "models module: unsupported model format '%s' (%s)\n",
                 resolved->extension().string().c_str(),
@@ -625,7 +585,8 @@ private:
         if (options.normalMode > ModelNormalMode::GenerateFlat || options.format > ModelFormat::Gltf
             || options.windingMode > ModelWindingMode::Reverse
             || (options.materialSearchPath != nullptr
-                && boundedStringLength(options.materialSearchPath, 4097u) > 4096u))
+                && boundedStringLength(options.materialSearchPath, maximumMaterialSearchPathBytes + 1u)
+                    > maximumMaterialSearchPathBytes))
         {
             return false;
         }

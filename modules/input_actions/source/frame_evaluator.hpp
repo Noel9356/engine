@@ -25,6 +25,34 @@ namespace engine::input_actions
 namespace internal
 {
 
+// Identifies a control (kind + device + code) for consumption tracking. The
+// control kind is part of the key so the same device/code pair can be both
+// pressed-as-button and read-as-axis without aliasing.
+struct ControlKey
+{
+    InputControlKind control = InputControlKind::Key;
+    std::uint32_t    device  = 0;
+    std::uint32_t    code    = 0;
+    friend bool      operator==(const ControlKey &, const ControlKey &) = default;
+};
+
+// Fibonacci-style mixing hash for ControlKey. Adequate for the small sets the
+// per-frame consumption tracking produces; numbers chosen from the golden ratio.
+struct ControlKeyHash
+{
+    std::size_t operator()(const ControlKey &key) const noexcept
+    {
+        std::size_t value = static_cast<std::size_t>(key.control);
+        value             = value * 0x9e3779b1u + key.device;
+        value             = value * 0x9e3779b1u + key.code;
+        return value;
+    }
+};
+
+// Ceiling for the pre-sized consumption scratch containers, so a host with
+// enormous configured caps cannot ask for a gigabyte reserve at startup.
+inline constexpr std::size_t maximumConsumptionScratchReserve = 65536;
+
 class FrameEvaluator
 {
 public:
@@ -34,7 +62,8 @@ public:
         // Pre-size the frame scratch containers from the configured caps so the
         // steady-state frame does not allocate.
         consumedControls_.reserve(
-            std::min<std::size_t>(config.maximumActionsPerContext * config.maximumBindingsPerAction, 65536));
+            std::min<std::size_t>(config.maximumActionsPerContext * config.maximumBindingsPerAction,
+                maximumConsumptionScratchReserve));
         pendingConsumption_.reserve(
             config.maximumActionsPerContext * std::min<std::size_t>(config.maximumBindingsPerAction, 8));
         activeControls_.reserve(config.maximumBindingsPerAction);

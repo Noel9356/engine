@@ -14,6 +14,7 @@
 #pragma once
 
 #include <engine/ui/capabilities.hpp>
+#include <engine/util/module_error.hpp>
 #include "ui_configuration.hpp"
 
 #include <cstdint>
@@ -35,14 +36,9 @@ namespace ui
 namespace backend
 {
 
-// Writes an error code through an optional out-parameter.
-inline void setError(UiError *outError, UiError error)
-{
-    if (outError != nullptr)
-    {
-        *outError = error;
-    }
-}
+// Writes an error code through an optional out-parameter: the shared
+// engine::util helper keeps the capability error convention in one place.
+using util::setModuleError;
 
 // One created context: the native ImGui context plus the draw-data buffers
 // the ABI hands out. ownerThread is fixed at creation and checked on every

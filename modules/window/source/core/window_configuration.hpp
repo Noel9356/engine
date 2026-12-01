@@ -17,13 +17,13 @@ namespace engine
 namespace window
 {
 
-// Built-in fallbacks used when [window] configuration does not say otherwise.
+// Built-in fallbacks used when [window] configuration does not say
+// otherwise. The defaults shared with the internal structures (event-queue
+// capacity, gamepad knobs, touch contacts) live with those structures in
+// window_backend.hpp so each default exists in exactly one place.
 inline constexpr std::uint32_t defaultWindowWidth         = 1280;
 inline constexpr std::uint32_t defaultWindowHeight        = 720;
-inline constexpr std::uint32_t defaultEventQueueCapacity  = 4096;
 inline constexpr const char   *defaultWindowTitle         = "engine";
-inline constexpr bool         defaultGamepadPolling      = true;
-inline constexpr float        defaultGamepadAxisEpsilon  = 0.0005f;
 
 // Parsed [window] section: window-creation defaults plus runtime knobs.
 // The optional<> booleans distinguish "unset" from false so window creation
@@ -74,7 +74,8 @@ struct WindowModuleConfiguration
     float gamepadAxisEpsilon = defaultGamepadAxisEpsilon;
 
     // Resource limits copied into every window created afterwards (clipboard
-    // cap, dropped-file batch caps, headless surface budget).
+    // cap, dropped-file batch caps, headless surface budget, touch-contact
+    // cap).
     WindowLimits limits;
 };
 

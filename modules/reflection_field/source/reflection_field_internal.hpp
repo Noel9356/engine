@@ -40,7 +40,10 @@
 #include <engine/reflection_field/capabilities.hpp>
 #include <engine/pbr/capabilities.hpp>
 #include <engine/renderer/lighting_cpu_pipeline.hpp>
+#include <engine/renderer/lighting_module_support.hpp>
 #include <engine/renderer/lighting_ray_core.hpp>
+#include <engine/renderer/lighting_scene_core.hpp>
+#include <engine/renderer/lighting_view_raster.hpp>
 
 #include <exception>
 #include <glm/ext/matrix_float3x3.hpp>
@@ -83,12 +86,28 @@ using engine::lighting::qualityScale;
 using engine::lighting::safeInverseDirection;
 using engine::lighting::slabTest;
 using engine::lighting::rayTriangle;
+using engine::lighting::buildSurfaceGeometry;
+using engine::lighting::buildSurfaceBvh;
+using engine::lighting::buildSceneTlas;
+using engine::lighting::localShadingAt;
+using engine::lighting::traceSurfaces;
+using engine::lighting::applySurfaceTransform;
+using engine::lighting::traverseSurfaceGeometry;
+using engine::lighting::SceneSurfaceHit;
+using engine::lighting::SceneLocalShading;
+using engine::lighting::sceneNoSurface;
+using engine::lighting::ConfigSectionReader;
+using engine::lighting::FallbackEnvironment;
+using engine::lighting::StaticFrameTracker;
+using engine::lighting::SurfaceRegistry;
+using engine::lighting::matrixEqualsColumnMajor;
+using engine::lighting::snapshotEnvironmentInto;
 
 // Directional radiance of one probe's SH2 projection along `direction`: the
 // stored coefficients are the standard SH coefficients pre-multiplied by
 // their basis normalization constants (the radiance_cache convention), so the plain
 // polynomial below evaluates the radiance and a constant radiance L projects
-// to exactly C00 = L. sh2 is 27 floats in the GiProbe [basis][channel] order.
+// to exactly C00 = L. sh2 is 27 floats in the RadianceProbe [basis][channel] order.
 inline void evaluateSh2Radiance(const float sh2[27], const glm::vec3 &direction, glm::vec3 &outRadiance)
 {
     // The shared vectorized twin (lighting_ray_core.hpp): the three channels
@@ -155,7 +174,7 @@ struct ReflectionSettings
     // Screen traces: marching step budget and thin-occluder thickness (the
     // depth slack a ray may pass behind a surface and still count as a hit).
     std::uint32_t screenTraceMaxSteps    = 48;
-    float         screenTraceThickness   = 0.5f;
+    float         screenTraceThickness   = 0.25f;
     // Grazing-rejection cosine (screen_trace.grazing_limit): a candidate hit
     // whose stored normal meets the ray at a shallower angle than this is
     // refused and the march continues. Depth comparisons alone accept those
@@ -204,10 +223,17 @@ struct ReflectionSettings
     // Wall-clock budget for the whole evaluate (update_budget_milliseconds).
     // 0 traces every texel every frame (the fixed pipeline); a positive
     // value engages the adaptive stride governor: the measured evaluate cost
-    // feeds back into a 1..8 trace interleave (the skipped texels carry their
-    // reprojected temporal history), so the field refreshes at whatever rate
-    // THIS machine can afford inside the budget.
+    // feeds back into a 1..max_update_stride trace interleave (the skipped
+    // texels carry their reprojected temporal history), so the field
+    // refreshes at whatever rate THIS machine can afford inside the budget.
     double        updateBudgetMilliseconds = 0.0;
+    // Trace-interleave bounds of that governor (see
+    // temporal.max_update_stride / temporal.update_stride_hold_frames): the
+    // stride never exceeds the cap (a texel always traces within stride
+    // frames), and the hysteresis hold keeps the interleave from oscillating
+    // frame to frame.
+    std::uint32_t maxUpdateStride          = 8;
+    std::uint32_t updateStrideHoldFrames   = 8;
     float         neighborhoodClampSigma = 1.0f;
 
     // Luminance variance threshold above which the bilateral filter smooths.
@@ -236,48 +262,30 @@ struct ReflectionSettings
 };
 
 // ---- scene -------------------------------------------------------------------------
-
-// Triangle stored in BVH leaf order for cache-friendly traversal (Moller-
-// Trumbore inputs) plus the source triangle index.
-struct RfPackedTriangle
-{
-    glm::vec3     v0{0.0f};
-    glm::vec3     edge1{0.0f};
-    glm::vec3     edge2{0.0f};
-    std::uint32_t triangle = 0;
-};
-
-// Triangle soup in local space plus its BVH. Traces transform the ray into
-// local space, so dynamic surfaces only update their transform.
-struct RfSurfaceGeometry
-{
-    std::vector<glm::vec3>    positions;
-    std::vector<glm::vec3>    normals; // smooth vertex normals in local space
-    std::vector<glm::vec3>    colors;   // vertex colors (white when absent)
-    std::vector<std::uint32_t> indices;
-
-    // Interior nodes: leftOrFirst = left child node index (right is left+1),
-    // count = 0. Leaves: leftOrFirst = first entry in `packed`, count > 0.
-    struct BvhNode
-    {
-        glm::vec3     boundsMin{0.0f};
-        glm::vec3     boundsMax{0.0f};
-        std::uint32_t leftOrFirst = 0;
-        std::uint32_t count       = 0;
-    };
-    std::vector<BvhNode>          bvh;
-    std::vector<RfPackedTriangle> packed;
-    glm::vec3                     boundsMin{0.0f};
-    glm::vec3                     boundsMax{0.0f};
-};
+//
+// The triangle storage, BVH node, top-level node, ray, and view-raster vertex
+// layouts are the shared scene core (engine/renderer/lighting_scene_core.hpp /
+// lighting_view_raster.hpp): a reflection ray and a GI probe ray accept the
+// same hits, so both registries trace one definition of them.
+using engine::lighting::ScenePackedTriangle;
+using engine::lighting::SceneSurfaceGeometry;
+using engine::lighting::SceneTlasNode;
+using engine::lighting::SceneRay;
+using engine::lighting::ViewClipVertex;
+using engine::lighting::ViewScreenVertex;
+using engine::lighting::ViewScreenTriangle;
+using engine::lighting::viewRasterBackgroundDepth;
+using engine::lighting::isViewRasterBackground;
 
 struct RfSurface
 {
     ReflectionSurfaceHandle handle = invalidReflectionSurface;
-    RfSurfaceGeometry        geometry;
+    SceneSurfaceGeometry     geometry;
     glm::mat4                transform{1.0f};
     glm::mat4                inverseTransform{1.0f};
-    glm::mat3                inverseLinear{1.0f};       // upper 3x3 of inverseTransform
+    glm::mat3                linear{1.0f};             // upper 3x3 of transform
+    glm::vec3                translation{0.0f};        // column 3 of transform
+    glm::mat3                inverseLinear{1.0f};      // upper 3x3 of inverseTransform
     glm::vec3                inverseTranslation{0.0f}; // column 3 of inverseTransform
     // Inverse-transpose of the transform's upper 3x3: the correct matrix for
     // transforming normals under non-uniform scale (the plain linear matrix
@@ -286,6 +294,7 @@ struct RfSurface
     // Exact-identity transform: local space coincides with world space, so
     // the hot per-ray path skips the local<->world arithmetic.
     bool                     localIsWorld = true;
+    glm::vec3                axisScale{1.0f};   // world length of each local axis
     glm::vec3                albedo{1.0f};
     glm::vec3                emissive{0.0f};
     float                    roughness    = 1.0f;
@@ -302,24 +311,16 @@ struct RfSurface
     bool                     dynamic      = false;
     glm::vec3                worldMin{0.0f};
     glm::vec3                worldMax{0.0f};
-    // GBuffer raster caches: world-space vertex positions depend only on the
-    // transform and clip-space positions only on the view, so both are kept
-    // per surface and refreshed on demand. `rasterBuiltSerial` records the
-    // raster serial the projected triangle cache was built at (0 = stale);
-    // `rasterWorldDirty` marks the world positions for recomputation.
+    // View-raster caches (the shared view raster's contract): world-space
+    // vertex positions depend only on the transform and clip-space positions
+    // only on the view, so both are kept per surface and refreshed on demand.
+    // `rasterBuiltSerial` records the raster serial the projected triangle
+    // cache was built at (0 = stale); `rasterWorldDirty` marks the world
+    // positions for recomputation.
     std::vector<glm::vec3>   rasterWorldPositions;
     std::vector<glm::vec4>   rasterClipPositions;
     std::uint64_t            rasterBuiltSerial = 0;
     bool                     rasterWorldDirty   = true;
-};
-
-// Top-level acceleration structure over the non-excluded surfaces.
-struct RfTlasNode
-{
-    glm::vec3     boundsMin{0.0f};
-    glm::vec3     boundsMax{0.0f};
-    std::uint32_t leftOrFirst = 0;
-    std::uint32_t count       = 0;
 };
 
 // ---- environment snapshot ----------------------------------------------------------
@@ -353,8 +354,8 @@ struct RfProbeLevel
 
 struct RfProbeGrid
 {
-    radiance_cache::GiProbeHeader header{};
-    std::vector<radiance_cache::GiProbe> probes;
+    radiance_cache::RadianceProbeHeader header{};
+    std::vector<radiance_cache::RadianceProbe> probes;
     RfProbeLevel level0;
     RfProbeLevel level1;
     bool levelsBuilt = false;
@@ -366,32 +367,11 @@ struct RfProbeGrid
     }
 };
 
-// ---- frame GBuffer rasterization types ---------------------------------------------
+// ---- frame GBuffer ------------------------------------------------------------------
 
-// Vertices carried from local space through the near-plane clip to the screen
-// projection (perspective-correct interpolation keeps world position and
-// barycentric attributes).
-struct RfClipVertex
-{
-    glm::vec4 clip{0.0f};
-    glm::vec3 world{0.0f};
-    glm::vec3 bary{0.0f};
-};
-
-struct RfScreenVertex
-{
-    glm::vec2 pixel{0.0f};
-    float     inverseW = 0.0f;
-    glm::vec3 world{0.0f};
-    glm::vec3 bary{0.0f};
-};
-
-struct RfScreenTriangle
-{
-    RfScreenVertex vertex[3];
-    std::uint32_t  surface  = 0;
-    std::uint32_t  triangle = 0;
-};
+// The clip/screen vertex layouts and the projected-triangle record are the
+// shared view raster's (ViewClipVertex / ViewScreenVertex / ViewScreenTriangle,
+// imported above).
 
 // A screen-trace hit whose radiance is resolved after the lazy shading pass:
 // the texel that cast the ray, the texel the ray landed on, and the full
@@ -407,13 +387,6 @@ struct RfScreenDeferred
 
 // ---- rays and hits ------------------------------------------------------------------
 
-struct RfRay
-{
-    glm::vec3 origin{0.0f};
-    glm::vec3 direction{0.0f, 0.0f, -1.0f};
-    float     tMax = std::numeric_limits<float>::max();
-};
-
 // Closest-hit payload: everything hit lighting needs (world position and
 // normal for shading, albedo with vertex colors interpolated at the hit).
 struct RfHit
@@ -426,15 +399,6 @@ struct RfHit
     glm::vec3     normal{0.0f, 1.0f, 0.0f};     // world smooth normal, faces the ray
     glm::vec3     albedo{1.0f};                  // surface albedo * vertex colors at the hit
 };
-
-// ---- frame GBuffer ------------------------------------------------------------------
-
-constexpr float rfBackgroundDepth = std::numeric_limits<float>::max();
-
-inline bool rfIsBackground(float depth)
-{
-    return depth >= rfBackgroundDepth * 0.5f;
-}
 
 // ---- resolve kinds ------------------------------------------------------------------
 
@@ -457,25 +421,27 @@ struct RfPipelineState
 {
     ReflectionSettings settings;
 
-    // Registry.
-    std::vector<RfSurface>   surfaces;
-    std::uint32_t            registryCapacity = 256;
-    ReflectionSurfaceHandle  nextHandle       = 1;
+    // Registry: the handle map, capacity, and swap-and-pop removal live in
+    // the shared SurfaceRegistry.
+    SurfaceRegistry<RfSurface, ReflectionSurfaceHandle, invalidReflectionSurface> registry;
     std::uint64_t            frameIndex       = 0;
 
     // Top-level BVH over the non-excluded surfaces (rebuilt lazily).
-    std::vector<RfTlasNode>    tlas;
+    std::vector<SceneTlasNode>    tlas;
     std::vector<std::uint32_t> tlasSurfaces;
     bool                       tlasDirty = true;
 
-    // GBuffer raster caches: `rasterSerial` is bumped whenever the view, the
-    // registry, or the field resolution changes, so each surface rebuilds its
-    // projected triangles only when something they depend on actually moved.
+    // View-raster caches (the shared view raster's contract): `rasterSerial`
+    // is bumped whenever the view, the registry, or the field resolution
+    // changes, so each surface rebuilds its projected triangles only when
+    // something they depend on actually moved.
     std::uint64_t                             rasterSerial = 1;
     std::uint32_t                             rasterFieldWidth  = 0;
     std::uint32_t                             rasterFieldHeight = 0;
-    std::vector<std::vector<RfScreenTriangle>> rasterTriangles;
-    std::vector<RfScreenTriangle>             rasterConcat;
+    glm::mat4                                 rasterViewProjection{1.0f};
+    bool                                      rasterViewValid = false;
+    std::vector<std::vector<ViewScreenTriangle>> rasterTriangles;
+    std::vector<ViewScreenTriangle>             rasterConcat;
     std::vector<std::vector<std::uint32_t>>    rasterBins;
 
     // Camera + viewport for the running frame.
@@ -484,19 +450,14 @@ struct RfPipelineState
     glm::vec3 cameraPosition{0.0f};
     std::uint32_t viewportWidth  = 0;
     std::uint32_t viewportHeight = 0;
-    // Static-frame skip change detection, mirroring radiance_cache's contract.
-    bool          viewDirty  = true;
-    bool          sceneDirty = true;
-    bool          hasPreviousView = false;
-    std::uint32_t framesSinceDirty = 0;
-    // Static-frame skip convergence threshold (frames of clean input before
-    // evaluate() may freeze the field): derived from the temporal blend so a
-    // frozen field is a converged one. applySettingsToState fills it from
-    // settings.temporalStrength - the published frame blends the fresh trace
-    // at weight (1 - strength)^N after N clean frames, so the threshold is
-    // where that weight drops below 1% (clamped to 1..128; a disabled
-    // temporal filter converges immediately).
-    std::uint32_t convergenceFrames = 1;
+    // Static-frame skip change detection through the shared tracker (the same
+    // contract radiance_cache evaluates through; the field's convergence
+    // window below is derived from the temporal blend so a frozen field is a
+    // converged one - the published frame blends the fresh trace at weight
+    // (1 - strength)^N after N clean frames, so the threshold is where that
+    // weight drops below 1%, clamped to 1..128; a disabled temporal filter
+    // converges immediately).
+    StaticFrameTracker staticFrames;
     RfEnvironmentSnapshot environment;
     bool        environmentValid = false;
 
@@ -600,24 +561,26 @@ using engine::lighting::gammaEncode;
 using engine::lighting::storePixel;
 
 // ---- scene.cpp ----------------------------------------------------------------------
+//
+// Geometry ingestion, the per-surface BVH, the transform derivation, the
+// world bounds, the TLAS build, and the BVH/TLAS traversal are the shared
+// scene core (engine/renderer/lighting_scene_core.hpp), imported above; the
+// declarations here are the module's own scene pieces.
 
-void rfBuildSurfaceGeometry(RfSurfaceGeometry &geometry, const ReflectionSurfaceDescription &description,
-    std::uint64_t maxTriangles, ReflectionError *error);
-void rfBuildSurfaceBvh(RfSurfaceGeometry &geometry);
 // Applies one model transform to a surface and refreshes the derived
-// matrices/bounds. Returns false (leaving the surface untouched) when the
-// transform is singular - its inverse or normal matrix is not finite, so every
-// slab test against the derived bounds would fail closed and the surface would
-// silently vanish from all rays (the same contract radiance_cache's transform update
-// carries).
+// matrices/bounds (the shared scene core's applySurfaceTransform), then
+// retires the surface's raster caches. Returns false (leaving the surface
+// untouched) when the transform is singular - its inverse or normal matrix is
+// not finite, so every slab test against the derived bounds would fail closed
+// and the surface would silently vanish from all rays (the same contract
+// radiance_cache's transform update carries).
 bool rfUpdateSurfaceTransform(RfSurface &surface, const glm::mat4 &transform);
-void rfUpdateSurfaceWorldBounds(RfSurface &surface);
 void rfEnsureSceneTlas(RfPipelineState &state);
 
 // Closest hit against every non-excluded surface; tMax limits the ray. The
 // normal is flipped to face the ray (reflection rays legitimately see back
 // faces; `backface` reports when both normals pointed away).
-RfHit rfTraceScene(const RfPipelineState &state, const RfRay &ray);
+RfHit rfTraceScene(const RfPipelineState &state, const SceneRay &ray);
 
 // Copies the provider's probe grid into the state (no-op without the
 // capability); returns true when the copy changed.
